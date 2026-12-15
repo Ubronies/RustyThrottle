@@ -1,0 +1,7 @@
+/target
+publish/
+build/*.txt
+build/_shots-v020/
+*.exe.old
+*.exe.new
+Cargo.lock.bak

@@ -1,0 +1,37 @@
+[package]
+name = "rusty-throttle"
+version = "0.2.0"
+edition = "2021"
+description = "RustyThrottle — русский аналог ThrottleStop: ограничение турбо-буста и лимитов Intel CPU (Rust + Slint)"
+
+[dependencies]
+slint = "1.19"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tray-icon = "0.21"
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Services",
+    "Win32_System_IO",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_Shell",
+] }
+
+[dependencies.windows-sys]
+version = "0.59"
+features = ["Win32_Foundation", "Win32_Networking_WinHttp"]
+
+[build-dependencies]
+slint-build = "1.19"
+embed-resource = "3"
+resvg = "0.45"
+ico = "0.3"
+
+[profile.release]
+strip = true
+opt-level = 2

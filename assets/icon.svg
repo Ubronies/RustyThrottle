@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <!-- Темная подложка в стиле карточки -->
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="#1A1D23" stroke="#2A2F3A" stroke-width="6"/>
+
+  <!-- Контакты процессора (ножки) -->
+  <g stroke="#38BDF8" stroke-width="8" stroke-linecap="round" opacity="0.75">
+    <line x1="92" y1="54" x2="92" y2="72"/>
+    <line x1="128" y1="54" x2="128" y2="72"/>
+    <line x1="164" y1="54" x2="164" y2="72"/>
+
+    <line x1="92" y1="184" x2="92" y2="202"/>
+    <line x1="128" y1="184" x2="128" y2="202"/>
+    <line x1="164" y1="184" x2="164" y2="202"/>
+
+    <line x1="54" y1="92" x2="72" y2="92"/>
+    <line x1="54" y1="128" x2="72" y2="128"/>
+    <line x1="54" y1="164" x2="72" y2="164"/>
+
+    <line x1="184" y1="92" x2="202" y2="92"/>
+    <line x1="184" y1="128" x2="202" y2="128"/>
+    <line x1="184" y1="164" x2="202" y2="164"/>
+  </g>
+
+  <!-- Корпус чипа -->
+  <rect x="74" y="74" width="108" height="108" rx="20" fill="#121417" stroke="#38BDF8" stroke-width="8"/>
+
+  <!-- Внутренний символ: шкала/ограничитель мощности (тихий режим) -->
+  <path d="M 102 142 A 30 30 0 1 1 154 142" fill="none" stroke="#2A2F3A" stroke-width="10" stroke-linecap="round"/>
+  <path d="M 102 142 A 30 30 0 0 1 134 102" fill="none" stroke="#34D399" stroke-width="10" stroke-linecap="round"/>
+  <circle cx="128" cy="132" r="7" fill="#F8FAFC"/>
+  <line x1="128" y1="132" x2="112" y2="114" stroke="#38BDF8" stroke-width="6" stroke-linecap="round"/>
+</svg>
