@@ -2,7 +2,9 @@
 name = "rusty-throttle"
 version = "0.2.0"
 edition = "2021"
-description = "RustyThrottle — русский аналог ThrottleStop: ограничение турбо-буста и лимитов Intel CPU (Rust + Slint)"
+description = "Русский аналог ThrottleStop: лимиты мощности и температуры для Intel и AMD Ryzen (Rust + Slint)"
+license = "MIT"
+repository = "https://github.com/Ubronies/RustyThrottle"
 
 [dependencies]
 slint = "1.19"
