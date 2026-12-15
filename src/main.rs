@@ -24,12 +24,13 @@ use slint::CloseRequestResponse;
 use windows::core::w;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITOR_DEFAULTTONEAREST, MONITORINFO};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, SetActiveWindow, SetFocus, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, FindWindowW, GetCursorPos, GetForegroundWindow,
-    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, LoadImageW,
-    SendMessageW, SetForegroundWindow, SetWindowLongPtrW, ASFW_ANY, GWL_EXSTYLE, ICON_BIG,
+    BringWindowToTop, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
+    GetWindowThreadProcessId, LoadImageW, SendMessageW,
+    SetForegroundWindow, SetWindowLongPtrW, ASFW_ANY, GWL_EXSTYLE, ICON_BIG,
     ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, SM_CXSMICON, WM_ACTIVATE, WM_SETICON,
     WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
@@ -603,9 +604,8 @@ thread_local! {
 fn update_check(ui: &MainWindow, manual: bool) {
     if UPDATE_BUSY.swap(true, Ordering::Relaxed) { return; }
     if manual {
-        ui.set_update_state(2);
-        ui.set_update_text(SharedString::from("Проверяю обновления…"));
-        // диалог «О программе»: кнопка занята до ответа
+        // ручная проверка — только в диалоге «О программе»: баннер окна
+        // показываем лишь когда есть реальное обновление/загрузка/ошибка
         ui.set_update_status(SharedString::from("checking"));
         ui.set_update_message(SharedString::from("Проверяю обновления…"));
     }
@@ -1144,7 +1144,10 @@ fn toggle_tray_popup(ui: &MainWindow, state: &Arc<control::AppState>, x: f64, y:
                 if attached {
                     let _ = AttachThreadInput(my_tid, fg_tid, true);
                 }
+                let _ = BringWindowToTop(popup);
                 let _ = SetForegroundWindow(popup);
+                let _ = SetFocus(Some(popup));
+                let _ = SetActiveWindow(popup);
                 if attached {
                     let _ = AttachThreadInput(my_tid, fg_tid, false);
                 }
@@ -1153,7 +1156,7 @@ fn toggle_tray_popup(ui: &MainWindow, state: &Arc<control::AppState>, x: f64, y:
         // Страховка: раз в 100 мс смотрим, не зажата ли кнопка мыши вне окна —
         // это и есть «клик мимо» (рабочий стол, панель задач). Проверка фокуса
         // не надёжна: панель задач может не отдать фокус попапу вовсе.
-        s.focus_timer.start(slint::TimerMode::Repeated, Duration::from_millis(100), || {
+        s.focus_timer.start(slint::TimerMode::Repeated, Duration::from_millis(30), || {
             POPUP.with_borrow_mut(|p| {
                 if let Some(s) = p.as_mut() {
                     if !s.win.window().is_visible() {

@@ -733,7 +733,7 @@ component AboutDialogView inherits Rectangle {
     // Полупрозрачная подложка поверх главного окна
     background: #090A0Dcc;
 
-    in property <string> app-version: "0.2.1";
+    in property <string> app-version: "0.2.2";
     in property <string> update-status: ""; // "", "checking", "latest", "available", "error"
     in property <string> update-message: "";
 
@@ -916,11 +916,12 @@ export component MainWindow inherits Window {
     title: "RustyThrottle — контроль мощности CPU";
     // фикс-минимумы: окно нельзя сжать до поломки раскладки; высота подобрана
     // так, чтобы основной экран (с «Дополнительно» свернутым) влезал без скролла
-    min-width: 600px;
-    min-height: 700px;
-    preferred-width: 600px;
-    preferred-height: 700px;
+    // фиксированные размеры: окно не должно «дышать» от контента
+    width: 600px;
+    height: 700px;
     background: Theme.bg;
+    // иконка в тайтлбаре/панели задач (winit берёт её из свойства, не из exe)
+    icon: @image-url("../assets/icon.svg");
 
     init => { Palette.color-scheme = ColorScheme.dark; }
 
@@ -1007,7 +1008,7 @@ export component MainWindow inherits Window {
     in-out property <float> update-progress: 0;
     // «О программе»: оверлей + результат ручной проверки обновлений
     in-out property <bool> show-about: false;
-    in property <string> app-version: "0.2.1";
+    in property <string> app-version: "0.2.2";
     in-out property <string> update-status: "";
     in-out property <string> update-message: "";
 
@@ -1454,6 +1455,7 @@ export component MainWindow inherits Window {
             spacing: 16px;
             height: 18px;
             Rectangle {
+                horizontal-stretch: 0;
                 HorizontalLayout {
                     spacing: 6px;
                     Image {
@@ -1476,6 +1478,7 @@ export component MainWindow inherits Window {
                 }
             }
             Rectangle {
+                horizontal-stretch: 0;
                 HorizontalLayout {
                     spacing: 6px;
                     Rectangle {
@@ -1732,6 +1735,7 @@ component TrayActionRow inherits Rectangle {
 
 export component TrayPopupWindow inherits Window {
     title: "RustyThrottle Tray";
+    icon: @image-url("../assets/icon.svg");
     width: 248px;
     height: 292px;
     no-frame: true;
