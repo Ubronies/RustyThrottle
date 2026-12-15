@@ -9,6 +9,7 @@ mod config;
 mod control;
 mod driver;
 mod msr;
+mod power;
 mod tray;
 mod updater;
 
@@ -754,6 +755,8 @@ fn wire_callbacks(ui: &MainWindow, state: &Arc<control::AppState>) {
                 }
                 CloseRequestResponse::KeepWindowShown
             } else {
+                // полный выход — ограничение частоты через профиль питания снимаем
+                let _ = crate::power::set_max_mhz(0);
                 CloseRequestResponse::HideWindow
             }
         });
@@ -1064,6 +1067,8 @@ fn wire_popup(win: &TrayPopupWindow, ui: &MainWindow, state: &Arc<control::AppSt
         });
     }
     win.on_quit_app(move || {
+        // полный выход — ограничение частоты через профиль питания снимаем
+        let _ = crate::power::set_max_mhz(0);
         let _ = slint::quit_event_loop();
     });
 }

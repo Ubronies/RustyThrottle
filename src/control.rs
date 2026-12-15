@@ -205,13 +205,36 @@ pub fn apply(
                 "турбо-буст: {desc} (HWP 0x774{})",
                 if res_1ad.is_some() { "; 0x1AD залочен BIOS" } else { "" }
             ));
-        } else if res_1ad.is_some() || res_hwp.is_some() {
-            let detail = match (&res_1ad, &res_hwp) {
-                (Some(Err(e)), _) => e.clone(),
-                (_, Some(Err(e))) => e.clone(),
-                _ => "запись не подтвердилась".into(),
-            };
-            log(format!("ОГРАНИЧЕНИЕ НЕ СРАБОТАЛО ({detail}) — держите лимит через PL"));
+        }
+        // Фоллбэк частоты через профиль питания Windows (PROCFREQMAX): на CPU,
+        // где запись множителей недоступна (N100: 0x1AD нет физически, 0x774
+        // закрыт подписанным модулем), режет потолок честно. MSR-слой сработал —
+        // снимаем power-ограничение (0 = без ограничения частоты).
+        let msr_freq_ok = ok_1ad || ok_hwp;
+        let cap_mhz = if msr_freq_ok {
+            0u32
+        } else if turbo_off {
+            base_ratio as u32 * 100
+        } else if let Some(r) = &s.turbo_ratios {
+            (*r.iter().max().unwrap_or(&0) as u32) * 100
+        } else {
+            0
+        };
+        match crate::power::set_max_mhz(cap_mhz) {
+            Ok(()) if !msr_freq_ok && cap_mhz > 0 => {
+                log(format!("лимит частоты применён через профиль питания Windows ({} МГц)", cap_mhz));
+            }
+            Ok(()) => {}
+            Err(e) => {
+                let detail = match (&res_1ad, &res_hwp) {
+                    (Some(Err(e)), _) => e.clone(),
+                    (_, Some(Err(e))) => e.clone(),
+                    _ => "запись не подтвердилась".into(),
+                };
+                log(format!(
+                    "ОГРАНИЧЕНИЕ НЕ СРАБОТАЛО ({detail}; профиль питания: {e}) — держите лимит через PL"
+                ));
+            }
         }
     }
     if s.pl1.is_some() || s.pl2.is_some() {
