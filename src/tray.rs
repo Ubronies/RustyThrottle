@@ -20,6 +20,7 @@ pub enum TrayColor {
 
 enum TrayMsg {
     Color(TrayColor),
+    Quit, // снять иконку и завершить тред (чистый выход из программы)
 }
 
 /// Ручка трея из основного потока: цвет иконки и команды попапа.
@@ -29,6 +30,11 @@ pub struct TrayHandle(Sender<TrayMsg>);
 impl TrayHandle {
     pub fn set_color(&self, c: TrayColor) {
         let _ = self.0.send(TrayMsg::Color(c));
+    }
+
+    /// Снять иконку трея и завершить тред (перед принудительным выходом).
+    pub fn quit(&self) {
+        let _ = self.0.send(TrayMsg::Quit);
     }
 }
 
@@ -76,8 +82,14 @@ fn run_tray(
                 DispatchMessageW(&msg);
             }
         }
-        if let Ok(TrayMsg::Color(c)) = rx.try_recv() {
-            let _ = tray.set_icon(Some(icon_for(c)));
+        match rx.try_recv() {
+            Ok(TrayMsg::Color(c)) => {
+                let _ = tray.set_icon(Some(icon_for(c)));
+            }
+            Ok(TrayMsg::Quit) => {
+                return Ok(()); // Drop у tray снимает иконку
+            }
+            Err(_) => {}
         }
         std::thread::sleep(Duration::from_millis(50));
     }

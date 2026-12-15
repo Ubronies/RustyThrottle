@@ -733,7 +733,7 @@ component AboutDialogView inherits Rectangle {
     // Полупрозрачная подложка поверх главного окна
     background: #090A0Dcc;
 
-    in property <string> app-version: "0.2.3";
+    in property <string> app-version: "0.2.4";
     in property <string> update-status: ""; // "", "checking", "latest", "available", "error"
     in property <string> update-message: "";
 
@@ -1008,7 +1008,7 @@ export component MainWindow inherits Window {
     in-out property <float> update-progress: 0;
     // «О программе»: оверлей + результат ручной проверки обновлений
     in-out property <bool> show-about: false;
-    in property <string> app-version: "0.2.3";
+    in property <string> app-version: "0.2.4";
     in-out property <string> update-status: "";
     in-out property <string> update-message: "";
 
@@ -1162,84 +1162,84 @@ export component MainWindow inherits Window {
             }
         }
 
-        // Телеметрия
+        // Телеметрия: три колонки равной ширины — цифры разной длины не двигают
+        // разделители и соседние колонки (fixed stretch вместо space-between)
         Card {
             height: 76px;
             HorizontalLayout {
                 padding-left: 16px;
                 padding-right: 16px;
-                alignment: space-between;
+                spacing: 16px;
 
+                // Колонка 1: Температура
                 VerticalLayout {
+                    horizontal-stretch: 1;
                     alignment: center;
                     spacing: 2px;
                     HorizontalLayout {
-                        alignment: center;
                         spacing: 4px;
+                        alignment: start;
                         Image {
                             source: @image-url("../assets/icons/temp.svg");
                             width: 12px;
                             height: 12px;
-                            colorize: Theme.fg-muted;
+                            colorize: #64748B;
                         }
                         Text {
                             text: "ТЕМПЕРАТУРА";
-                            color: Theme.fg-muted;
+                            color: #64748B;
                             font-size: 10px;
                             font-weight: 700;
                             letter-spacing: 0.8px;
                         }
                     }
                     Text {
-                        min-width: 72px;
-                        horizontal-alignment: center;
                         text: root.temperature + " °C";
-                        color: root.temperature > 80 ? Theme.danger : (root.temperature > 65 ? Theme.warn : Theme.accent);
+                        color: root.temperature > 80 ? #F87171 : (root.temperature > 65 ? #FBBF24 : #38BDF8);
                         font-size: 26px;
                         font-weight: 700;
                     }
                 }
 
-                Rectangle { width: 1px; height: 44px; background: Theme.line; y: 16px; }
+                Rectangle { width: 1px; height: 44px; background: #2A2F3A; y: 16px; }
 
+                // Колонка 2: Потребление
                 VerticalLayout {
+                    horizontal-stretch: 1;
                     alignment: center;
                     spacing: 2px;
                     Text {
                         text: "ПОТРЕБЛЕНИЕ";
-                        color: Theme.fg-muted;
+                        color: #64748B;
                         font-size: 10px;
                         font-weight: 700;
                         letter-spacing: 0.8px;
                     }
                     Text {
-                        min-width: 72px;
-                        horizontal-alignment: center;
-                        text: root.current-power + " Вт";
-                        color: Theme.fg-mid;
+                        text: Math.round(root.current-power) + " Вт";
+                        color: #E2E8F0;
                         font-size: 26px;
                         font-weight: 700;
                     }
                 }
 
-                Rectangle { width: 1px; height: 44px; background: Theme.line; y: 16px; }
+                Rectangle { width: 1px; height: 44px; background: #2A2F3A; y: 16px; }
 
+                // Колонка 3: Частота
                 VerticalLayout {
+                    horizontal-stretch: 1;
                     alignment: center;
                     spacing: 2px;
                     Text {
                         text: "ЧАСТОТА";
-                        color: Theme.fg-muted;
+                        color: #64748B;
                         font-size: 10px;
                         font-weight: 700;
                         letter-spacing: 0.8px;
                     }
                     Text {
-                        // тот же размер, что у соседних значений (26px); «—» если источника нет
-                        min-width: 72px;
-                        horizontal-alignment: center;
                         text: root.freq-mhz > 0 ? Math.round(root.freq-mhz / 10) / 100 + " ГГц" : "—";
-                        color: root.freq-mhz > root.base-mhz + 150 ? Theme.warn : Theme.ok;
+                        color: #34D399;
                         font-size: 26px;
                         font-weight: 700;
                     }

@@ -35,8 +35,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, SM_CXSMICON, WM_ACTIVATE, WM_SETICON,
     WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
+use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows::Win32::System::Threading::{AttachThreadInput, CreateMutexW, GetCurrentThreadId};
+use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOW};
 use windows::core::PCWSTR;
 
 slint::include_modules!();
@@ -52,6 +54,19 @@ fn main() {
         std::process::exit(dry_run_amd());
     }
     let minimized = std::env::args().any(|a| a == "--minimized");
+
+    // Один экземпляр: если копия уже работает — показываем её окно и выходим,
+    // иначе после «закрыл крестиком / обновился» накапливались дубли в трее
+    unsafe {
+        let _ = CreateMutexW(None, false, w!("RustyThrottle_SingleInstance"));
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            if let Ok(hwnd) = FindWindowW(None, w!("RustyThrottle — контроль мощности CPU")) {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+                let _ = SetForegroundWindow(hwnd);
+            }
+            std::process::exit(0);
+        }
+    }
 
     let vendor = driver::detect_vendor();
     let is_amd = vendor == driver::Vendor::Amd;
@@ -190,7 +205,10 @@ fn main() {
                 toggle_tray_popup(&ui, &st, x, y);
             });
         }) {
-            Ok(h) => Some(h),
+            Ok(h) => {
+                let _ = TRAY_HANDLE.set(h.clone());
+                Some(h)
+            }
             Err(e) => { ui.set_status(SharedString::from(format!("Трей: {e}"))); None }
         }
     };
@@ -601,6 +619,19 @@ thread_local! {
     static UPDATE_PENDING: RefCell<Option<String>> = RefCell::new(None);
 }
 
+static TRAY_HANDLE: OnceLock<tray::TrayHandle> = OnceLock::new();
+
+/// Полный выход: снять power-кап, убрать иконку трея, убить процесс.
+/// quit_event_loop не гарантирует смерть процесса — даёт дубли в трее.
+fn exit_app() {
+    let _ = crate::power::set_max_mhz(0);
+    if let Some(h) = TRAY_HANDLE.get() {
+        h.quit();
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    std::process::exit(0);
+}
+
 /// Проверка обновлений: `manual` — отвечаем и «у вас последняя», и ошибкой сети.
 fn update_check(ui: &MainWindow, manual: bool) {
     if UPDATE_BUSY.swap(true, Ordering::Relaxed) { return; }
@@ -654,12 +685,22 @@ fn update_check(ui: &MainWindow, manual: bool) {
 fn update_install(ui: &MainWindow) {
     let Some(url) = UPDATE_PENDING.with(|p| p.borrow_mut().take()) else { return };
     if UPDATE_BUSY.swap(true, Ordering::Relaxed) { return; }
-    let exe = match std::env::current_exe() {
-        Ok(e) => e,
-        Err(e) => {
-            ui.set_update_state(3);
-            ui.set_update_text(SharedString::from(format!("Не обновилось: не знаю свой exe ({e})")));
-            return;
+    // Обновляем УСТАНОВЛЕННУЮ копию (%LOCALAPPDATA%\RustyThrottle) — она создаётся
+    // при каждом старте, и на неё указывает автозапуск. Свап exe, с которого
+    // запущены (флешка/NAS), не нужен и на съёмном носителе не сработает.
+    let exe = {
+        let installed = autostart::installed_exe();
+        if installed.exists() {
+            installed
+        } else {
+            match std::env::current_exe() {
+                Ok(e) => e,
+                Err(e) => {
+                    ui.set_update_state(3);
+                    ui.set_update_text(SharedString::from(format!("Не обновилось: не знаю свой exe ({e})")));
+                    return;
+                }
+            }
         }
     };
     ui.set_update_state(2);
@@ -704,7 +745,7 @@ fn update_install(ui: &MainWindow) {
                     ui.set_update_status(SharedString::from(""));
                     ui.set_update_message(SharedString::from(""));
                     let _ = std::process::Command::new(&exe).arg("--minimized").spawn();
-                    let _ = slint::quit_event_loop();
+                    exit_app();
                 }
                 Err(e) => {
                     ui.set_update_state(3);
@@ -755,8 +796,9 @@ fn wire_callbacks(ui: &MainWindow, state: &Arc<control::AppState>) {
                 }
                 CloseRequestResponse::KeepWindowShown
             } else {
-                // полный выход — ограничение частоты через профиль питания снимаем
-                let _ = crate::power::set_max_mhz(0);
+                // полный выход: раньше просто скрывали окно — процесс висел в трее,
+                // и при повторном запуске получался дубль
+                exit_app();
                 CloseRequestResponse::HideWindow
             }
         });
@@ -1067,9 +1109,7 @@ fn wire_popup(win: &TrayPopupWindow, ui: &MainWindow, state: &Arc<control::AppSt
         });
     }
     win.on_quit_app(move || {
-        // полный выход — ограничение частоты через профиль питания снимаем
-        let _ = crate::power::set_max_mhz(0);
-        let _ = slint::quit_event_loop();
+        exit_app();
     });
 }
 
