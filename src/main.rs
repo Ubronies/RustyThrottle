@@ -1272,7 +1272,13 @@ fn preset_subtitle(p: &control::PresetConfig) -> String {
         1 => format!("до {:.1} ГГц", p.max_freq_ghz),
         _ => "Максимум".to_string(),
     };
-    format!("{} Вт • {}", p.pl1.round() as i32, tag)
+    // диапазон PL1–PL2: у «Турбо» постоянный лимит ниже, чем у «Баланса»,
+    // но пик выше — без диапазона это выглядело как «Турбо слабее»
+    if p.pl2 > p.pl1 {
+        format!("{}–{} Вт • {}", p.pl1.round() as i32, p.pl2.round() as i32, tag)
+    } else {
+        format!("{} Вт • {}", p.pl1.round() as i32, tag)
+    }
 }
 
 fn load_preset_props(ui: &MainWindow, state: &Arc<control::AppState>) {

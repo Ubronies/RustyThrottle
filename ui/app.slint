@@ -733,7 +733,7 @@ component AboutDialogView inherits Rectangle {
     // Полупрозрачная подложка поверх главного окна
     background: #090A0Dcc;
 
-    in property <string> app-version: "0.2.2";
+    in property <string> app-version: "0.2.3";
     in property <string> update-status: ""; // "", "checking", "latest", "available", "error"
     in property <string> update-message: "";
 
@@ -1008,7 +1008,7 @@ export component MainWindow inherits Window {
     in-out property <float> update-progress: 0;
     // «О программе»: оверлей + результат ручной проверки обновлений
     in-out property <bool> show-about: false;
-    in property <string> app-version: "0.2.2";
+    in property <string> app-version: "0.2.3";
     in-out property <string> update-status: "";
     in-out property <string> update-message: "";
 
