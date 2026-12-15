@@ -222,8 +222,13 @@ pub fn apply(
                 if locked {
                     return Err("BIOS заблокировал лимиты мощности (lock-бит): запись невозможна".into());
                 }
-                let pl1 = s.pl1.unwrap_or(msr::parse_pkg_power_limit(v, unit).0);
-                let pl2 = s.pl2.unwrap_or(msr::parse_pkg_power_limit(v, unit).1);
+                let (cur_pl1, cur_pl2, _) = msr::parse_pkg_power_limit(v, unit);
+                let pl1 = s.pl1.unwrap_or(cur_pl1);
+                let pl2 = s.pl2.unwrap_or(cur_pl2);
+                // watchdog тикает каждые 2 с: если лимиты уже стоят — не пишем
+                if (pl1 - cur_pl1).abs() < 0.05 && (pl2 - cur_pl2).abs() < 0.05 {
+                    return Ok(());
+                }
                 d.write_msr(msr::MSR_PKG_POWER_LIMIT, msr::build_pkg_power_limit(v, pl1, pl2, unit))
             })
         });
@@ -276,30 +281,37 @@ pub fn apply(
 
 /// Фоновый поток: раз в 2 с переприменяет значения (Windows/DPTF любит их сбрасывать).
 pub fn spawn_watchdog(state: Arc<AppState>, report: impl Fn(String) + Send + 'static) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_secs(2));
-        if !state.keep_alive.load(Ordering::Relaxed) {
-            continue;
-        }
-        let s = state.settings.lock().unwrap().clone();
-        let mut lines: Vec<String> = Vec::new();
-        if let Some(d) = state.driver.lock().unwrap().as_ref() {
-            match state.backend.get() {
-                // Основной путь: бэкенд сам знает, что переприменять (Intel —
-                // контроль::apply, AMD — перепосылка STAPM/Slow/Fast/Tctl в SMU).
-                Some(b) => b.apply(d, &s, &state, &mut |m| lines.push(m)),
-                None => {
-                    let stock = *state.stock_ratios.lock().unwrap();
-                    let hwp = *state.hwp_stock.lock().unwrap();
-                    let fivr = state.fivr_unlocked.load(Ordering::Relaxed);
-                    let tjmax = *state.tjmax.lock().unwrap();
-                    let base_ratio = (*state.base_mhz.lock().unwrap() / 100) as u8;
-                    apply(d, &s, stock, base_ratio, hwp, fivr, tjmax, &mut |m| lines.push(m));
+    std::thread::spawn(move || {
+        let mut last = String::new();
+        loop {
+            std::thread::sleep(Duration::from_secs(2));
+            if !state.keep_alive.load(Ordering::Relaxed) {
+                continue;
+            }
+            let s = state.settings.lock().unwrap().clone();
+            let mut lines: Vec<String> = Vec::new();
+            if let Some(d) = state.driver.lock().unwrap().as_ref() {
+                match state.backend.get() {
+                    // Основной путь: бэкенд сам знает, что переприменять (Intel —
+                    // контроль::apply, AMD — перепосылка STAPM/Slow/Fast/Tctl в SMU).
+                    Some(b) => b.apply(d, &s, &state, &mut |m| lines.push(m)),
+                    None => {
+                        let stock = *state.stock_ratios.lock().unwrap();
+                        let hwp = *state.hwp_stock.lock().unwrap();
+                        let fivr = state.fivr_unlocked.load(Ordering::Relaxed);
+                        let tjmax = *state.tjmax.lock().unwrap();
+                        let base_ratio = (*state.base_mhz.lock().unwrap() / 100) as u8;
+                        apply(d, &s, stock, base_ratio, hwp, fivr, tjmax, &mut |m| lines.push(m));
+                    }
                 }
             }
-        }
-        if !lines.is_empty() {
-            report(lines.join("; "));
+            // Показываем только изменения: одна и та же ошибка/успех не должна
+            // висеть в статусе «маяком» каждые 2 с
+            let text = lines.join("; ");
+            if !lines.is_empty() && text != last {
+                last = text.clone();
+                report(text);
+            }
         }
     })
 }

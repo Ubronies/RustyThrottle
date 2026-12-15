@@ -22,14 +22,20 @@ use backend::{AmdBackend, CpuBackend, IntelBackend};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use slint::CloseRequestResponse;
 use windows::core::w;
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITOR_DEFAULTTONEAREST, MONITORINFO};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, FindWindowW, GetForegroundWindow, GetWindowLongPtrW,
-    SetForegroundWindow, SetWindowLongPtrW, ASFW_ANY, GWL_EXSTYLE, WM_ACTIVATE,
+    AllowSetForegroundWindow, FindWindowW, GetCursorPos, GetForegroundWindow,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, LoadImageW,
+    SendMessageW, SetForegroundWindow, SetWindowLongPtrW, ASFW_ANY, GWL_EXSTYLE, ICON_BIG,
+    ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, SM_CXSMICON, WM_ACTIVATE, WM_SETICON,
     WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows::core::PCWSTR;
 
 slint::include_modules!();
 
@@ -50,6 +56,7 @@ fn main() {
 
     let ui = MainWindow::new().expect("UI не создался");
     ui.set_cpu_name(SharedString::from(msr::cpu_name()));
+    ui.set_app_version(SharedString::from(env!("CARGO_PKG_VERSION")));
     ui.set_is_amd(is_amd);
     // На AMD фиксация частоты и турбо-переключатель не поддержаны в v0.2.0
     if is_amd {
@@ -207,6 +214,10 @@ fn main() {
 
     if !minimized {
         let _ = ui.show();
+        // Иконка в тайтлбаре главного окна (HWND живёт после show)
+        if let Ok(hwnd) = unsafe { FindWindowW(None, w!("RustyThrottle — контроль мощности CPU")) } {
+            set_titlebar_icon(hwnd);
+        }
     }
     // until_quit: скрытие окна в трей не завершает цикл событий (иначе крестик убивает процесс)
     slint::run_event_loop_until_quit().unwrap();
@@ -594,6 +605,9 @@ fn update_check(ui: &MainWindow, manual: bool) {
     if manual {
         ui.set_update_state(2);
         ui.set_update_text(SharedString::from("Проверяю обновления…"));
+        // диалог «О программе»: кнопка занята до ответа
+        ui.set_update_status(SharedString::from("checking"));
+        ui.set_update_message(SharedString::from("Проверяю обновления…"));
     }
     let weak = ui.as_weak();
     std::thread::spawn(move || {
@@ -606,21 +620,20 @@ fn update_check(ui: &MainWindow, manual: bool) {
                 Ok(Some(rel)) if updater::is_newer(&rel.version, cur) => rel,
                 Ok(_) => {
                     ui.set_update_state(0);
-                    if manual {
-                        ui.set_status(SharedString::from(format!("У вас последняя версия ({cur})")));
-                    }
+                    ui.set_update_status(SharedString::from("latest"));
+                    ui.set_update_message(SharedString::from(format!("У вас последняя версия ({cur})")));
                     return;
                 }
                 Err(e) => {
                     ui.set_update_state(0);
-                    if manual {
-                        ui.set_status(SharedString::from(format!("Не удалось проверить обновления: {e}")));
-                    }
+                    ui.set_update_status(SharedString::from("error"));
+                    ui.set_update_message(SharedString::from(format!("Не удалось проверить обновления: {e}")));
                     return;
                 }
             };
             let Some(url) = rel.exe_url else {
-                ui.set_status(SharedString::from(format!(
+                ui.set_update_status(SharedString::from("error"));
+                ui.set_update_message(SharedString::from(format!(
                     "Доступна версия {}, но в релизе нет exe — скачайте со страницы GitHub",
                     rel.version
                 )));
@@ -628,6 +641,8 @@ fn update_check(ui: &MainWindow, manual: bool) {
             };
             ui.set_update_state(1);
             ui.set_update_text(SharedString::from(format!("Доступна версия {} (у вас {cur})", rel.version)));
+            ui.set_update_status(SharedString::from("available"));
+            ui.set_update_message(SharedString::from(format!("Доступна версия {} — нажмите «Обновить»", rel.version)));
             let _ = ui.show(); // окошко с предложением видно и при старте в трей
             UPDATE_PENDING.with(|p| *p.borrow_mut() = Some(url));
         });
@@ -649,6 +664,9 @@ fn update_install(ui: &MainWindow) {
     ui.set_update_state(2);
     ui.set_update_text(SharedString::from("Скачиваю обновление…"));
     ui.set_update_progress(0.0);
+    // диалог «О программе» показывает ход, если открыт
+    ui.set_update_status(SharedString::from("checking"));
+    ui.set_update_message(SharedString::from("Скачиваю обновление…"));
     let weak = ui.as_weak();
     std::thread::spawn(move || {
         let mut shown = u64::MAX;
@@ -682,12 +700,16 @@ fn update_install(ui: &MainWindow) {
                 Ok(()) => {
                     // новая копия стартует (UAC покажет сама), эта уходит целиком
                     ui.set_update_state(0);
+                    ui.set_update_status(SharedString::from(""));
+                    ui.set_update_message(SharedString::from(""));
                     let _ = std::process::Command::new(&exe).arg("--minimized").spawn();
                     let _ = slint::quit_event_loop();
                 }
                 Err(e) => {
                     ui.set_update_state(3);
                     ui.set_update_text(SharedString::from(format!("Не обновилось: {e}")));
+                    ui.set_update_status(SharedString::from("error"));
+                    ui.set_update_message(SharedString::from(format!("Не обновилось: {e}")));
                 }
             }
         });
@@ -704,6 +726,18 @@ fn wire_update(ui: &MainWindow) {
         });
     }
     ui.on_update_open_page(move || {
+        let _ = std::process::Command::new("cmd").args(["/c", "start", "", updater::PAGE]).spawn();
+    });
+    // «О программе»: ручная проверка обновлений и ссылка на GitHub
+    {
+        let weak = ui.as_weak();
+        ui.on_about_check_updates(move || {
+            if let Some(ui) = weak.upgrade() {
+                update_check(&ui, true);
+            }
+        });
+    }
+    ui.on_about_open_github(move || {
         let _ = std::process::Command::new("cmd").args(["/c", "start", "", updater::PAGE]).spawn();
     });
 }
@@ -916,8 +950,11 @@ struct PopupState {
     win: TrayPopupWindow,
     hwnd: isize,
     opened_at: Instant,
-    // Опрос фокуса, пока попап виден: WM_ACTIVATE(WA_INACTIVE) не придёт,
-    // если окно не удалось активировать — опрос надёжно закрывает по клику мимо.
+    /// Момент последнего скрытия: только что скрытый попап не переоткрываем
+    /// (кнопку мыши от того же клика мы можем увидеть в опросе позже).
+    hidden_at: Option<Instant>,
+    // Опрос клика мимо, пока попап виден: WM_ACTIVATE(WA_INACTIVE) не придёт,
+    // если окно не удалось активировать — опрос закрывает по кнопке вне окна.
     focus_timer: slint::Timer,
 }
 
@@ -946,6 +983,7 @@ fn hide_popup() {
         if let Some(state) = p.borrow_mut().as_mut() {
             let _ = state.win.hide();
             state.focus_timer.stop();
+            state.hidden_at = Some(Instant::now());
         }
     });
 }
@@ -953,6 +991,21 @@ fn hide_popup() {
 /// Предсоздать попап один раз при старте: show+hide прогревает рендер (первый
 /// show занимает секунды), hwnd и подкласс ставятся заранее — первый клик
 /// открывает мгновенно.
+/// Иконка программы в тайтлбаре: winit не берёт её из exe-ресурса, поэтому
+/// ставим WM_SETICON из вшитого app.ico (ресурс id 1: 16/32/48/256).
+fn set_titlebar_icon(hwnd: HWND) {
+    unsafe {
+        let Ok(hmod) = GetModuleHandleW(None) else { return };
+        let sm = GetSystemMetrics(SM_CXSMICON).max(16);
+        if let Ok(small) = LoadImageW(Some(HINSTANCE(hmod.0)), PCWSTR(1 as _), IMAGE_ICON, sm, sm, LR_DEFAULTCOLOR) {
+            let _ = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(small.0 as isize)));
+        }
+        if let Ok(big) = LoadImageW(Some(HINSTANCE(hmod.0)), PCWSTR(1 as _), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR) {
+            let _ = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(big.0 as isize)));
+        }
+    }
+}
+
 fn prime_popup(ui: &MainWindow, state: &Arc<control::AppState>) -> Result<(), String> {
     let win = TrayPopupWindow::new().map_err(|e| e.to_string())?;
     wire_popup(&win, ui, state);
@@ -965,6 +1018,7 @@ fn prime_popup(ui: &MainWindow, state: &Arc<control::AppState>) -> Result<(), St
     let hwnd = unsafe { FindWindowW(None, w!("RustyThrottle Tray")).unwrap_or_default() };
     let hwnd_isize = hwnd.0 as isize;
     if hwnd_isize != 0 {
+        set_titlebar_icon(hwnd);
         unsafe {
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex | WS_EX_TOOLWINDOW.0 & !WS_EX_APPWINDOW.0) as isize);
@@ -978,6 +1032,7 @@ fn prime_popup(ui: &MainWindow, state: &Arc<control::AppState>) -> Result<(), St
             win,
             hwnd: hwnd_isize,
             opened_at: Instant::now(),
+            hidden_at: None,
             focus_timer: slint::Timer::default(),
         });
     });
@@ -1015,9 +1070,22 @@ fn wire_popup(win: &TrayPopupWindow, ui: &MainWindow, state: &Arc<control::AppSt
 
 /// Открыть/закрыть попап у курсора трея (x, y — физические пиксели).
 fn toggle_tray_popup(ui: &MainWindow, state: &Arc<control::AppState>, x: f64, y: f64) {
-    // Клик по иконке при открытом попапе — закрываем
-    if POPUP.with_borrow(|p| p.as_ref().map(|s| s.win.window().is_visible()).unwrap_or(false)) {
+    // Клик по иконке при открытом попапе — закрываем; только что скрытый сами
+    // (опрос увидел кнопку мыши) — не переоткрываем: это ещё тот же клик
+    let (visible, recently_hidden) = POPUP.with_borrow(|p| {
+        let s = p.as_ref();
+        (
+            s.map(|s| s.win.window().is_visible()).unwrap_or(false),
+            s.and_then(|s| s.hidden_at)
+                .map(|t| t.elapsed() < Duration::from_millis(350))
+                .unwrap_or(false),
+        )
+    });
+    if visible {
         hide_popup();
+        return;
+    }
+    if recently_hidden {
         return;
     }
     // Обычный путь — окно уже предсоздано при старте; это fallback на случай сбоя
@@ -1061,25 +1129,57 @@ fn toggle_tray_popup(ui: &MainWindow, state: &Arc<control::AppState>, x: f64, y:
         let _ = win.show();
         s.opened_at = Instant::now();
 
-        // Без фокуса система не пошлёт WM_ACTIVATE(WA_INACTIVE) при клике мимо
+        // Без фокуса система не пошлёт WM_ACTIVATE(WA_INACTIVE) при клике мимо.
+        // Когда главное окно скрыто, foreground — панель задач (Shell_TrayWnd) и
+        // простой SetForegroundWindow не проходит: временно присоединяем свою
+        // очередь ввода к очереди активного окна — тогда фокус отдаётся попапу.
         if s.hwnd != 0 {
             unsafe {
                 let _ = AllowSetForegroundWindow(ASFW_ANY);
-                let _ = SetForegroundWindow(HWND(s.hwnd as *mut core::ffi::c_void));
+                let popup = HWND(s.hwnd as *mut core::ffi::c_void);
+                let fg = GetForegroundWindow();
+                let fg_tid = if fg.0.is_null() { 0 } else { GetWindowThreadProcessId(fg, None) };
+                let my_tid = GetCurrentThreadId();
+                let attached = fg_tid != 0 && fg_tid != my_tid;
+                if attached {
+                    let _ = AttachThreadInput(my_tid, fg_tid, true);
+                }
+                let _ = SetForegroundWindow(popup);
+                if attached {
+                    let _ = AttachThreadInput(my_tid, fg_tid, false);
+                }
             }
         }
-        // Страховка: раз в 100 мс проверяем фокус (клик мимо на рабочий стол или
-        // панель задач); 300 мс grace — чтобы не закрыть самим кликом открытия
+        // Страховка: раз в 100 мс смотрим, не зажата ли кнопка мыши вне окна —
+        // это и есть «клик мимо» (рабочий стол, панель задач). Проверка фокуса
+        // не надёжна: панель задач может не отдать фокус попапу вовсе.
         s.focus_timer.start(slint::TimerMode::Repeated, Duration::from_millis(100), || {
-            POPUP.with_borrow(|p| {
-                if let Some(s) = p.as_ref() {
-                    if !s.win.window().is_visible() || s.opened_at.elapsed() <= Duration::from_millis(300) {
+            POPUP.with_borrow_mut(|p| {
+                if let Some(s) = p.as_mut() {
+                    if !s.win.window().is_visible() {
                         return;
                     }
-                    let fg = unsafe { GetForegroundWindow() };
-                    if fg.0 as isize != s.hwnd {
+                    unsafe {
+                        let mut pt = POINT::default();
+                        if GetCursorPos(&mut pt).is_err() {
+                            return;
+                        }
+                        let mut rect = RECT::default();
+                        if s.hwnd == 0 || GetWindowRect(HWND(s.hwnd as *mut core::ffi::c_void), &mut rect).is_err() {
+                            return;
+                        }
+                        let inside = pt.x >= rect.left && pt.x < rect.right
+                            && pt.y >= rect.top && pt.y < rect.bottom;
+                        if inside {
+                            return;
+                        }
+                        // старший бит GetAsyncKeyState — кнопка зажата
+                        if GetAsyncKeyState(VK_LBUTTON.0 as i32) >= 0 && GetAsyncKeyState(VK_RBUTTON.0 as i32) >= 0 {
+                            return;
+                        }
                         let _ = s.win.hide();
                         s.focus_timer.stop();
+                        s.hidden_at = Some(Instant::now());
                     }
                 }
             });

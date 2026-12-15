@@ -728,6 +728,190 @@ export component PresetEditorView inherits Rectangle {
     }
 }
 
+// «О программе»: оверлей поверх главного окна (логотип, версия, проверка обновлений)
+component AboutDialogView inherits Rectangle {
+    // Полупрозрачная подложка поверх главного окна
+    background: #090A0Dcc;
+
+    in property <string> app-version: "0.2.1";
+    in property <string> update-status: ""; // "", "checking", "latest", "available", "error"
+    in property <string> update-message: "";
+
+    callback close();
+    callback check-updates();
+    callback open-github();
+
+    // Перехват кликов по фону для закрытия
+    TouchArea {
+        clicked => { root.close(); }
+    }
+
+    // Карточка диалога по центру
+    Rectangle {
+        width: 356px;
+        height: 410px;
+        border-radius: 16px;
+        background: #16191F;
+        border-width: 1px;
+        border-color: #2E3440;
+
+        // Блокируем прокликивание карточки на фон
+        TouchArea {}
+
+        VerticalLayout {
+            padding: 20px;
+            spacing: 14px;
+            alignment: space-between;
+
+            // Верх: кнопка закрытия + логотип и название
+            VerticalLayout {
+                spacing: 10px;
+
+                HorizontalLayout {
+                    alignment: end;
+                    height: 24px;
+                    Rectangle {
+                        width: 26px;
+                        height: 26px;
+                        border-radius: 7px;
+                        background: close-touch.has-hover ? #232833 : transparent;
+                        close-touch := TouchArea {
+                            clicked => { root.close(); }
+                            mouse-cursor: pointer;
+                        }
+                        Text {
+                            text: "×";
+                            color: #94A3B8;
+                            font-size: 13px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                // Логотип
+                HorizontalLayout {
+                    alignment: center;
+                    Image {
+                        source: @image-url("../assets/icon.svg");
+                        width: 68px;
+                        height: 68px;
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 4px;
+                    Text {
+                        text: "RustyThrottle";
+                        color: #F8FAFC;
+                        font-size: 20px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                    }
+                    HorizontalLayout {
+                        alignment: center;
+                        Rectangle {
+                            height: 22px;
+                            border-radius: 11px;
+                            background: #1E293B;
+                            border-width: 1px;
+                            border-color: #38BDF8;
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                Text {
+                                    text: "Версия v" + root.app-version;
+                                    color: #7DD3FC;
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Text {
+                    text: "Простой и безопасный контроль мощности, температуры и частот процессоров Intel и AMD Ryzen на базе подписанного драйвера PawnIO.";
+                    color: #94A3B8;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                    horizontal-alignment: center;
+                }
+            }
+
+            // Блок проверки обновлений
+            VerticalLayout {
+                spacing: 8px;
+
+                if root.update-message != "" : Text {
+                    text: root.update-message;
+                    color: root.update-status == "available" ? #34D399 :
+                           root.update-status == "error" ? #F87171 : #94A3B8;
+                    font-size: 11.5px;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+
+                Rectangle {
+                    height: 36px;
+                    border-radius: 9px;
+                    background: upd-touch.pressed ? #0284C7 : (upd-touch.has-hover ? #0EA5E9 : #1E293B);
+                    border-width: 1px;
+                    border-color: #38BDF8;
+
+                    upd-touch := TouchArea {
+                        enabled: root.update-status != "checking";
+                        clicked => { root.check-updates(); }
+                        mouse-cursor: pointer;
+                    }
+
+                    Text {
+                        text: root.update-status == "checking" ? "Проверка GitHub..." : "Проверить обновления";
+                        color: upd-touch.has-hover ? #0F172A : #F8FAFC;
+                        font-size: 12.5px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            // Подвал с авторством и ссылкой на GitHub
+            VerticalLayout {
+                spacing: 6px;
+                Rectangle { height: 1px; background: #262B36; }
+
+                Text {
+                    text: "Designed and Made by Arronax and ZCode";
+                    color: #CBD5E1;
+                    font-size: 11.5px;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                }
+
+                HorizontalLayout {
+                    alignment: center;
+                    Rectangle {
+                        height: 22px;
+                        gh-touch := TouchArea {
+                            clicked => { root.open-github(); }
+                            mouse-cursor: pointer;
+                        }
+                        Text {
+                            text: "https://github.com";
+                            color: gh-touch.has-hover ? #7DD3FC : #38BDF8;
+                            font-size: 11px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 export component MainWindow inherits Window {
     title: "RustyThrottle — контроль мощности CPU";
     // фикс-минимумы: окно нельзя сжать до поломки раскладки; высота подобрана
@@ -821,6 +1005,11 @@ export component MainWindow inherits Window {
     in-out property <int> update-state: 0;
     in property <string> update-text: "";
     in-out property <float> update-progress: 0;
+    // «О программе»: оверлей + результат ручной проверки обновлений
+    in-out property <bool> show-about: false;
+    in property <string> app-version: "0.2.1";
+    in-out property <string> update-status: "";
+    in-out property <string> update-message: "";
 
     callback select-preset(int);
     callback apply-settings();
@@ -831,6 +1020,8 @@ export component MainWindow inherits Window {
     callback editor-save(int);
     callback update-install();
     callback update-open-page();
+    callback about-check-updates();
+    callback about-open-github();
 
     // batch-applying: групповая смена множителей (ползунок частоты) — один apply в конце;
     // сам guard — в Rust-обработчике apply-settings (в slint-колбэках нет if-стейтментов)
@@ -1258,14 +1449,13 @@ export component MainWindow inherits Window {
             }
         }
 
-        // Дополнительно (по умолчанию скрыто)
-        VerticalLayout {
-            spacing: 8px;
+        // Дополнительно (по умолчанию скрыто) + «О программе»
+        HorizontalLayout {
+            spacing: 16px;
+            height: 18px;
             Rectangle {
-                height: 18px;
                 HorizontalLayout {
                     spacing: 6px;
-                    alignment: start;
                     Image {
                         source: @image-url("../assets/icons/settings.svg");
                         width: 14px;
@@ -1285,6 +1475,38 @@ export component MainWindow inherits Window {
                     clicked => { root.advanced = !root.advanced; }
                 }
             }
+            Rectangle {
+                HorizontalLayout {
+                    spacing: 6px;
+                    Rectangle {
+                        width: 14px;
+                        height: 14px;
+                        border-radius: 7px;
+                        border-width: 1px;
+                        border-color: Theme.fg-muted;
+                        Text {
+                            text: "i";
+                            color: Theme.fg-muted;
+                            font-size: 9px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                    Text {
+                        text: "О программе";
+                        color: Theme.fg-muted;
+                        font-size: 12px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                }
+                TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.show-about = true; }
+                }
+            }
+        }
 
             if root.advanced: Card {
                 VerticalLayout {
@@ -1347,7 +1569,6 @@ export component MainWindow inherits Window {
                     Text { text: status; color: Theme.accent; font-size: 11px; wrap: word-wrap; }
                 }
             }
-        }
     }
     }
 
@@ -1382,6 +1603,16 @@ export component MainWindow inherits Window {
         reset-default(i) => { root.editor-reset(i); }
         save-preset(i) => { root.editor-save(i); }
         lock-toggled => { root.apply-settings(); }
+    }
+
+    // «О программе»: оверлей поверх всего, включая редактор профиля
+    if root.show-about: AboutDialogView {
+        app-version: root.app-version;
+        update-status <=> root.update-status;
+        update-message <=> root.update-message;
+        close => { root.show-about = false; }
+        check-updates => { root.about-check-updates(); }
+        open-github => { root.about-open-github(); }
     }
 }
 
