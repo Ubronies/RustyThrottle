@@ -1,26 +1,45 @@
-//! Автозапуск с Windows: разовая задача планировщика с правами наивысшего уровня
-//! (без запроса UAC при входе, чего не даёт обычный ярлык в автозагрузке).
+//! Установка в систему и автозапуск с Windows.
 //!
-//! Per-user установка: программа при каждом запуске кладёт себя в
-//! %LOCALAPPDATA%\RustyThrottle (если запущена не оттуда), задача планировщика
-//! всегда указывает на установленную копию, а задачи прошлых версий
-//! (RustyThrottle-0.1.x и пр.) удаляются — в планировщике висит одна задача.
+//! Per-user установка как у остальных программ Rusty Inc: exe живёт в
+//! %LOCALAPPDATA%\Programs\RustyThrottle, ярлыки — в «Пуск → Rusty Inc»
+//! (RustyThrottle + «Удалить RustyThrottle»), автозапуск — разовая задача
+//! планировщика с правами наивысшего уровня (без запроса UAC при входе,
+//! чего не даёт обычный ярлык в автозагрузке). Задача всегда указывает на
+//! установленную копию; задачи прошлых версий удаляются.
 
-use std::path::Path;
-use std::path::PathBuf;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const TASK_NAME: &str = "RustyThrottle";
+const START_MENU_DIR: &str = "Rusty Inc";
 
-/// Папка per-user установки.
+/// Папка per-user установки (как у соседей: %LOCALAPPDATA%\Programs\<App>).
 pub fn install_dir() -> PathBuf {
+    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
+    PathBuf::from(base).join("Programs").join("RustyThrottle")
+}
+
+/// Старая папка установки (до появления ярлыков в Пуске) — мигрируем из неё.
+pub fn legacy_install_dir() -> PathBuf {
     let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
     PathBuf::from(base).join("RustyThrottle")
 }
 
-/// Путь установленного exe — на него всегда указывает задача планировщика.
+/// Путь установленного exe — на него указывают задача и ярлыки.
 pub fn installed_exe() -> PathBuf {
     install_dir().join("RustyThrottle.exe")
+}
+
+/// Папка «Пуск → Rusty Inc» (per-user).
+pub fn start_menu_dir() -> PathBuf {
+    let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
+    PathBuf::from(base)
+        .join("Microsoft")
+        .join("Windows")
+        .join("Start Menu")
+        .join("Programs")
+        .join(START_MENU_DIR)
 }
 
 /// Скопировать себя в папку установки, если запущены не оттуда.
@@ -28,25 +47,70 @@ pub fn installed_exe() -> PathBuf {
 pub fn self_install() -> Result<Option<String>, String> {
     let cur = std::env::current_exe().map_err(|e| format!("не узнать путь exe: {e}"))?;
     let target = installed_exe();
-    if same_file(&cur, &target) {
-        return Ok(None);
+    let mut notes: Option<String> = None;
+    if !same_file(&cur, &target) {
+        std::fs::create_dir_all(install_dir())
+            .map_err(|e| format!("не создать папку установки: {e}"))?;
+        // Перезаписываем, только если размер отличается (новая версия) или файла нет —
+        // лишний копийный цикл на каждый запуск не нужен
+        let cur_len = std::fs::metadata(&cur).map(|m| m.len()).unwrap_or(0);
+        let tgt_len = std::fs::metadata(&target).map(|m| m.len()).unwrap_or(0);
+        if tgt_len != cur_len || tgt_len == 0 {
+            std::fs::copy(&cur, &target).map_err(|e| {
+                format!(
+                    "не скопировать в {}: {e} (если установленная копия сейчас запущена — закройте её и запустите заново)",
+                    target.display()
+                )
+            })?;
+            notes = Some(format!("установлено: {}", target.display()));
+        }
     }
-    std::fs::create_dir_all(install_dir())
-        .map_err(|e| format!("не создать папку установки: {e}"))?;
-    // Перезаписываем, только если размер отличается (новая версия) или файла нет —
-    // лишний копийный цикл на каждый запуск не нужен
-    let cur_len = std::fs::metadata(&cur).map(|m| m.len()).unwrap_or(0);
-    let tgt_len = std::fs::metadata(&target).map(|m| m.len()).unwrap_or(0);
-    if tgt_len == cur_len && tgt_len > 0 {
-        return Ok(None);
+    // Ярлыки в Пуске: PROGRAMS\программа и PROGRAMS\деинсталлятор
+    if let Err(e) = create_shortcuts() {
+        notes = match notes {
+            Some(n) => Some(format!("{n}; {e}")),
+            None => Some(e),
+        };
     }
-    std::fs::copy(&cur, &target).map_err(|e| {
-        format!(
-            "не скопировать в {}: {e} (если установленная копия сейчас запущена — закройте её и запустите заново)",
-            target.display()
-        )
-    })?;
-    Ok(Some(format!("установлено: {}", target.display())))
+    Ok(notes)
+}
+
+/// Ярлыки «Rusty Inc»: программа + «Удалить RustyThrottle» (--uninstall).
+fn create_shortcuts() -> Result<(), String> {
+    let dir = start_menu_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("не создать папку меню Пуск: {e}"))?;
+    let exe = installed_exe().display().to_string();
+    let work = install_dir().display().to_string();
+    let menu = dir.display().to_string();
+    let ps = format!(
+        "$s = New-Object -ComObject WScript.Shell; \
+         $a = $s.CreateShortcut('{menu}\\RustyThrottle.lnk'); \
+         $a.TargetPath = '{exe}'; $a.WorkingDirectory = '{work}'; $a.IconLocation = '{exe},0'; $a.Save(); \
+         $u = $s.CreateShortcut('{menu}\\Удалить RustyThrottle.lnk'); \
+         $u.TargetPath = '{exe}'; $u.Arguments = '--uninstall'; $u.WorkingDirectory = '{work}'; $u.IconLocation = '{exe},0'; $u.Save();"
+    );
+    run_hidden(
+        "powershell",
+        &["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &ps],
+    )
+}
+
+/// Удалить старую папку установки (%LOCALAPPDATA%\RustyThrottle) — миграция
+/// в Programs\RustyThrottle; из неё запущены — не трогаем (файл занят).
+pub fn remove_legacy() -> Option<String> {
+    let old = legacy_install_dir();
+    if !old.exists() {
+        return None;
+    }
+    if let Ok(cur) = std::env::current_exe() {
+        if same_file(&cur, &old.join("RustyThrottle.exe")) {
+            return None;
+        }
+    }
+    match std::fs::remove_dir_all(&old) {
+        Ok(_) => Some(format!("убрана старая папка установки {}", old.display())),
+        Err(e) => Some(format!("старая папка {}: {e}", old.display())),
+    }
 }
 
 /// Удалить задачи прошлых версий (RustyThrottle*), кроме канонической \RustyThrottle.
@@ -91,7 +155,7 @@ pub fn is_enabled() -> bool {
 }
 
 /// Включить автозапуск: задача указывает на установленную копию
-/// (%LOCALAPPDATA%\RustyThrottle), а не на то место, откуда запустили.
+/// (%LOCALAPPDATA%\Programs\RustyThrottle), а не на то место, откуда запустили.
 pub fn enable() -> Result<(), String> {
     let exe = installed_exe();
     if !exe.exists() {
@@ -104,6 +168,43 @@ pub fn enable() -> Result<(), String> {
 
 pub fn disable() -> Result<(), String> {
     run(&["/Delete", "/F", "/TN", TASK_NAME])
+}
+
+/// Полное удаление: задача, ярлыки «Rusty Inc», обе папки установки.
+/// Сам exe запущен и не удаляется — папку дочищает отцепленный cmd через 2 с.
+pub fn uninstall() -> Result<String, String> {
+    let mut notes = Vec::new();
+    if disable().is_ok() {
+        notes.push("задача автозапуска удалена");
+    } else {
+        notes.push("задача автозапуска не найдена");
+    }
+    let menu = start_menu_dir();
+    for name in ["RustyThrottle.lnk", "Удалить RustyThrottle.lnk"] {
+        match std::fs::remove_file(menu.join(name)) {
+            Ok(_) => notes.push("ярлык удалён"),
+            Err(_) => notes.push("ярлык не найден"),
+        }
+    }
+    // Папку меню Пуска не трогаем: её используют соседние программы.
+    let cur = std::env::current_exe().ok();
+    let exe = installed_exe();
+    let dir = install_dir();
+    let legacy = legacy_install_dir();
+    let running_from_here = cur.as_deref().map(|c| same_file(c, &exe)).unwrap_or(false);
+    // Отцепленный cmd дочистит папку, когда процесс умрёт и отпустит exe
+    let script = format!(
+        "timeout /t 2 /nobreak >nul & rd /s /q \"{dir}\" & rd /s /q \"{legacy}\"",
+        dir = dir.display(),
+        legacy = legacy.display()
+    );
+    Command::new("cmd")
+        .args(["/c", &script])
+        .creation_flags(0x08000000 | 0x00000008) // CREATE_NO_WINDOW | DETACHED_PROCESS
+        .spawn()
+        .map_err(|e| format!("не запустить дочистку папок: {e}"))?;
+    let _ = running_from_here;
+    Ok(notes.join("; "))
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
@@ -126,5 +227,22 @@ fn run(args: &[&str]) -> Result<(), String> {
             text = String::from_utf8_lossy(&out.stdout).trim().to_string();
         }
         Err(format!("schtasks {}: {}", args[0], text))
+    }
+}
+
+/// Запуск без окна консоли (ярлыки/PowerShell из GUI-процесса).
+fn run_hidden(program: &str, args: &[&str]) -> Result<(), String> {
+    let out = Command::new(program)
+        .args(args)
+        .creation_flags(0x08000000) // CREATE_NO_WINDOW
+        .output()
+        .map_err(|e| format!("{program} не запустился: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{program}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
     }
 }

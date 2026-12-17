@@ -59,9 +59,29 @@ fn app_state(settings: control::Settings) -> Arc<control::AppState> {
     })
 }
 
+/// Хендл single-instance мьютекса: держим до смерти процесса — закрытый
+/// хендл уничтожает объект ядра, и «единственность» перестаёт работать.
+static INSTANCE_HANDLE: AtomicIsize = AtomicIsize::new(0);
+
+/// Отпустить мьютекс заранее — перед спавном обновлённой копии, чтобы новая
+/// копия не ждала нашу смерть (5 с повтора в --after-update — лишь страховка).
+fn release_instance_mutex() {
+    let h = INSTANCE_HANDLE.swap(0, Ordering::SeqCst);
+    if h != 0 {
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(windows::Win32::Foundation::HANDLE(
+                h as *mut core::ffi::c_void,
+            ));
+        }
+    }
+}
+
 pub fn main() {
     if std::env::args().any(|a| a == "--selftest") {
         std::process::exit(selftest());
+    }
+    if std::env::args().any(|a| a == "--uninstall") {
+        std::process::exit(uninstall_cli());
     }
     if std::env::args().any(|a| a == "--install") {
         std::process::exit(install_cli());
@@ -70,31 +90,40 @@ pub fn main() {
         std::process::exit(dry_run_amd());
     }
     let minimized = std::env::args().any(|a| a == "--minimized");
-    // Установленная копия стартует до exit_app старой версии. Не проигрываем
-    // гонку с её single-instance mutex во время снятия лимитов и иконки.
-    if std::env::args().any(|a| a == "--after-update") {
-        for _ in 0..50 {
-            unsafe {
-                let Ok(h) = CreateMutexW(None, false, w!("RustyThrottle_SingleInstance")) else { break };
-                let running = GetLastError() == ERROR_ALREADY_EXISTS;
-                let _ = windows::Win32::Foundation::CloseHandle(h);
-                if !running { break; }
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-    }
+    let after_update = std::env::args().any(|a| a == "--after-update");
 
-    // Один экземпляр: если копия уже работает — показываем её окно и выходим,
-    // иначе после «закрыл крестиком / обновился» накапливались дубли в трее
-    unsafe {
-        let _ = CreateMutexW(None, false, w!("RustyThrottle_SingleInstance"));
-        if GetLastError() == ERROR_ALREADY_EXISTS {
+    // Один экземпляр. Чужой мьютекс может освободиться через мгновение: старый
+    // exe при обновлении ещё умирает, пока новая копия стартует (гонка спавна
+    // и exit_app). Даём грейс 2 с (6 с после обновления) и только потом
+    // считаем себя «вторым»: активируем чужое окно и выходим.
+    let deadline = Instant::now() + Duration::from_secs(if after_update { 6 } else { 2 });
+    while INSTANCE_HANDLE.load(Ordering::SeqCst) == 0 {
+        unsafe {
+            match CreateMutexW(None, false, w!("RustyThrottle_SingleInstance")) {
+                Ok(h) if GetLastError() != ERROR_ALREADY_EXISTS => {
+                    INSTANCE_HANDLE.store(h.0 as isize, Ordering::SeqCst);
+                    break;
+                }
+                Ok(h) => {
+                    let _ = windows::Win32::Foundation::CloseHandle(h);
+                }
+                Err(_) => break,
+            }
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if INSTANCE_HANDLE.load(Ordering::SeqCst) == 0 {
+        // Мьютекс не наш: другая копия работает — показываем её окно и выходим
+        unsafe {
             if let Ok(hwnd) = FindWindowW(None, w!("RustyThrottle — контроль мощности CPU")) {
                 let _ = ShowWindow(hwnd, SW_SHOW);
                 let _ = SetForegroundWindow(hwnd);
             }
-            std::process::exit(0);
         }
+        std::process::exit(0);
     }
 
     let vendor = driver::detect_vendor();
@@ -207,6 +236,10 @@ pub fn main() {
         }
         Ok(_) => {}
         Err(e) => install_notes.push(format!("чистка задач: {e}")),
+    }
+    // Старая папка установки (до ярлыков в Пуске) — убираем, если запущены не из неё
+    if let Some(m) = autostart::remove_legacy() {
+        install_notes.push(m);
     }
     if !install_notes.is_empty() {
         ui.set_status(SharedString::from(install_notes.join("; ")));
@@ -823,6 +856,7 @@ fn update_install(ui: &MainWindow) {
                     ui.set_update_state(0);
                     ui.set_update_status(SharedString::from(""));
                     ui.set_update_message(SharedString::from(""));
+                    release_instance_mutex();
                     if let Err(e) = std::process::Command::new(&exe).args(["--minimized", "--after-update"]).spawn() {
                         ui.set_update_state(3);
                         ui.set_update_text(format!("Не удалось запустить обновление: {e}").into());
@@ -1678,7 +1712,20 @@ fn frequency_label(samples: &[u32]) -> SharedString {
     format!("{:.2} ГГц", freq).into()
 }
 
-/// Установка без GUI и без записей MSR: скопировать exe в %LOCALAPPDATA%,
+/// --uninstall: убрать задачу автозапуска, ярлыки «Rusty Inc» и папки
+/// установки (без GUI; вызывается ярлыком «Удалить RustyThrottle»).
+fn uninstall_cli() -> i32 {
+    match autostart::uninstall() {
+        Ok(m) => println!("удалено: {m}"),
+        Err(e) => {
+            eprintln!("удаление: {e}");
+            return 1;
+        }
+    }
+    0
+}
+
+/// Установка без GUI и без записей MSR: скопировать exe в %LOCALAPPDATA%\Programs,
 /// пересоздать задачу автозапуска (если включена), удалить задачи прошлых версий.
 fn install_cli() -> i32 {
     match autostart::self_install() {

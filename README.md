@@ -52,7 +52,7 @@
 1. Скачайте `RustyThrottle.exe` со страницы [релизов](https://github.com/Ubronies/RustyThrottle/releases/latest) (SHA256 — в файле `RustyThrottle.exe.sha256`).
 2. Запустите — программа сама попросит права администратора (нужны для MSR/SMU).
 3. При первом запуске тихо ставится драйвер [PawnIO](https://github.com/namazso/PawnIO) (один раз на систему) — общесистемный, HVCI-совместимый, с подписанными модулями IntelMSR/RyzenSMU.
-4. Дальше программа копирует себя в `%LOCALAPPDATA%\RustyThrottle` и предлагает автозапуск с Windows (задача планировщика `\RustyThrottle`).
+4. Дальше программа ставится per-user: exe — в `%LOCALAPPDATA%\Programs\RustyThrottle`, ярлыки — в «Пуск → Rusty Inc» (`RustyThrottle` и `Удалить RustyThrottle`), автозапуск — задача планировщика `\RustyThrottle` (старт свернутым в трей). Старая папка `%LOCALAPPDATA%\RustyThrottle` переносится автоматически.
 
 Обновление: программа сама предложит новый релиз — «Обновить» скачает и подменит exe (текущий сохраняется рядом как `.exe.old`).
 
