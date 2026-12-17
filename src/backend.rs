@@ -133,9 +133,10 @@ impl CpuBackend for IntelBackend {
         let stock = *st.stock_ratios.lock().unwrap();
         let hwp = *st.hwp_stock.lock().unwrap();
         let fivr = st.fivr_unlocked.load(Ordering::Relaxed);
+        let bd = st.bd_prochot_unlocked.load(Ordering::Relaxed);
         let tjmax = *st.tjmax.lock().unwrap();
         let base_ratio = (*st.base_mhz.lock().unwrap() / 100) as u8;
-        control::apply(d, s, stock, base_ratio, hwp, fivr, tjmax, log);
+        control::apply(d, s, stock, base_ratio, hwp, fivr, bd, tjmax, log);
     }
 
     fn selftest_info(&self, _d: &Driver) -> Vec<String> {

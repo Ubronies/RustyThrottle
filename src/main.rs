@@ -55,6 +55,7 @@ fn app_state(settings: control::Settings) -> Arc<control::AppState> {
         stock_ratios: Mutex::new(None),
         hwp_stock: Mutex::new(None),
         fivr_unlocked: AtomicBool::new(false),
+        bd_prochot_unlocked: AtomicBool::new(false),
         backend: OnceLock::new(),
     })
 }
@@ -454,6 +455,22 @@ fn init_baseline(ui: &MainWindow, state: &Arc<control::AppState>) {
         }
     }
 
+    // BD PROCHOT (0x1FC): проба «чтение + no-op запись». Подписанный модуль
+    // IntelMSR 2.2.0 его не пропускает (ни чтение, ни запись) — переключатель
+    // появляется сам, если регистр открыт (иная версия модуля / unrestricted).
+    let bd: Result<bool, String> = msr::on_cpu(0, || {
+        let cur = d.read_msr(msr::MSR_POWER_CTL)?;
+        d.write_msr(msr::MSR_POWER_CTL, cur)?;
+        Ok(d.read_msr(msr::MSR_POWER_CTL)? == cur)
+    });
+    match bd {
+        Ok(true) => {
+            state.bd_prochot_unlocked.store(true, Ordering::Relaxed);
+            ui.set_bd_supported(true);
+        }
+        _ => ui.set_bd_supported(false),
+    }
+
     // Зона разгона: принимает ли 0x1AD запись (no-op запись заводского значения)?
     // Если да — редактор открывает +400 МГц сверх заводского максимума.
     let oc: Result<bool, String> = msr::on_cpu(0, || {
@@ -627,6 +644,9 @@ fn apply_config_to_ui(ui: &MainWindow, state: &Arc<control::AppState>) {
     if let Some(off) = s.tcc_offset.filter(|_| !ui.get_is_amd()) {
         ui.set_max_temp_c(ui.get_tj_max_c().saturating_sub(off as i32));
     }
+    if ui.get_bd_supported() {
+        ui.set_bd_prochot_off(s.bd_prochot_off.unwrap_or(false));
+    }
     if let Some(temp) = s.tctl_target.filter(|_| ui.get_is_amd()) {
         ui.set_max_temp_c(temp.clamp(70, 95) as i32);
     }
@@ -674,6 +694,8 @@ fn collect_settings(ui: &MainWindow, tjmax: u32) -> control::Settings {
             let target = ui.get_max_temp_c().clamp(60, tjmax as i32) as u32;
             tjmax.saturating_sub(target).min(63) as u8
         }),
+        bd_prochot_off: (!ui.get_is_amd() && ui.get_bd_supported())
+            .then(|| ui.get_bd_prochot_off()),
         tctl_target: ui.get_is_amd().then(|| ui.get_max_temp_c().clamp(70, 110) as u8),
         // вендор/сигнатура не зависят от UI — apply_and_save переносит их из state
         vendor: String::new(),
@@ -713,8 +735,9 @@ fn apply_and_save(ui: &MainWindow, state: &Arc<control::AppState>, note: &str) {
                 let stock = *state.stock_ratios.lock().unwrap();
                 let hwp = *state.hwp_stock.lock().unwrap();
                 let fivr = state.fivr_unlocked.load(Ordering::Relaxed);
+                let bd = state.bd_prochot_unlocked.load(Ordering::Relaxed);
                 let base_ratio = (*state.base_mhz.lock().unwrap() / 100) as u8;
-                control::apply(d, &s, stock, base_ratio, hwp, fivr, tjmax, &mut |m| lines.push(m));
+                control::apply(d, &s, stock, base_ratio, hwp, fivr, bd, tjmax, &mut |m| lines.push(m));
             }
         }
         // Строка RAPL-лимитов имеет смысл только на Intel
@@ -880,10 +903,29 @@ fn update_install(ui: &MainWindow) {
                     ui.set_update_status(SharedString::from(""));
                     ui.set_update_message(SharedString::from(""));
                     release_instance_mutex();
-                    if let Err(e) = std::process::Command::new(&exe).args(["--minimized", "--after-update"]).spawn() {
-                        ui.set_update_state(3);
-                        ui.set_update_text(format!("Не удалось запустить обновление: {e}").into());
-                        return;
+                    // Через задачу \RustyThrottle Планировщик поднимет новую
+                    // копию с /RL HIGHEST без пароля админа — апдейтер может
+                    // работать и без повышения. Прямой спавн — только когда
+                    // задачи нет (не установлен автозапуск).
+                    let use_task = autostart::is_enabled();
+                    let run = if use_task {
+                        use std::os::windows::process::CommandExt;
+                        std::process::Command::new("schtasks")
+                            .args(["/Run", "/TN", "RustyThrottle"])
+                            .creation_flags(0x08000000) // CREATE_NO_WINDOW
+                            .spawn()
+                    } else {
+                        Err(std::io::Error::new(std::io::ErrorKind::NotFound, "нет задачи"))
+                    };
+                    if run.is_err() {
+                        if let Err(e) = std::process::Command::new(&exe)
+                            .args(["--minimized", "--after-update"])
+                            .spawn()
+                        {
+                            ui.set_update_state(3);
+                            ui.set_update_text(format!("Не удалось запустить обновление: {e}").into());
+                            return;
+                        }
                     }
                     exit_app();
                 }
@@ -1082,6 +1124,8 @@ fn wire_callbacks(ui: &MainWindow, state: &Arc<control::AppState>) {
                     let tj = *st.tjmax.lock().unwrap() as f32;
                     Some(ui.get_editor_max_temp().round().clamp(60.0, tj) as u8)
                 },
+                bd_prochot_off: (!ui.get_is_amd() && ui.get_bd_supported())
+                    .then(|| ui.get_bd_prochot_off()),
             };
             {
                 let mut s = st.settings.lock().unwrap();
@@ -1475,6 +1519,12 @@ fn apply_preset(ui: &MainWindow, state: &Arc<control::AppState>, i: i32) {
             ui.set_max_temp_c((t as i32).clamp(60, tj));
         }
     }
+    // BD PROCHOT: профиль задаёт явно (None — оставить как есть)
+    if let Some(off) = p.bd_prochot_off {
+        if ui.get_bd_supported() {
+            ui.set_bd_prochot_off(off);
+        }
+    }
     apply_and_save(ui, state, &format!("Профиль «{}» применён", p.name));
 }
 
@@ -1554,20 +1604,33 @@ fn hardware_presets(stock_tdp: u32, base_mhz: u32, max_ratio: i32) -> Vec<contro
     let base_ghz = base_mhz as f32 / 1000.0;
     let max_ghz = max_ratio as f32 / 10.0;
     let mid_ghz = (((base_ghz + max_ghz) / 2.0) * 10.0).round() / 10.0;
-    if stock_tdp > 0 && stock_tdp <= 15 {
+    // Старые мобильные U (Skylake и др., 12–18 Вт) без Turbo Boost: потолок
+    // множителей равен базе — занижать частоту нечему и нельзя, Турбо снимает
+    // китайский зажим (BD PROCHOT) и берёт полную базовую частоту.
+    let no_turbo = (max_ratio.max(0) as u32 * 100) <= base_mhz;
+    let bd_default_off = stock_tdp <= 15 && base_ghz <= 2.5;
+    if stock_tdp > 0 && stock_tdp <= 11 {
         // Пассивные нано-ПК (N100/N95): турбо 3.4 ГГц мгновенно уводит пассив
         // в троттлинг — Тихий/Баланс держат и ватты, и потолок частоты.
         vec![
-            control::PresetConfig { name: "Тихий".into(), accent: 0, turbo_mode: 1, max_freq_ghz: 1.8, pl1: 6.0, pl2: 8.0, link_pl2: false, epp_mode: 0, voltage_offset_mv: Some(-50), max_temp_c: Some(85) },
-            control::PresetConfig { name: "Баланс".into(), accent: 1, turbo_mode: 1, max_freq_ghz: 2.0, pl1: 8.0, pl2: 12.0, link_pl2: false, epp_mode: 1, voltage_offset_mv: Some(-30), max_temp_c: Some(90) },
-            control::PresetConfig { name: "Турбо".into(), accent: 2, turbo_mode: 2, max_freq_ghz: max_ghz, pl1: 12.0, pl2: 15.0, link_pl2: false, epp_mode: 2, voltage_offset_mv: Some(-30), max_temp_c: Some(100) },
+            control::PresetConfig { name: "Тихий".into(), accent: 0, turbo_mode: 1, max_freq_ghz: 1.8, pl1: 6.0, pl2: 8.0, link_pl2: false, epp_mode: 0, voltage_offset_mv: Some(-50), max_temp_c: Some(85), bd_prochot_off: None },
+            control::PresetConfig { name: "Баланс".into(), accent: 1, turbo_mode: 1, max_freq_ghz: 2.0, pl1: 8.0, pl2: 12.0, link_pl2: false, epp_mode: 1, voltage_offset_mv: Some(-30), max_temp_c: Some(90), bd_prochot_off: None },
+            control::PresetConfig { name: "Турбо".into(), accent: 2, turbo_mode: 2, max_freq_ghz: max_ghz, pl1: 12.0, pl2: 15.0, link_pl2: false, epp_mode: 2, voltage_offset_mv: Some(-30), max_temp_c: Some(100), bd_prochot_off: bd_default_off.then_some(true) },
+        ]
+    } else if stock_tdp <= 18 && no_turbo {
+        // 15-ваттные U без турбо (i3-6100U и пр.): Тихий — эконом, Баланс —
+        // полный заводской TDP на полной базе, Турбо — разблокировка 20/25.
+        vec![
+            control::PresetConfig { name: "Тихий".into(), accent: 0, turbo_mode: 1, max_freq_ghz: (base_ghz * 0.8 * 10.0).round() / 10.0, pl1: 10.0, pl2: 12.0, link_pl2: false, epp_mode: 0, voltage_offset_mv: None, max_temp_c: Some(85), bd_prochot_off: None },
+            control::PresetConfig { name: "Баланс".into(), accent: 1, turbo_mode: 1, max_freq_ghz: base_ghz, pl1: 15.0, pl2: 18.0, link_pl2: false, epp_mode: 1, voltage_offset_mv: None, max_temp_c: Some(90), bd_prochot_off: None },
+            control::PresetConfig { name: "Турбо".into(), accent: 2, turbo_mode: 2, max_freq_ghz: base_ghz, pl1: 20.0, pl2: 25.0, link_pl2: false, epp_mode: 2, voltage_offset_mv: None, max_temp_c: Some(95), bd_prochot_off: bd_default_off.then_some(true) },
         ]
     } else {
         vec![
-            control::PresetConfig { name: "Тихий".into(), accent: 0, turbo_mode: 0, max_freq_ghz: base_ghz, pl1: (stock * 0.4).round().max(15.0), pl2: (stock * 0.4 * 1.15).round(), link_pl2: true, epp_mode: 0, voltage_offset_mv: Some(-50), max_temp_c: Some(85) },
-            control::PresetConfig { name: "Баланс".into(), accent: 1, turbo_mode: 1, max_freq_ghz: mid_ghz, pl1: (stock * 0.65).round(), pl2: (stock * 0.65 * 1.2).round(), link_pl2: true, epp_mode: 1, voltage_offset_mv: Some(-30), max_temp_c: Some(95) },
+            control::PresetConfig { name: "Тихий".into(), accent: 0, turbo_mode: 0, max_freq_ghz: base_ghz, pl1: (stock * 0.4).round().max(15.0), pl2: (stock * 0.4 * 1.15).round(), link_pl2: true, epp_mode: 0, voltage_offset_mv: Some(-50), max_temp_c: Some(85), bd_prochot_off: None },
+            control::PresetConfig { name: "Баланс".into(), accent: 1, turbo_mode: 1, max_freq_ghz: mid_ghz, pl1: (stock * 0.65).round(), pl2: (stock * 0.65 * 1.2).round(), link_pl2: true, epp_mode: 1, voltage_offset_mv: Some(-30), max_temp_c: Some(95), bd_prochot_off: None },
             // Турбо: множители без ограничений, лимиты сняты (PL1 = 125% TDP)
-            control::PresetConfig { name: "Турбо".into(), accent: 2, turbo_mode: 2, max_freq_ghz: max_ghz, pl1: (stock * 1.25).round(), pl2: stock * 2.0, link_pl2: false, epp_mode: 2, voltage_offset_mv: Some(-30), max_temp_c: Some(100) },
+            control::PresetConfig { name: "Турбо".into(), accent: 2, turbo_mode: 2, max_freq_ghz: max_ghz, pl1: (stock * 1.25).round(), pl2: stock * 2.0, link_pl2: false, epp_mode: 2, voltage_offset_mv: Some(-30), max_temp_c: Some(100), bd_prochot_off: bd_default_off.then_some(true) },
         ]
     }
 }
@@ -1588,6 +1651,7 @@ fn hardware_presets_amd(stock_tdp: u32) -> Vec<control::PresetConfig> {
         epp_mode: 1,
         voltage_offset_mv: None, // Curve Optimizer в v0.2.0 не верифицирован
         max_temp_c: Some(temp),
+        bd_prochot_off: None,
     };
     vec![mk("Тихий", 0, 20.0, 25.0, 75), mk("Баланс", 1, 35.0, 45.0, 85), mk("Турбо", 2, 54.0, 65.0, 95)]
 }
@@ -1686,6 +1750,8 @@ fn start_monitoring(
     // Жёлтая проверка лимита: сколько тиков подряд частота выше потолка
     let over_ticks: Cell<u32> = Cell::new(0);
     let over_active: Cell<bool> = Cell::new(false);
+    // Предупреждение о троттлинге (0x19C) — только при смене состояния
+    let throttle_active: Cell<bool> = Cell::new(false);
     timer.start(slint::TimerMode::Repeated, Duration::from_millis(1500), move || {
         let guard = st.driver.lock().unwrap();
         let Some(d) = guard.as_ref() else { return };
@@ -1713,6 +1779,28 @@ fn start_monitoring(
         let (pkg, watts) = backend.map(|b| b.read_telemetry(d, &st)).unwrap_or((None, None));
         let pkg_c = pkg.unwrap_or(0.0).round() as i32;
         let watts = watts.unwrap_or(-1.0);
+        // Троттлинг прямо сейчас (IA32_THERM_STATUS 0x19C, SDM табл. 2-47):
+        // бит 0 — Thermal Status (перегрев), бит 2 — PROCHOT/FORCEPR#
+        // (внешний зажим — те самые «китайские» 80 % частоты)
+        if !ui.get_is_amd() {
+            let therm = msr::on_cpu(0, || d.read_msr(msr::MSR_IA32_THERM_STATUS)).unwrap_or(0);
+            let hot = therm & 1 != 0;
+            let prochot = therm & (1 << 2) != 0;
+            if (hot || prochot) && !throttle_active.get() {
+                throttle_active.set(true);
+                let why = match (hot, prochot) {
+                    (true, true) => "перегрев + внешний сигнал (PROCHOT)",
+                    (false, true) => "внешний сигнал (PROCHOT)",
+                    _ => "перегрев",
+                };
+                ui.set_status(SharedString::from(format!(
+                    "● Процессор зажат троттлингом: {why}."
+                )));
+                ui.set_status_level(2);
+            } else if !hot && !prochot && throttle_active.get() {
+                throttle_active.set(false);
+            }
+        }
         drop(guard);
         {
             ui.set_temperature(pkg_c);
@@ -2116,5 +2204,26 @@ mod profile_tests {
         assert_eq!(p[0].pl1, 7.);
         assert_eq!(p[2].pl1, 12.);
         assert!(!upgrade_low_power(&mut p, 6));
+    }
+
+    #[test]
+    fn u_chip_no_turbo_profiles() {
+        // i3-6100U (Skylake-U, 15 Вт, турбо нет: множитель 23x == база 2300 МГц)
+        let p = hardware_presets(15, 2300, 23);
+        // Тихий: 10/12 Вт, потолок 80 % базы
+        assert_eq!((p[0].pl1, p[0].pl2), (10., 12.));
+        assert_eq!(p[0].max_freq_ghz, 1.8);
+        // Баланс: полный заводской TDP, частота не ниже базовой
+        assert_eq!((p[1].pl1, p[1].pl2, p[1].max_freq_ghz), (15., 18., 2.3));
+        // Турбо-разблокировка: 20/25, лимита частоты нет, BD PROCHOT снят
+        assert_eq!((p[2].pl1, p[2].pl2, p[2].turbo_mode), (20., 25., 2));
+        assert_eq!(p[2].bd_prochot_off, Some(true));
+        // 18-ваттный чип не получает BD-дефолт (правило ≤ 15 Вт)
+        let q = hardware_presets(18, 2400, 24);
+        assert_eq!(q[2].bd_prochot_off, None);
+        // Турбо-чип (множитель выше базы) — обычная десктопная ветка
+        let r = hardware_presets(15, 1800, 36);
+        let mid = (1.8f32 + 3.6f32) / 2.0 * 10.0;
+        assert_eq!(r[1].max_freq_ghz, mid.round() / 10.0);
     }
 }

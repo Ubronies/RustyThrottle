@@ -40,6 +40,10 @@ pub struct PresetConfig {
     /// Температурный потолок, °C (TCC offset = TjMax − потолок) — при незалоченном 0x1A2.
     #[serde(default)]
     pub max_temp_c: Option<u8>,
+    /// Отключить внешний троттлинг BD PROCHOT (бит 0 в 0x1FC) — против
+    /// «китайских» плат, зажимающих частоту ложным сигналом. None — не трогать.
+    #[serde(default)]
+    pub bd_prochot_off: Option<bool>,
 }
 
 /// Значение EPP (биты 31:24 в 0x774) для режима из профиля.
@@ -74,6 +78,9 @@ pub struct Settings {
     /// TCC Activation Offset (0..63): троттлинг при TjMax − offset.
     #[serde(default)]
     pub tcc_offset: Option<u8>,
+    /// BD PROCHOT выключен (бит 0 в 0x1FC сброшен) — только при открытой записи.
+    #[serde(default)]
+    pub bd_prochot_off: Option<bool>,
     /// Абсолютный потолок температуры, °C — для AMD Tctl Limit (SMU).
     #[serde(default)]
     pub tctl_target: Option<u8>,
@@ -99,6 +106,7 @@ impl Default for Settings {
             epp: None,
             voltage_offset_mv: None,
             tcc_offset: None,
+            bd_prochot_off: None,
             tctl_target: None,
             vendor: String::new(),
             cpu_signature: String::new(),
@@ -122,6 +130,8 @@ pub struct AppState {
     pub hwp_stock: Mutex<Option<u64>>,
     /// FIVR (0x150) открыт для записи — проба при старте (no-op запись/чтение).
     pub fivr_unlocked: AtomicBool,
+    /// BD PROCHOT (0x1FC) открыт на запись — проба при старте (no-op запись).
+    pub bd_prochot_unlocked: AtomicBool,
     /// Бэкенд CPU (Intel/AMD), инициализируется в main.rs после открытия драйвера.
     pub backend: OnceLock<Arc<dyn CpuBackend>>,
 }
@@ -130,6 +140,7 @@ pub struct AppState {
 /// base_ratio = 0 означает «база не определена» (кап не применяем).
 /// hwp_stock = None — регистр 0x774 недоступен (проба при старте), HWP-слой молчит.
 /// fivr_unlocked = false — андервольт 0x150 закрыт BIOS, секция напряжения молчит.
+/// bd_unlocked = false — 0x1FC закрыт модулем, BD PROCHOT-слой молчит.
 #[allow(clippy::too_many_arguments)]
 pub fn apply(
     d: &Driver,
@@ -138,6 +149,7 @@ pub fn apply(
     base_ratio: u8,
     hwp_stock: Option<u64>,
     fivr_unlocked: bool,
+    bd_unlocked: bool,
     tjmax: u32,
     log: &mut dyn FnMut(String),
 ) {
@@ -312,6 +324,29 @@ pub fn apply(
             Err(e) => log(format!("порог троттлинга: {e}")),
         }
     }
+    // BD PROCHOT (0x1FC, бит 0): внешний сигнал троттлинга. «Китайские» платы
+    // зажимают его постоянно — частота срезается до ~80 % базы без перегрева.
+    // Сброс бита — единственный способ снять это зажим программно; watchdog
+    // удерживает (плата может переутверждать сигнал).
+    if let Some(off) = s.bd_prochot_off {
+        if bd_unlocked {
+            let res: Result<bool, String> = msr::on_cpu(0, || {
+                let cur = d.read_msr(msr::MSR_POWER_CTL)?;
+                let target = if off { cur & !1 } else { cur | 1 };
+                if target == cur {
+                    return Ok(true);
+                }
+                d.write_msr(msr::MSR_POWER_CTL, target)?;
+                Ok(d.read_msr(msr::MSR_POWER_CTL)? == target)
+            });
+            match res {
+                Ok(true) if off => log("OK| Внешний троттлинг (BD PROCHOT) отключён.".into()),
+                Ok(true) => log("OK| Внешний троттлинг (BD PROCHOT) включён (сток).".into()),
+                Ok(false) => log("FAIL| Не удалось отключить BD PROCHOT: запись не подтвердилась.".into()),
+                Err(e) => log(format!("FAIL| Не удалось отключить BD PROCHOT: {e}.")),
+            }
+        }
+    }
 }
 
 /// Фоновый поток: раз в 2 с переприменяет значения (Windows/DPTF любит их сбрасывать).
@@ -334,9 +369,10 @@ pub fn spawn_watchdog(state: Arc<AppState>, report: impl Fn(String) + Send + 'st
                         let stock = *state.stock_ratios.lock().unwrap();
                         let hwp = *state.hwp_stock.lock().unwrap();
                         let fivr = state.fivr_unlocked.load(Ordering::Relaxed);
+                        let bd = state.bd_prochot_unlocked.load(Ordering::Relaxed);
                         let tjmax = *state.tjmax.lock().unwrap();
                         let base_ratio = (*state.base_mhz.lock().unwrap() / 100) as u8;
-                        apply(d, &s, stock, base_ratio, hwp, fivr, tjmax, &mut |m| lines.push(m));
+                        apply(d, &s, stock, base_ratio, hwp, fivr, bd, tjmax, &mut |m| lines.push(m));
                     }
                 }
             }

@@ -14,6 +14,9 @@ pub const MSR_TURBO_RATIO_LIMIT: u32 = 0x1AD;
 pub const MSR_TEMPERATURE_TARGET: u32 = 0x1A2;
 pub const MSR_IA32_THERM_STATUS: u32 = 0x19C;
 pub const MSR_PACKAGE_THERM_STATUS: u32 = 0x1B1;
+// BD PROCHOT / POWER_CTL: бит 0 — внешний сигнал троттлинга. На китайских
+// мини-ПК плата часто зажимает его постоянно — частота срезается до ~80 %.
+pub const MSR_POWER_CTL: u32 = 0x1FC;
 // HWP (Hardware P-States): на ноутбуках/N100, где 0x1AD залочен BIOS,
 // потолок частоты режется через 0x774 (Max_Performance), EPP — биты 31:24.
 // Подписанный модуль IntelMSR 2.2.0 эти регистры пока не пропускает — доступ

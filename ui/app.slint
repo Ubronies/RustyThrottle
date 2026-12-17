@@ -994,9 +994,11 @@ export component MainWindow inherits Window {
     in-out property <float> editor-pl2: 58;
     in-out property <bool> editor-link: true;
     in-out property <int> editor-epp: 1;
-    // — FIVR 0x150 / TCC 0x1A2 / зона разгона 0x1AD (пробы при старте) —
+    // — FIVR 0x150 / TCC 0x1A2 / BD PROCHOT 0x1FC / зона разгона 0x1AD (пробы при старте) —
     in property <bool> fivr-unlocked: false;
     in property <bool> tcc-locked: false;
+    in property <bool> bd-supported: false;
+    in-out property <bool> bd-prochot-off: false;
     in property <bool> oc-unlocked: false;
     in property <int> tj-max-c: 100;
     in property <float> slider-max-ghz: 5.1;
@@ -1537,6 +1539,23 @@ export component MainWindow inherits Window {
                     }
 
                     if !root.is-amd: Rectangle { height: 1px; background: Theme.line; }
+
+                    if !root.is-amd: Rectangle { height: 1px; background: Theme.line; }
+
+                    if !root.is-amd && root.bd-supported: HorizontalLayout {
+                        alignment: space-between;
+                        Text {
+                            text: "Отключить внешний троттлинг (BD PROCHOT)";
+                            color: Theme.fg-mid;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                            wrap: word-wrap;
+                        }
+                        Switch {
+                            checked <=> root.bd-prochot-off;
+                            toggled => { root.apply-settings(); }
+                        }
+                    }
 
                     if !root.is-amd: CheckBox {
                         text: "Множители турбо по ядрам (1C–8C):";

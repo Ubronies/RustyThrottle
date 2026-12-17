@@ -69,6 +69,15 @@ pub fn self_install() -> Result<Option<String>, String> {
             notes = Some(format!("установлено: {}", target.display()));
         }
     }
+    // Users (S-1-5-32-545) — запись в папку установки: автообновление должно
+    // работать у обычного юзера без UAC (скачать .exe.new и подменить exe).
+    // Идемпотентно и дёшево — разрешение выдаётся при каждом старте.
+    if let Err(e) = grant_users_write(&install_dir()) {
+        notes = match notes {
+            Some(n) => Some(format!("{n}; права Users: {e}")),
+            None => Some(format!("права Users: {e}")),
+        };
+    }
     // Ярлыки в Пуске: PROGRAMS\программа и PROGRAMS\деинсталлятор
     if let Err(e) = create_shortcuts() {
         notes = match notes {
@@ -274,6 +283,22 @@ fn same_file(a: &Path, b: &Path) -> bool {
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
         (Ok(x), Ok(y)) => x == y,
         _ => false,
+    }
+}
+
+/// Users — Modify на папку установки (с наследованием на файлы): без этого
+/// обычный юзер не сможет подменить exe при автообновлении.
+fn grant_users_write(dir: &Path) -> Result<(), String> {
+    let out = Command::new("icacls")
+        .arg(dir)
+        .args(["/grant", "*S-1-5-32-545:(OI)(CI)M"])
+        .creation_flags(0x08000000) // CREATE_NO_WINDOW
+        .output()
+        .map_err(|e| format!("icacls не запустился: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
     }
 }
 
