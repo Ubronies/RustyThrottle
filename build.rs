@@ -23,11 +23,19 @@ fn main() {
     let ico_path = out.join("app.ico");
     dir.write(std::fs::File::create(&ico_path).unwrap()).unwrap();
 
-    // Ресурсный файл: манифест + иконка приложения
+    // Ресурсный файл: манифест + иконка + VERSIONINFO. Эвристики антивирусов
+    // смотрят метаданные exe: системная утилита без VersionInfo — само по
+    // себе подозрение (Behavior:Win32/Execution.Aim по поведению + пустые
+    // свойства файла). Строки ASCII-only: rc-компилятор читает файл в ANSI.
+    let ver = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".into());
+    let ver_csv = ver.replace('.', ",");
     let rc = out.join("app.rc");
     std::fs::write(
         &rc,
-        format!("1 24 \"{}\"\n1 ICON \"app.ico\"\n", manifest.to_string_lossy().replace('\\', "/")),
+        format!(
+            "1 24 \"{}\"\n1 ICON \"app.ico\"\n1 VERSIONINFO\nFILEVERSION {ver_csv},0\nPRODUCTVERSION {ver_csv},0\nFILEOS 0x40004\nFILETYPE 0x1\nBEGIN\n  BLOCK \"StringFileInfo\"\n  BEGIN\n    BLOCK \"040904B0\"\n    BEGIN\n      VALUE \"CompanyName\", \"Ubronies\"\n      VALUE \"ProductName\", \"RustyThrottle\"\n      VALUE \"FileDescription\", \"RustyThrottle CPU power control\"\n      VALUE \"FileVersion\", \"{ver}.0\"\n      VALUE \"ProductVersion\", \"{ver}.0\"\n      VALUE \"OriginalFilename\", \"RustyThrottle.exe\"\n      VALUE \"LegalCopyright\", \"MIT License\"\n    END\n  END\n  BLOCK \"VarFileInfo\"\n  BEGIN\n    VALUE \"Translation\", 0x409, 0x4B0\n  END\nEND\n",
+            manifest.to_string_lossy().replace('\\', "/")
+        ),
     )
     .unwrap();
     // Манифест обязателен (без него exe стартует без UAC и не получит права на MSR)

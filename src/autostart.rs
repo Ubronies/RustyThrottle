@@ -159,23 +159,16 @@ pub fn self_install() -> Result<Option<String>, String> {
 }
 
 /// Ярлыки «Rusty Inc»: программа + «Удалить RustyThrottle» (--uninstall).
+/// Нативно через IShellLink COM — спавн скрытого PowerShell (WScript.Shell)
+/// был классическим триггером эвристик Defender на unsigned-программах
+/// (Behavior:Win32/Execution.Aim).
 fn create_shortcuts() -> Result<(), String> {
     let dir = start_menu_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("не создать папку меню Пуск: {e}"))?;
     let exe = installed_exe().display().to_string();
     let work = install_dir().display().to_string();
-    let menu = dir.display().to_string();
-    let ps = format!(
-        "$s = New-Object -ComObject WScript.Shell; \
-         $a = $s.CreateShortcut('{menu}\\RustyThrottle.lnk'); \
-         $a.TargetPath = '{exe}'; $a.WorkingDirectory = '{work}'; $a.IconLocation = '{exe},0'; $a.Save(); \
-         $u = $s.CreateShortcut('{menu}\\Удалить RustyThrottle.lnk'); \
-         $u.TargetPath = '{exe}'; $u.Arguments = '--uninstall'; $u.WorkingDirectory = '{work}'; $u.IconLocation = '{exe},0'; $u.Save();"
-    );
-    run_hidden(
-        "powershell",
-        &["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &ps],
-    )
+    create_lnk(&dir.join("RustyThrottle.lnk"), &exe, "", &work)?;
+    create_lnk(&dir.join("Удалить RustyThrottle.lnk"), &exe, "--uninstall", &work)
 }
 
 /// Удалить старые папки установки в профиле (до переезда в ProgramData);
@@ -368,16 +361,7 @@ pub fn enable_user_startup(user: &str) -> Result<(), String> {
     }
     let exe = installed_exe().display().to_string();
     let work = install_dir().display().to_string();
-    let dir_s = dir.display().to_string();
-    let ps = format!(
-        "$s = New-Object -ComObject WScript.Shell; \
-         $a = $s.CreateShortcut('{dir_s}\\RustyThrottle.lnk'); \
-         $a.TargetPath = '{exe}'; $a.WorkingDirectory = '{work}'; $a.IconLocation = '{exe},0'; $a.Save();"
-    );
-    let res = run_hidden(
-        "powershell",
-        &["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &ps],
-    );
+    let res = create_lnk(&dir.join("RustyThrottle.lnk"), &exe, "", &work);
     match &res {
         Ok(_) => diag_log(&format!("enable_user_startup: Startup-ярлык создан ({user})")),
         Err(e) => diag_log(&format!("enable_user_startup: ярлык не создан ({user}): {e}")),
@@ -457,18 +441,123 @@ fn same_file(a: &Path, b: &Path) -> bool {
 }
 
 /// Users — Modify на папку установки (с наследованием на файлы): без этого
-/// обычный юзер не сможет подменить exe при автообновлении.
+/// обычный юзер не сможет подменить exe при автообновлении. Нативно через
+/// SetEntriesInAclW/SetNamedSecurityInfoW — спавн icacls ещё один
+/// узнаваемый эвристиками паттерн наряду со скрытым PowerShell.
 fn grant_users_write(dir: &Path) -> Result<(), String> {
-    let out = Command::new("icacls")
-        .arg(dir)
-        .args(["/grant", "*S-1-5-32-545:(OI)(CI)M"])
-        .creation_flags(0x08000000) // CREATE_NO_WINDOW
-        .output()
-        .map_err(|e| format!("icacls не запустился: {e}"))?;
-    if out.status.success() {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::{ERROR_SUCCESS, HLOCAL, LocalFree};
+    use windows::Win32::Security::Authorization::{
+        GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, EXPLICIT_ACCESS_W,
+        GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, TRUSTEE_IS_GROUP, TRUSTEE_IS_SID,
+        TRUSTEE_W,
+    };
+    use windows::Win32::Security::{
+        ACE_FLAGS, ACL, CreateWellKnownSid, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        PSID, SUB_CONTAINERS_AND_OBJECTS_INHERIT, WinBuiltinUsersSid,
+    };
+    // Modify = DELETE (0x00010000) | GENERIC_EXECUTE | GENERIC_WRITE | GENERIC_READ.
+    // Литералы: GENERIC_* в крейте — типизированные битфлаги, не u32.
+    const MODIFY: u32 = 0x0001_0000 | 0x2000_0000 | 0x4000_0000 | 0x8000_0000;
+    let mut sid = [0u8; 68]; // SID максимум 68 байт
+    let mut sid_len = sid.len() as u32;
+    unsafe {
+        CreateWellKnownSid(
+            WinBuiltinUsersSid,
+            None,
+            Some(PSID(sid.as_mut_ptr().cast())),
+            &mut sid_len,
+        )
+        .map_err(|e| format!("SID «Пользователи»: {e}"))?;
+        let path_w = windows::core::HSTRING::from(dir.display().to_string());
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        let mut dacl: *mut ACL = core::ptr::null_mut();
+        let err = GetNamedSecurityInfoW(
+            &path_w,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            Some(&mut dacl),
+            None,
+            &mut sd,
+        );
+        if err != ERROR_SUCCESS {
+            return Err(format!("чтение прав папки: код {err:?}"));
+        }
+        let ea = EXPLICIT_ACCESS_W {
+            grfAccessPermissions: MODIFY,
+            grfAccessMode: GRANT_ACCESS,
+            grfInheritance: ACE_FLAGS(SUB_CONTAINERS_AND_OBJECTS_INHERIT.0),
+            Trustee: TRUSTEE_W {
+                pMultipleTrustee: core::ptr::null_mut(),
+                MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+                TrusteeForm: TRUSTEE_IS_SID,
+                TrusteeType: TRUSTEE_IS_GROUP,
+                ptstrName: PWSTR(sid.as_mut_ptr() as *mut u16),
+            },
+        };
+        let mut new_dacl: *mut ACL = core::ptr::null_mut();
+        let err = SetEntriesInAclW(Some(&[ea]), Some(dacl), &mut new_dacl);
+        if err != ERROR_SUCCESS {
+            LocalFree(Some(HLOCAL(sd.0)));
+            return Err(format!("правка прав папки: код {err:?}"));
+        }
+        let err = SetNamedSecurityInfoW(
+            &path_w,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            Some(new_dacl),
+            None,
+        );
+        LocalFree(Some(HLOCAL(new_dacl.cast())));
+        LocalFree(Some(HLOCAL(sd.0)));
+        if err != ERROR_SUCCESS {
+            return Err(format!("запись прав папки: код {err:?}"));
+        }
         Ok(())
-    } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+/// Нативное создание .lnk (IShellLink COM + IPersistFile::Save) — без спавна
+/// скрытого PowerShell, который является классическим триггером эвристик
+/// Defender (Behavior:Win32/Execution.Aim) на unsigned-программах.
+fn create_lnk(path: &Path, exe: &str, args: &str, work: &str) -> Result<(), String> {
+    use windows::core::Interface;
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+        COINIT_APARTMENTTHREADED, IPersistFile,
+    };
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    struct ComInit(bool);
+    impl ComInit {
+        fn init() -> Self {
+            Self(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok())
+        }
+    }
+    impl Drop for ComInit {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+    let _com = ComInit::init();
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
+            .map_err(|e| format!("IShellLink: {e}"))?;
+        let hs = |s: &str| windows::core::HSTRING::from(s);
+        link.SetPath(&hs(exe)).map_err(|e| format!("SetPath: {e}"))?;
+        if !args.is_empty() {
+            link.SetArguments(&hs(args)).map_err(|e| format!("SetArguments: {e}"))?;
+        }
+        link.SetWorkingDirectory(&hs(work)).map_err(|e| format!("SetWorkingDirectory: {e}"))?;
+        link.SetIconLocation(&hs(exe), 0).map_err(|e| format!("SetIconLocation: {e}"))?;
+        let pf: IPersistFile = link.cast().map_err(|e| format!("IPersistFile: {e}"))?;
+        pf.Save(&hs(&path.display().to_string()), false)
+            .map_err(|e| format!("Save: {e}"))
     }
 }
 
@@ -485,23 +574,6 @@ fn run(args: &[&str]) -> Result<(), String> {
             text = String::from_utf8_lossy(&out.stdout).trim().to_string();
         }
         Err(format!("schtasks {}: {}", args[0], text))
-    }
-}
-
-/// Запуск без окна консоли (ярлыки/PowerShell из GUI-процесса).
-fn run_hidden(program: &str, args: &[&str]) -> Result<(), String> {
-    let out = Command::new(program)
-        .args(args)
-        .creation_flags(0x08000000) // CREATE_NO_WINDOW
-        .output()
-        .map_err(|e| format!("{program} не запустился: {e}"))?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "{program}: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ))
     }
 }
 
@@ -536,5 +608,27 @@ mod tests {
     #[test]
     fn utf16le_bom_encoding() {
         assert_eq!(utf16le_with_bom("AB"), [0xFF, 0xFE, 0x41, 0x00, 0x42, 0x00]);
+    }
+
+    #[test]
+    fn native_lnk_created() {
+        // IShellLink вместо PowerShell: .lnk реально создаётся и открывается
+        let d = std::env::temp_dir().join(format!("rusty-lnk-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&d);
+        let lnk = d.join("test.lnk");
+        let r = create_lnk(&lnk, "C:\\Windows\\System32\\notepad.exe", "/a", "C:\\Windows");
+        assert!(r.is_ok(), "create_lnk: {r:?}");
+        assert!(lnk.exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn native_acl_grant() {
+        // SetEntriesInAclW/SetNamedSecurityInfoW вместо icacls: права выданы
+        let d = std::env::temp_dir().join(format!("rusty-acl-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&d);
+        let r = grant_users_write(&d);
+        assert!(r.is_ok(), "grant_users_write: {r:?}");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
