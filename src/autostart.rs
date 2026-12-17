@@ -16,6 +16,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_DELAY_UNTIL_REBOOT};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
 const TASK_NAME: &str = "RustyThrottle";
@@ -46,9 +47,13 @@ pub fn diag_log(msg: &str) {
         std::env::var("USERNAME").unwrap_or_else(|_| "-".into()),
         msg
     );
-    // Кап 256 КБ: при превышении начинаем заново (простая ротация).
+    // Кап 256 КБ: при превышении переносим в install.log.1 (параллельные
+    // запуски перемешивают строки, но ничего не теряется целиком).
     let ok = match std::fs::metadata(&file) {
-        Ok(m) if m.len() > 256 * 1024 => std::fs::write(&file, &line).is_ok(),
+        Ok(m) if m.len() > 256 * 1024 => {
+            let _ = std::fs::rename(&file, install_dir().join("install.log.1"));
+            std::fs::write(&file, &line).is_ok()
+        }
         Ok(_) => std::fs::OpenOptions::new()
             .append(true)
             .create(true)
@@ -286,14 +291,26 @@ pub fn enable() -> Result<(), String> {
     if !exe.exists() {
         return Err("программа ещё не установлена — запустите exe один раз".into());
     }
-    // XML-задача группы Users (см. task_xml): UTF-16LE с BOM, как ждёт schtasks
+    // XML-задача группы Users (см. task_xml): UTF-16LE с BOM, как ждёт schtasks.
+    // Имя файла уникально (PID + наносекунды) и создаётся эксклюзивно:
+    // предсказуемое имя в temp = окно для подмены задачи между записью и
+    // чтением schtasks; плюс два процесса (GUI + --install) не дерутся.
     let xml = task_xml();
-    let mut bytes: Vec<u8> = Vec::new();
-    for u in std::iter::once(0xFEFFu16).chain(xml.encode_utf16()) {
-        bytes.extend_from_slice(&u.to_le_bytes());
-    }
-    let xml_path = std::env::temp_dir().join("rustythrottle-task.xml");
-    if std::fs::write(&xml_path, &bytes).is_ok() {
+    let bytes = utf16le_with_bom(&xml);
+    let xml_path = std::env::temp_dir().join(format!(
+        "rustythrottle-task-{}-{}.xml",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0)
+    ));
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&xml_path)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, &bytes));
+    if written.is_ok() {
         let created = run(&[
             "/Create", "/F", "/XML",
             xml_path.to_str().unwrap_or_default(),
@@ -310,7 +327,7 @@ pub fn enable() -> Result<(), String> {
             }
         }
     } else {
-        diag_log("enable: не записать temp XML — пробую fallback");
+        diag_log("enable: не записать temp XML (эксклюзивно) — пробую fallback");
     }
     // Fallback: задача аккаунта, под которым работаем (старый путь)
     let tr = format!("\"{}\" --minimized", exe.display());
@@ -401,6 +418,20 @@ pub fn uninstall(interactive: Option<&str>) -> Result<String, String> {
     let cur = std::env::current_exe().ok();
     let exe = installed_exe();
     let running_from_here = cur.as_deref().map(|c| same_file(c, &exe)).unwrap_or(false);
+    // Собственный exe rd не удалит (файл занят запущенным процессом, а живая
+    // копия в трее может держать его бесконечно) — планировляем переименование
+    // при перезагрузке, остальное дочищает отцепленный cmd.
+    if running_from_here {
+        use std::os::windows::ffi::OsStrExt;
+        let w: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
+        unsafe {
+            let _ = MoveFileExW(
+                windows::core::PCWSTR::from_raw(w.as_ptr()),
+                None,
+                MOVEFILE_DELAY_UNTIL_REBOOT,
+            );
+        }
+    }
     // Отцепленный cmd дочистит папки, когда процесс умрёт и отпустит exe
     let mut dirs = vec![install_dir()];
     dirs.extend(legacy_dirs());
@@ -415,7 +446,6 @@ pub fn uninstall(interactive: Option<&str>) -> Result<String, String> {
         .creation_flags(0x08000000 | 0x00000008) // CREATE_NO_WINDOW | DETACHED_PROCESS
         .spawn()
         .map_err(|e| format!("не запустить дочистку папок: {e}"))?;
-    let _ = running_from_here;
     Ok(notes.join("; "))
 }
 
@@ -472,5 +502,39 @@ fn run_hidden(program: &str, args: &[&str]) -> Result<(), String> {
             "{program}: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         ))
+    }
+}
+
+/// UTF-16LE с BOM — формат, который ждёт schtasks /Create /XML.
+fn utf16le_with_bom(s: &str) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for u in std::iter::once(0xFEFFu16).chain(s.encode_utf16()) {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    bytes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_xml_critical_flags() {
+        // регрессия 0.2.9: schtasks /Create молча ставил «не стартовать на
+        // батарее» — задача глохла на всех ноутбуках; эти флаги никто не
+        // закреплял тестом, поэтому он тут
+        let xml = task_xml();
+        assert!(xml.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
+        assert!(xml.contains("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"));
+        assert!(xml.contains("<GroupId>S-1-5-32-545</GroupId>"));
+        assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
+        assert!(xml.contains("<LogonTrigger/>"));
+        assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+        assert!(xml.contains("<Arguments>--minimized</Arguments>"));
+    }
+
+    #[test]
+    fn utf16le_bom_encoding() {
+        assert_eq!(utf16le_with_bom("AB"), [0xFF, 0xFE, 0x41, 0x00, 0x42, 0x00]);
     }
 }

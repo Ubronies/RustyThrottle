@@ -48,7 +48,13 @@ pub fn logical_count() -> u32 {
 }
 
 /// Выполнить f на указанном логическом процессоре (чтение per-core MSR).
+/// cpu ≥ 64 (вторые группы процессоров, широкие Xeon): SetThreadAffinityMask
+/// работает только внутри группы — выполняем без привязки, честнее было бы
+/// SetThreadGroupAffinity (roadmap).
 pub fn on_cpu<T>(cpu: u32, f: impl FnOnce() -> T) -> T {
+    if cpu >= 64 {
+        return f();
+    }
     unsafe {
         let thread = GetCurrentThread();
         let old = SetThreadAffinityMask(thread, 1usize << cpu);
@@ -230,8 +236,15 @@ pub fn power_unit(v: u64) -> f64 {
     2f64.powi(-((v & 0xF) as i32))
 }
 
-pub fn energy_unit(v: u64) -> f64 {
-    2f64.powi(-(((v >> 8) & 0x1F) as i32))
+/// Единицы энергии: по SDM это 14..=16 (1/16384..1/65536 Дж). Мусор от
+/// нестандартного silicon (например 0 → «1.0 Дж» → тысячи ватт) отсекаем.
+pub fn energy_unit(v: u64) -> Option<f64> {
+    let bits = ((v >> 8) & 0x1F) as i32;
+    if (14..=16).contains(&bits) {
+        Some(2f64.powi(-bits))
+    } else {
+        None
+    }
 }
 
 /// Разбор MSR 0x610 → (PL1 Вт, PL2 Вт, заблокирован BIOS).
@@ -415,6 +428,10 @@ mod tests {
         assert_eq!(MSR_RAPL_POWER_UNIT, 0x606);
         assert_eq!(MSR_PKG_ENERGY_STATUS, 0x611);
         assert_eq!(power_unit(0x3), 0.125);
-        assert_eq!(energy_unit(14 << 8), 1.0 / 16384.0);
+        assert_eq!(energy_unit(14 << 8), Some(1.0 / 16384.0));
+        assert_eq!(energy_unit(16 << 8), Some(1.0 / 65536.0));
+        // мусор в 0x606 (нуль/0x1F) — не «1.0 Дж» с тысячами ватт
+        assert_eq!(energy_unit(0), None);
+        assert_eq!(energy_unit(0x1F << 8), None);
     }
 }

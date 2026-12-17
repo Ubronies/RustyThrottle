@@ -63,6 +63,9 @@ fn app_state(settings: control::Settings) -> Arc<control::AppState> {
 /// Хендл single-instance мьютекса: держим до смерти процесса — закрытый
 /// хендл уничтожает объект ядра, и «единственность» перестаёт работать.
 static INSTANCE_HANDLE: AtomicIsize = AtomicIsize::new(0);
+/// Старт с --minimized (автозапуск): окно не вскакивает само даже когда
+/// найдено обновление — баннер покажется при первом открытии окна.
+static START_MINIMIZED: AtomicBool = AtomicBool::new(false);
 
 /// Отпустить мьютекс заранее — перед спавном обновлённой копии, чтобы новая
 /// копия не ждала нашу смерть (5 с повтора в --after-update — лишь страховка).
@@ -92,6 +95,7 @@ pub fn main() {
     }
     let minimized = std::env::args().any(|a| a == "--minimized");
     let after_update = std::env::args().any(|a| a == "--after-update");
+    START_MINIMIZED.store(minimized, Ordering::Relaxed);
 
     // Один экземпляр. Чужой мьютекс может освободиться через мгновение: старый
     // exe при обновлении ещё умирает, пока новая копия стартует (гонка спавна
@@ -117,11 +121,22 @@ pub fn main() {
         std::thread::sleep(Duration::from_millis(100));
     }
     if INSTANCE_HANDLE.load(Ordering::SeqCst) == 0 {
-        // Мьютекс не наш: другая копия работает — показываем её окно и выходим
+        // Мьютекс не наш: другая копия работает — показываем её и выходим.
+        // Копия может висеть в трее (--minimized): главное окно не создано,
+        // поэтому fallback — предсозданный попап трея («RustyThrottle Tray»).
         unsafe {
-            if let Ok(hwnd) = FindWindowW(None, w!("RustyThrottle — контроль мощности CPU")) {
+            let shown = if let Ok(hwnd) = FindWindowW(None, w!("RustyThrottle — контроль мощности CPU")) {
                 let _ = ShowWindow(hwnd, SW_SHOW);
                 let _ = SetForegroundWindow(hwnd);
+                true
+            } else {
+                false
+            };
+            if !shown {
+                if let Ok(hwnd) = FindWindowW(None, w!("RustyThrottle Tray")) {
+                    let _ = ShowWindow(hwnd, SW_SHOW);
+                    let _ = SetForegroundWindow(hwnd);
+                }
             }
         }
         std::process::exit(0);
@@ -153,7 +168,14 @@ pub fn main() {
     ui.set_cores_l(ModelRc::from(model_l.clone()));
     ui.set_cores_r(ModelRc::from(model_r.clone()));
 
-    let state = app_state(config::load());
+    let (settings, config_warning) = config::load();
+    let state = app_state(settings);
+    if let Some(w) = config_warning {
+        // битый config.json: дефолт применён, но юзер узнаёт (а битый файл
+        // сохранён рядом — лимиты можно вспомнить/перенести)
+        autostart::diag_log(&format!("конфиг: {w}"));
+        ui.set_status(SharedString::from(w));
+    }
 
     // Конфиг, скопированный с машины другого вендора, не применяем к железу:
     // переносим в config.json.bak и создаём пресеты заново под этот CPU
@@ -215,10 +237,7 @@ pub fn main() {
 
     apply_config_to_ui(&ui, &state);
 
-    // Установка (ProgramData\RustyThrottle, общая для машины): копируем себя,
-    // если запущены не оттуда; задача планировщика всегда на установленную
-    // копию; задачи прошлых версий удаляются — в планировщике висит одна.
-    let mut install_notes: Vec<String> = Vec::new();
+    // Стартовый журнал — сразу (дёшево)
     autostart::diag_log(&format!(
         "старт v{}: exe={:?}, интерактивный юзер={:?}, автозапуск включён={}",
         env!("CARGO_PKG_VERSION"),
@@ -226,34 +245,52 @@ pub fn main() {
         interactive_user().unwrap_or_else(|| "-".into()),
         autostart::is_enabled(),
     ));
-    match autostart::self_install() {
-        Ok(Some(m)) => install_notes.push(m),
-        Ok(None) => {}
-        Err(e) => install_notes.push(format!("установка: {e}")),
-    }
-    if autostart::is_enabled() {
-        // Пересоздаём задачу при каждом запуске: она дёшева и гарантирует,
-        // что указывает на свежую установленную копию (idempotent /Create /F)
-        if let Err(e) = autostart::enable() {
-            install_notes.push(format!("задача планировщика: {e}"));
-        }
-        // Юзерская сессия ≠ аккаунт программы: ярлык в Startup юзера
-        sync_user_startup(&mut install_notes);
-    }
-    match autostart::cleanup_stale_tasks() {
-        Ok(list) if !list.is_empty() => {
-            install_notes.push(format!("из планировщика удалены прошлые задачи: {}", list.join(", ")))
-        }
-        Ok(_) => {}
-        Err(e) => install_notes.push(format!("чистка задач: {e}")),
-    }
-    // Старая папка установки (до ярлыков в Пуске) — убираем, если запущены не из неё
-    if let Some(m) = autostart::remove_legacy() {
-        install_notes.push(m);
-    }
-    if !install_notes.is_empty() {
-        autostart::diag_log(&format!("установка: {}", install_notes.join("; ")));
-        ui.set_status(SharedString::from(install_notes.join("; ")));
+
+    // Установка (ProgramData\RustyThrottle) уходит в ФОН: раньше тут синхронно
+    // гонялись копия exe, icacls, два PowerShell-ярлыка и три schtasks — окно
+    // на холодной машине появлялось через несколько секунд. Итог — в статус
+    // (только если он пуст: не затираем ошибки драйвера/конфига).
+    {
+        let weak = ui.as_weak();
+        std::thread::spawn(move || {
+            let mut install_notes: Vec<String> = Vec::new();
+            match autostart::self_install() {
+                Ok(Some(m)) => install_notes.push(m),
+                Ok(None) => {}
+                Err(e) => install_notes.push(format!("установка: {e}")),
+            }
+            if autostart::is_enabled() {
+                // Пересоздаём задачу при каждом запуске: она дёшева и гарантирует,
+                // что указывает на свежую установленную копию (idempotent /Create /F)
+                if let Err(e) = autostart::enable() {
+                    install_notes.push(format!("задача планировщика: {e}"));
+                }
+                // Юзерская сессия ≠ аккаунт программы: ярлык в Startup юзера
+                sync_user_startup(&mut install_notes);
+            }
+            match autostart::cleanup_stale_tasks() {
+                Ok(list) if !list.is_empty() => {
+                    install_notes.push(format!("из планировщика удалены прошлые задачи: {}", list.join(", ")))
+                }
+                Ok(_) => {}
+                Err(e) => install_notes.push(format!("чистка задач: {e}")),
+            }
+            // Старая папка установки (до ярлыков в Пуске) — убираем, если запущены не из неё
+            if let Some(m) = autostart::remove_legacy() {
+                install_notes.push(m);
+            }
+            if !install_notes.is_empty() {
+                autostart::diag_log(&format!("установка: {}", install_notes.join("; ")));
+                let text = install_notes.join("; ");
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = weak.upgrade() {
+                        if ui.get_status().is_empty() {
+                            ui.set_status(SharedString::from(text));
+                        }
+                    }
+                });
+            }
+        });
     }
 
     wire_callbacks(&ui, &state);
@@ -370,6 +407,8 @@ fn init_baseline(ui: &MainWindow, state: &Arc<control::AppState>) {
         } else {
             (15.0, (tdp * 1.25).max(60.0))
         };
+        // «Нано-класс» — явный флаг (раньше маркером было min_watts == 5.0)
+        ui.set_nano_class(min_w == 5.0);
         ui.set_max_watts(max_w as f32);
         ui.set_min_watts(min_w);
         // Текущие PL → ползунки (без управления, пока пользователь не тронет)
@@ -384,6 +423,7 @@ fn init_baseline(ui: &MainWindow, state: &Arc<control::AppState>) {
         *state.stock_tdp.lock().unwrap() = 6;
         ui.set_stock_tdp(6);
         ui.set_min_watts(5.);
+        ui.set_nano_class(true);
         ui.set_max_watts(25.);
         ui.set_pl1_watts(6.);
         ui.set_pl2_watts(8.);
@@ -530,6 +570,7 @@ fn apply_amd_baseline(ui: &MainWindow, state: &Arc<control::AppState>, b: &dyn C
     } else {
         (10.0, 65.0)
     };
+    ui.set_nano_class(min_w == 5.0);
     ui.set_min_watts(min_w);
     ui.set_max_watts(max_w);
     *state.stock_tdp.lock().unwrap() = tdp;
@@ -728,7 +769,7 @@ fn collect_settings(ui: &MainWindow, tjmax: u32) -> control::Settings {
 /// Применить настройки UI к железу и сохранить конфиг.
 fn apply_and_save(ui: &MainWindow, state: &Arc<control::AppState>, note: &str) {
     let tjmax = *state.tjmax.lock().unwrap();
-    if ui.get_pl_managed() && (ui.get_is_amd() || ui.get_min_watts() == 5.0) {
+    if ui.get_pl_managed() && (ui.get_is_amd() || ui.get_nano_class()) {
         let max = ui.get_max_watts();
         let pl1 = ui.get_pl1_watts().clamp(ui.get_min_watts(), max);
         ui.set_pl1_watts(pl1);
@@ -748,6 +789,9 @@ fn apply_and_save(ui: &MainWindow, state: &Arc<control::AppState>, note: &str) {
     let driver = state.driver.lock().unwrap();
     power::force_next();
     if let Some(d) = driver.as_ref() {
+        // Та же сериализация, что у watchdog (control::lock_apply): без неё
+        // watchdog со старым клоном настроек откатывал бы свежие значения UI
+        let _apply_guard = control::lock_apply();
         match state.backend.get() {
             Some(b) => b.apply(d, &s, state, &mut |m| lines.push(m)),
             None => {
@@ -852,7 +896,11 @@ fn update_check(ui: &MainWindow, manual: bool) {
             ui.set_update_text(SharedString::from(format!("Доступна версия {} (у вас {cur})", rel.version)));
             ui.set_update_status(SharedString::from("available"));
             ui.set_update_message(SharedString::from(format!("Доступна версия {} — нажмите «Обновить»", rel.version)));
-            let _ = ui.show(); // окошко с предложением видно и при старте в трей
+            // Старт с --minimized (автозапуск/вход в RDP): окно не выскакивает
+            // само при каждом входе — баннер виден при первом открытии окна
+            if !START_MINIMIZED.load(Ordering::Relaxed) {
+                let _ = ui.show();
+            }
             UPDATE_PENDING.with(|p| *p.borrow_mut() = Some(url));
         });
     });
@@ -921,36 +969,59 @@ fn update_install(ui: &MainWindow) {
                     ui.set_update_state(0);
                     ui.set_update_status(SharedString::from(""));
                     ui.set_update_message(SharedString::from(""));
-                    release_instance_mutex();
-                    // Через задачу \RustyThrottle Планировщик поднимет новую
-                    // копию с /RL HIGHEST без пароля админа — апдейтер может
-                    // работать и без повышения. Прямой спавн — только когда
-                    // задачи нет (не установлен автозапуск).
-                    let use_task = autostart::is_enabled();
-                    let run = if use_task {
+                    // Способ рестарта: повышенный процесс спавнит наследником —
+                    // токен и сессия сохраняются (задача с HighestAvailable
+                    // обычному юзеру повышения не даёт, и exe с
+                    // requireAdministrator в его сессии не стартует).
+                    // Неповышенный апдейтер — через задачу планировщика, с
+                    // ПРОВЕРКОЙ кода выхода (spawn ловил только старт schtasks,
+                    // а не результат — программа умирала «в никуда»).
+                    let launched = if is_elevated() {
+                        std::process::Command::new(&exe)
+                            .args(["--minimized", "--after-update"])
+                            .spawn()
+                            .map(|_| ())
+                            .map_err(|e| e.to_string())
+                    } else {
                         use std::os::windows::process::CommandExt;
                         std::process::Command::new("schtasks")
                             .args(["/Run", "/TN", "RustyThrottle"])
                             .creation_flags(0x08000000) // CREATE_NO_WINDOW
-                            .spawn()
-                    } else {
-                        Err(std::io::Error::new(std::io::ErrorKind::NotFound, "нет задачи"))
+                            .output()
+                            .map_err(|e| e.to_string())
+                            .and_then(|o| {
+                                if o.status.success() {
+                                    Ok(())
+                                } else {
+                                    Err(format!(
+                                        "schtasks /Run вернул код {} — задача может быть выключена или недоступна",
+                                        o.status.code().unwrap_or(-1)
+                                    ))
+                                }
+                            })
                     };
-                    if run.is_ok() {
-                        autostart::diag_log("update: новая копия поднята через задачу \\RustyThrottle");
-                    }
-                    if run.is_err() {
-                        if let Err(e) = std::process::Command::new(&exe)
-                            .args(["--minimized", "--after-update"])
-                            .spawn()
-                        {
-                            autostart::diag_log(&format!("update: не поднять новую копию: {e}"));
+                    match launched {
+                        Ok(_) => {
+                            autostart::diag_log(&format!(
+                                "update: новая копия поднята ({})",
+                                if is_elevated() { "прямой спавн" } else { "задача \\RustyThrottle" }
+                            ));
+                            // мьютекс отпускаем ТОЛЬКО после подтверждённого
+                            // запуска — при неудаче остаёмся живым экземпляром
+                            release_instance_mutex();
+                            exit_app();
+                        }
+                        Err(e) => {
+                            autostart::diag_log(&format!("update: рестарт не удался, остаюсь в старой копии: {e}"));
                             ui.set_update_state(3);
-                            ui.set_update_text(format!("Не удалось запустить обновление: {e}").into());
+                            let msg = format!("Не удалось запустить обновлённую версию: {e}");
+                            ui.set_update_text(msg.clone().into());
+                            ui.set_update_status(SharedString::from("error"));
+                            ui.set_update_message(SharedString::from(msg));
+                            UPDATE_BUSY.store(false, Ordering::Relaxed);
                             return;
                         }
                     }
-                    exit_app();
                 }
                 Err(e) => {
                     ui.set_update_state(3);
@@ -1165,51 +1236,65 @@ fn wire_callbacks(ui: &MainWindow, state: &Arc<control::AppState>) {
         });
     }
 
-    // Автозапуск с Windows: задача всегда на установленную копию
+    // Автозапуск с Windows: задача всегда на установленную копию.
+    // schtasks/PowerShell уходят в фон: тумблер в Slint-колбэке больше не
+    // замирает на время работы дочерних процессов.
     {
         let weak = ui.as_weak();
         let st = state.clone();
         ui.on_toggle_autostart(move |on| {
             let Some(ui) = weak.upgrade() else { return };
-            let res = if on {
-                let r = autostart::enable();
-                // Юзерская сессия ≠ аккаунт программы: Startup-ярлык ему
-                if r.is_ok() {
-                    let mut notes = Vec::new();
-                    sync_user_startup(&mut notes);
-                    if let Some(n) = notes.into_iter().next() {
-                        ui.set_status(SharedString::from(n));
+            let weak_bg = ui.as_weak();
+            let st_bg = st.clone();
+            std::thread::spawn(move || {
+                let weak_note = weak_bg.clone();
+                let res = if on {
+                    let r = autostart::enable();
+                    // Юзерская сессия ≠ аккаунт программы: Startup-ярлык ему
+                    if r.is_ok() {
+                        let mut notes = Vec::new();
+                        sync_user_startup(&mut notes);
+                        if let Some(n) = notes.into_iter().next() {
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(ui) = weak_note.upgrade() {
+                                    ui.set_status(SharedString::from(n));
+                                }
+                            });
+                        }
                     }
-                }
-                r
-            } else {
-                let r = autostart::disable();
-                if r.is_ok() {
-                    if let Some(u) = interactive_user() {
-                        autostart::disable_user_startup(&u);
+                    r
+                } else {
+                    let r = autostart::disable();
+                    if r.is_ok() {
+                        if let Some(u) = interactive_user() {
+                            autostart::disable_user_startup(&u);
+                        }
                     }
-                }
-                r
-            };
-            match res {
-                Ok(_) => {
-                    ui.set_status(SharedString::from(if on {
-                        format!(
-                            "Автозапуск с Windows включён: {} (свернуто в трей)",
-                            autostart::installed_exe().display()
-                        )
-                    } else {
-                        "Автозапуск с Windows отключён".to_string()
-                    }));
-                    let mut s = st.settings.lock().unwrap().clone();
-                    s.close_to_tray = ui.get_close_to_tray();
-                    config::save(&s);
-                }
-                Err(e) => {
-                    ui.set_autostart(false);
-                    ui.set_status(SharedString::from(format!("Автозапуск: {e}")));
-                }
-            }
+                    r
+                };
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(ui) = weak_bg.upgrade() else { return };
+                    match res {
+                        Ok(_) => {
+                            ui.set_status(SharedString::from(if on {
+                                format!(
+                                    "Автозапуск с Windows включён: {} (свернуто в трей)",
+                                    autostart::installed_exe().display()
+                                )
+                            } else {
+                                "Автозапуск с Windows отключён".to_string()
+                            }));
+                            let mut s = st_bg.settings.lock().unwrap().clone();
+                            s.close_to_tray = ui.get_close_to_tray();
+                            config::save(&s);
+                        }
+                        Err(e) => {
+                            ui.set_autostart(false);
+                            ui.set_status(SharedString::from(format!("Автозапуск: {e}")));
+                        }
+                    }
+                });
+            });
         });
     }
 }
@@ -1503,7 +1588,7 @@ fn apply_preset(ui: &MainWindow, state: &Arc<control::AppState>, i: i32) {
             ui.set_disable_turbo(false);
             ui.set_manage_ratios(true);
             let base_ratio = (*state.base_mhz.lock().unwrap() / 100).max(1) as i32;
-            let min = if ui.get_is_amd() || ui.get_min_watts() == 5.0 { 8 } else { base_ratio };
+            let min = if ui.get_is_amd() || ui.get_nano_class() { 8 } else { base_ratio };
             let r = ((p.max_freq_ghz * 10.0).round() as i32).max(min);
             ui.set_ratio_1(r);
             ui.set_ratio_2(r);
@@ -1954,6 +2039,34 @@ fn interactive_user() -> Option<String> {
     }
 }
 
+/// Повышен ли текущий процесс (TokenElevation) — от этого зависит способ
+/// рестарта после обновления: повышенный спавнит наследником (токен и сессия
+/// сохраняются), неповышенный — только через задачу планировщика.
+fn is_elevated() -> bool {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut elev = TOKEN_ELEVATION::default();
+        let mut ret = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elev as *mut TOKEN_ELEVATION as *mut core::ffi::c_void),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret,
+        );
+        let _ = CloseHandle(token);
+        ok.is_ok() && elev.TokenIsElevated != 0
+    }
+}
+
 /// Split-profile: интерактивный юзер ≠ аккаунт программы — задача с
 /// повышением в его сессии не стартует, поэтому ему кладётся Startup-ярлык
 /// (при входе покажет UAC и поднимет программу в его сессии).
@@ -2319,5 +2432,15 @@ mod profile_tests {
         // 45-ваттные APU — прежняя фиксированная таблица (по спеку владельца)
         let h = hardware_presets_amd(45);
         assert_eq!((h[0].pl1, h[1].pl1, h[2].pl1), (20., 35., 54.));
+    }
+
+    #[test]
+    fn status_markers() {
+        // маркеры control::apply красят статус (уровни 1/2/3) — опечатка
+        // префикса прятала бы красный FAIL за нейтральным серым
+        assert_eq!(status_level("OK| Ограничение применено"), (1, "Ограничение применено".into()));
+        assert_eq!(status_level("WARN| превышает лимит"), (2, "превышает лимит".into()));
+        assert_eq!(status_level("FAIL| не удалось"), (3, "не удалось".into()));
+        assert_eq!(status_level("лимиты мощности: PL1=65 Вт"), (0, "лимиты мощности: PL1=65 Вт".into()));
     }
 }

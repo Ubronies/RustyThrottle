@@ -211,6 +211,8 @@ component PresetEditorView inherits Rectangle {
     in property <float> slider-max-freq-ghz: 5.1; // заводской максимум (+0.4 при открытом разгоне)
     in property <float> min-watts: 15;
     in property <float> max-watts: 160;
+    // нано-класс (пассивные ≤ 18 Вт): ползунок частоты от 0.8 ГГц / 8x
+    in property <bool> nano-class: false;
 
     callback cancel();
     callback reset-default(int);
@@ -374,7 +376,7 @@ component PresetEditorView inherits Rectangle {
                                 }
                             }
                             Slider {
-                                minimum: root.is-amd || root.min-watts == 5 ? 0.8 : root.base-freq-ghz;
+                                minimum: root.is-amd || root.nano-class ? 0.8 : root.base-freq-ghz;
                                 maximum: root.slider-max-freq-ghz;
                                 value <=> root.max-freq-ghz;
                             }
@@ -933,6 +935,7 @@ export component MainWindow inherits Window {
     in property <int> stock-tdp: 125;
     in property <float> min-watts: 15;
     in property <float> max-watts: 160;
+    in property <bool> nano-class: false;
     in property <bool> turbo-supported: true;
     // AMD: другие подписи лимитов (STAPM/Fast PPT), свои гейты возможностей
     in property <bool> is-amd: false;
@@ -1349,7 +1352,7 @@ export component MainWindow inherits Window {
                         font-weight: 600;
                     }
                     Slider {
-                        minimum: root.is-amd || root.min-watts == 5 ? 8 : root.base-ratio;
+                        minimum: root.is-amd || root.nano-class ? 8 : root.base-ratio;
                         maximum: root.max-ratio;
                         value <=> root.freq-cap;
                         released(value) => {
@@ -1641,6 +1644,7 @@ export component MainWindow inherits Window {
         slider-max-freq-ghz: root.slider-max-ghz;
         min-watts: root.min-watts;
         max-watts: root.max-watts;
+        nano-class: root.nano-class;
         cancel => { root.editor-cancel(); }
         reset-default(i) => { root.editor-reset(i); }
         save-preset(i) => { root.editor-save(i); }

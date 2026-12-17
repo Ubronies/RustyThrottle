@@ -72,6 +72,10 @@ fn run_tray(
     popup_cb: impl Fn(f64, f64) + Send + Sync + Clone + 'static,
     ready: Sender<u32>,
 ) -> Result<(), String> {
+    // thread_id отдаём ДО build(): иконка при входе в систему может не
+    // добавиться (Explorer ещё поднимается) — main не должен висеть вечно
+    // на recv с уже занятым single-instance мьютексом (зомби-процесс).
+    let _ = ready.send(unsafe { GetCurrentThreadId() });
     // _tray нельзя ронять: Drop убирает иконку — живёт до конца бесконечного цикла.
     let tray = TrayIconBuilder::new()
         .with_icon(icon_for(initial))
@@ -93,7 +97,6 @@ fn run_tray(
         }
     }));
     // Окно и очередь сообщений созданы. В простое поток не просыпается.
-    let _ = ready.send(unsafe { GetCurrentThreadId() });
     loop {
         unsafe {
             let mut msg = MSG::default();

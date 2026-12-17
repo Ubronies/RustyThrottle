@@ -97,25 +97,33 @@ impl CpuBackend for IntelBackend {
 
     fn read_telemetry(&self, d: &Driver, st: &AppState) -> Telemetry {
         let tjmax = *st.tjmax.lock().unwrap();
-        let pkg = msr::temp_from_status(
-            d.read_msr(msr::MSR_PACKAGE_THERM_STATUS).unwrap_or(0),
-            tjmax,
-        )
-        .unwrap_or(0) as f32;
+        // tjmax == 0 (0x1A2 не читается) → температуры фикция; сбой чтения
+        // 0x1B1 → None («—» в UI), а не честные «0 °C»
+        let pkg = if tjmax > 0 {
+            msr::temp_from_status(
+                d.read_msr(msr::MSR_PACKAGE_THERM_STATUS).unwrap_or(0),
+                tjmax,
+            )
+            .map(|t| t as f32)
+        } else {
+            None
+        };
         let mut watts = None;
         if let Ok(u) = d.read_msr(msr::MSR_RAPL_POWER_UNIT) {
-            let unit = msr::energy_unit(u);
-            let e = d.read_msr(msr::MSR_PKG_ENERGY_STATUS).unwrap_or(0) as u32;
-            let now = Instant::now();
-            if let Some((pe, pt)) = self.prev_energy.lock().unwrap().replace((e, now)) {
-                let raw = if e >= pe { e - pe } else { (u32::MAX - pe) + e + 1 };
-                let dt = now.duration_since(pt).as_secs_f64();
-                if dt > 0.2 {
-                    watts = Some((raw as f64 * unit / dt) as f32);
+            if let Some(unit) = msr::energy_unit(u) {
+                let e = d.read_msr(msr::MSR_PKG_ENERGY_STATUS).unwrap_or(0) as u32;
+                let now = Instant::now();
+                if let Some((pe, pt)) = self.prev_energy.lock().unwrap().replace((e, now)) {
+                    let raw = if e >= pe { e - pe } else { (u32::MAX - pe) + e + 1 };
+                    let dt = now.duration_since(pt).as_secs_f64();
+                    if dt > 0.2 {
+                        // кламп как у AMD-пути: мусор счётчика не рисует тысячи ватт
+                        watts = Some(((raw as f64 * unit / dt) as f32).clamp(0.0, 1500.0));
+                    }
                 }
             }
         }
-        (Some(pkg), watts)
+        (pkg, watts)
     }
 
     fn core_temps(&self, d: &Driver, n: usize, tjmax: u32) -> Vec<u32> {
@@ -288,7 +296,8 @@ struct AmdEnergy {
 impl AmdEnergy {
     fn open() -> Result<Self, String> {
         let driver = Driver::amd_energy()?;
-        let unit = msr::energy_unit(driver.read_msr(0xc0010299)?);
+        let unit = msr::energy_unit(driver.read_msr(0xc0010299)?)
+            .ok_or("некорректные единицы энергии (0xc0010299)")?;
         let prev = (driver.read_msr(0xc001029b)? as u32, Instant::now());
         Ok(Self { driver, unit, prev })
     }
@@ -314,6 +323,9 @@ pub struct AmdBackend {
     mailbox: Option<(Mailbox, CmdSet)>,
     table_ver: u32,
     base: u32,
+    /// fallback: модуль RyzenSMU не поднялся — apply всё равно держит частоту
+    /// через Windows-политику (dry_run ≠ fallback: dry-run только печатает).
+    fallback: bool,
     stapm_limit: Option<f32>,
     dry_run: bool,
 }
@@ -323,7 +335,10 @@ impl AmdBackend {
     pub fn init(d: &Driver) -> Result<AmdBackend, String> {
         pci_lock(|| {
             let mut out = [0u64; 1];
-            d.raw("ioctl_get_code_name", &[], &mut out)?;
+            let n = d.raw("ioctl_get_code_name", &[], &mut out)?;
+            if n != 1 {
+                return Err(format!("ioctl_get_code_name: получено {n} значений"));
+            }
             let code = out[0] as u32;
 
             let mut out2 = [0u64; 2];
@@ -340,31 +355,36 @@ impl AmdBackend {
             let stapm = match d.raw("ioctl_read_pm_table", &[], &mut t) {
                 Ok(n) if n >= 1 => {
                     let v = f32::from_le_bytes(((t[0] & 0xFFFF_FFFF) as u32).to_le_bytes());
-                    v.is_finite().then_some(v)
+                    // фильтр: не-STAPM мусор (0.0, 1e-42 finite) валит шкалу в 0
+                    (v.is_finite() && (5.0..250.0).contains(&v)).then_some(v)
                 }
                 _ => None,
             };
             Ok((code, table_ver, stapm))
         })
-        .map(|(code, table_ver, stapm)| Self::build(code, table_ver, false, stapm))
+        .map(|(code, table_ver, stapm)| Self::build(code, table_ver, false, stapm, false))
     }
 
     /// Для --dry-run-amd: без драйвера и железа.
     pub fn dry_run(code: u32) -> AmdBackend {
-        Self::build(code, 0, true, None)
+        Self::build(code, 0, true, None, false)
     }
 
     /// Аварийный бэкенд: модуль RyzenSMU не инициализировался — без телеметрии.
+    /// В apply Windows-политика частоты всё равно работает (железа не требует).
     pub fn fallback() -> AmdBackend {
-        Self::build(255, 0, true, None)
+        Self::build(255, 0, true, None, true)
     }
 
-    fn build(code: u32, table_ver: u32, dry_run: bool, stapm_limit: Option<f32>) -> AmdBackend {
+    fn build(code: u32, table_ver: u32, dry_run: bool, stapm_limit: Option<f32>, fallback: bool) -> AmdBackend {
         let setup = command_setup(code);
         let base = registry_mhz().unwrap_or_else(|| {
-            if std::arch::x86_64::__cpuid(0).eax >= 0x16 {
+            let r = if std::arch::x86_64::__cpuid(0).eax >= 0x16 {
                 std::arch::x86_64::__cpuid(0x16).eax
-            } else { 0 }
+            } else { 0 };
+            // лист 0x16 бывает нулём/мусором (hypervisor, кривой BIOS) —
+            // валидируем как registry-путь
+            if (400..=8000).contains(&r) { r } else { 0 }
         });
         AmdBackend {
             energy: Mutex::new(if dry_run { None } else { AmdEnergy::open().ok() }),
@@ -382,6 +402,7 @@ impl AmdBackend {
             base,
             stapm_limit,
             dry_run,
+            fallback,
         }
     }
 
@@ -451,8 +472,12 @@ impl AmdBackend {
                     None
                 }
             };
-            // Живое потребление: STAPM current (офсет 0x4, все версии таблиц)
-            watts = watts.or_else(|| f(0x4).filter(|v| *v > 0.1 && *v < 250.0));
+            // Живое потребление: STAPM current (офсет 0x4) — только при
+            // распознанной версии таблицы: на новой раскладке это произвольное
+            // поле, и мусор рисовался бы как «пакет N Вт»
+            if self.offsets().is_some() {
+                watts = watts.or_else(|| f(0x4).filter(|v| *v > 0.1 && *v < 250.0));
+            }
             if let Some((_, t_off)) = self.offsets() {
                 temp = temp.or_else(|| f(t_off).filter(|v| *v > 20.0 && *v < 110.0));
             }
@@ -484,12 +509,14 @@ impl CpuBackend for AmdBackend {
     }
 
     fn apply(&self, d: &Driver, s: &Settings, _st: &AppState, log: &mut dyn FnMut(String)) {
-        if self.dry_run {
+        if self.dry_run && !self.fallback {
             for line in self.build_commands(s) {
                 log(line);
             }
             return;
         }
+        // Windows-политика не требует железа — работает и в fallback
+        // (модуль RyzenSMU не поднялся): раньше «турбо выкл» молча не делал ничего
         if let Some(off) = s.turbo_off {
             let mhz = if off { self.base } else {
                 s.turbo_ratios.map(|v| v[0] as u32 * 100).unwrap_or(0)
@@ -502,10 +529,14 @@ impl CpuBackend for AmdBackend {
             }
         }
         let Some((mb, set)) = self.mailbox else {
-            log(format!(
-                "AMD {}: лимиты мощности SMU недоступны",
-                self.caps.codename
-            ));
+            if self.fallback {
+                log("AMD: SMU недоступен — ватты не применяются, частота держится профилем Windows".into());
+            } else {
+                log(format!(
+                    "AMD {}: лимиты мощности SMU недоступны",
+                    self.caps.codename
+                ));
+            }
             return;
         };
         let mw = |w: f64| (w * 1000.0).round() as i64;

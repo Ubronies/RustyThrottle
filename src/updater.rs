@@ -49,6 +49,10 @@ pub fn parse_release(json: &str) -> Option<Release> {
 
 /// GET по https через WinHTTP (прокси системы, редиректы сам). Тело ответа целиком;
 /// `progress(скачано, всего)`, всего = 0 — размер неизвестен.
+/// Кап тела ответа: exe ~21 МБ, но сервер/прокси может лить что угодно —
+/// без лимита медленная отдача копится в память бесконечно.
+const BODY_CAP: usize = 256 * 1024 * 1024;
+
 pub fn https_get(url: &str, mut progress: impl FnMut(u64, u64)) -> Result<Vec<u8>, String> {
     use windows_sys::Win32::Networking::WinHttp::*;
     let rest = url.strip_prefix("https://").ok_or("только https")?;
@@ -84,6 +88,7 @@ pub fn https_get(url: &str, mut progress: impl FnMut(u64, u64)) -> Result<Vec<u8
             let mut n = 0u32;
             if WinHttpReadData(r.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut n) == 0 { return Err(err("обрыв загрузки")); }
             if n == 0 { break; }
+            if body.len() + n as usize > BODY_CAP { return Err("ответ больше 256 МБ — это не наш exe".into()); }
             body.extend_from_slice(&buf[..n as usize]);
             progress(body.len() as u64, total as u64);
         }
@@ -102,10 +107,23 @@ pub fn latest() -> Result<Option<Release>, String> {
 
 fn old_path(exe: &Path) -> PathBuf { exe.with_extension("exe.old") }
 
+/// Заголовок PE: machine (offset e_lfanew+4) — x64 = 0x8664. Чужая архитектура
+/// (ARM64-сборка в релизе) проходит gate «MZ», свапается и программа не
+/// стартует — проверяем до подмены.
+fn is_x64_pe(bytes: &[u8]) -> bool {
+    if bytes.len() < 0x40 || !bytes.starts_with(b"MZ") { return false; }
+    let e_lfanew = u32::from_le_bytes(bytes[0x3C..0x40].try_into().unwrap()) as usize;
+    let machine_at = e_lfanew + 4;
+    bytes.len() >= machine_at + 2
+        && bytes[e_lfanew..e_lfanew + 4] == *b"PE\0\0"
+        && u16::from_le_bytes(bytes[machine_at..machine_at + 2].try_into().unwrap()) == 0x8664
+}
+
 /// Новый exe на место `exe`: текущий → `.old` (запущенный exe переименовать можно, удалить — нет).
 pub fn swap_in(exe: &Path, new_bytes: &[u8]) -> Result<(), String> {
     // exe Windows начинается с «MZ»: страница с ошибкой вместо файла не заменит программу
     if new_bytes.len() < 64 * 1024 || !new_bytes.starts_with(b"MZ") { return Err("скачался не exe".into()); }
+    if !is_x64_pe(new_bytes) { return Err("скачанный exe не для Windows x64".into()); }
     let tmp = exe.with_extension("exe.new");
     std::fs::write(&tmp, new_bytes).map_err(|e| format!("{}: {e}", tmp.display()))?;
     let old = old_path(exe);
@@ -119,8 +137,11 @@ pub fn swap_in(exe: &Path, new_bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// На старте: убрать `.old`, оставшийся от прошлого обновления.
-pub fn cleanup(exe: &Path) { let _ = std::fs::remove_file(old_path(exe)); }
+/// На старте: убрать `.old`/`.new`, оставшиеся от прошлого обновления.
+pub fn cleanup(exe: &Path) {
+    let _ = std::fs::remove_file(old_path(exe));
+    let _ = std::fs::remove_file(exe.with_extension("exe.new"));
+}
 
 #[cfg(test)]
 mod tests {
@@ -150,6 +171,29 @@ mod tests {
         assert_eq!(parse_release("not json"), None);
     }
 
+    /// Минимальный валидный PE x64 (MZ + DOS-стаб + PE\0\0 + machine 0x8664).
+    fn fake_exe(fill: u8) -> Vec<u8> {
+        let mut v = vec![0x4Du8, 0x5A];
+        v.resize(0x40, fill);
+        v[0x3C..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+        v.extend_from_slice(b"PE\0\0");
+        v.extend_from_slice(&0x8664u16.to_le_bytes());
+        v.resize(70 * 1024, fill);
+        v
+    }
+
+    #[test]
+    fn x64_pe_gate() {
+        assert!(is_x64_pe(&fake_exe(7)));
+        // ARM64 (0xAA64) в релизе не должен пройти свап — программа бы молча не стартовала
+        let mut arm = fake_exe(7);
+        let machine_at = 0x40 + 4;
+        arm[machine_at..machine_at + 2].copy_from_slice(&0xAA64u16.to_le_bytes());
+        assert!(!is_x64_pe(&arm));
+        assert!(!is_x64_pe(b"MZ"));
+        assert!(!is_x64_pe(&[0u8; 32]));
+    }
+
     #[test]
     fn swap_replaces_exe_and_keeps_old() {
         let d = std::env::temp_dir().join(format!("rusty-throttle-test-{}", std::process::id()));
@@ -157,8 +201,7 @@ mod tests {
         std::fs::create_dir_all(&d).unwrap();
         let exe = d.join("RustyThrottle.exe");
         std::fs::write(&exe, b"MZold").unwrap();
-        let mut new = b"MZ".to_vec();
-        new.resize(70 * 1024, 7);
+        let new = fake_exe(7);
         swap_in(&exe, &new).unwrap();
         assert_eq!(std::fs::read(&exe).unwrap(), new);
         assert_eq!(std::fs::read(old_path(&exe)).unwrap(), b"MZold");

@@ -60,27 +60,55 @@ pub struct Driver {
     handle: HANDLE,
 }
 
+/// Захват именованного мьютекса на время тихой установки PawnIO.
+struct InstallGuard(HANDLE);
+
+impl Drop for InstallGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe { let _ = CloseHandle(self.0); }
+        }
+    }
+}
+
+fn install_lock() -> InstallGuard {
+    use windows::core::w;
+    use windows::Win32::System::Threading::CreateMutexW;
+    let h = unsafe { CreateMutexW(None, true, w!("Global\\RustyThrottle_PawnIO_Install")) };
+    InstallGuard(h.unwrap_or_default())
+}
+
 // HANDLE — обычный kernel-хендл, DeviceIoControl безопасно вызывать из любого потока.
 unsafe impl Send for Driver {}
 
 impl Driver {
     pub fn open(vendor: Vendor) -> Result<Driver, String> {
-        let handle = match open_device() {
-            Ok(h) => h,
-            Err(e) => {
-                // Драйвера ещё нет — тихо ставим (раз на систему) и ждём появления.
-                install_pawnio()?;
-                let mut h = None;
-                for _ in 0..30 {
-                    if let Ok(x) = open_device() {
-                        h = Some(x);
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(100));
+        // Ретраи: служба/devnode поднимаются дольше 3 с на медленных машинах
+        // (Defender сканирует свежий установщик). Гонку первой установки двух
+        // процессов (автозапуск + ручной клик) закрывает именованный мьютекс:
+        // без него оба ставили PawnIO — конфликт DriverStore.
+        let mut handle = None;
+        let mut first_err = String::new();
+        for attempt in 0..40 {
+            match open_device() {
+                Ok(h) => {
+                    handle = Some(h);
+                    break;
                 }
-                h.ok_or_else(|| format!("драйвер PawnIO установлен, но устройство не открылось: {e}"))?
+                Err(e) => {
+                    if attempt == 0 {
+                        first_err = e;
+                        let _install_guard = install_lock();
+                        install_pawnio()?;
+                    } else if attempt == 39 {
+                        first_err = e;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
             }
-        };
+        }
+        let handle = handle
+            .ok_or_else(|| format!("драйвер PawnIO установлен, но устройство не открылось: {first_err}"))?;
         let module = match vendor {
             Vendor::Intel => MODULE_BYTES_INTEL,
             Vendor::Amd => MODULE_BYTES_AMD,

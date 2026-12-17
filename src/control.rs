@@ -16,6 +16,19 @@ use crate::msr;
 /// телеметрии сравнивает с ним фактическую частоту (жёлтый статус).
 pub static FREQ_CAP_MHZ: AtomicU32 = AtomicU32::new(0);
 
+/// Сериализация apply: UI-поток (клик по пресету) и watchdog-поток оба делают
+/// read-modify-write MSR — без общей блокировки watchdog со старым клоном
+/// настроек откатывал свежие значения UI на 2 с.
+pub static APPLY_LOCK: Mutex<()> = Mutex::new(());
+
+/// Захватить APPLY_LOCK (устойчиво к poisoning — состояние MSR не портилось).
+pub fn lock_apply() -> std::sync::MutexGuard<'static, ()> {
+    match APPLY_LOCK.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
 /// Частота по-русски: «1,80 ГГц» (запятая, всегда 2 знака).
 pub fn ghz_text(mhz: u32) -> String {
     format!("{:.2}", mhz as f64 / 1000.0).replace('.', ",")
@@ -186,27 +199,46 @@ pub fn apply(
             res_1ad = Some(res);
         }
 
-        // Слой 2: HWP 0x774 — Max_Performance (биты 15:8) + EPP (биты 31:24),
-        // остальные поля (Min, Desired, Package) сохраняем из текущего значения.
+        // Слой 2: HWP 0x774 — Max_Performance (биты 15:8) + EPP (биты 31:24).
+        // 0x774 — регистр ЛОГИЧЕСКОГО ЯДРА: пишем и верифицируем на каждом
+        // CPU (раньше писали только на ядре текущего потока — лимит стоял
+        // на одном ядре, остальные продолжали бустить).
         let mut res_hwp: Option<Result<bool, String>> = None;
         if let Some(stock774) = hwp_stock {
-            let res = d.read_msr(msr::MSR_HWP_REQUEST).and_then(|cur| {
-                let target = if managed {
-                    let t =
-                        msr::hwp_with_max_perf(cur, cap.ok_or("потолок частоты не определён")?);
-                    msr::hwp_with_epp(t, s.epp.unwrap_or_else(|| msr::hwp_epp(cur)))
-                } else if s.epp.is_some() {
-                    msr::hwp_with_epp(stock774, s.epp.unwrap())
-                } else {
-                    stock774
-                };
-                if cur == target {
-                    return Ok(true);
+            let mut all_ok = true;
+            let mut err: Option<String> = None;
+            for cpu in 0..msr::logical_count() {
+                let r = msr::on_cpu(cpu, || {
+                    d.read_msr(msr::MSR_HWP_REQUEST).and_then(|cur| {
+                        let target = if managed {
+                            let t =
+                                msr::hwp_with_max_perf(cur, cap.ok_or("потолок частоты не определён")?);
+                            msr::hwp_with_epp(t, s.epp.unwrap_or_else(|| msr::hwp_epp(cur)))
+                        } else if s.epp.is_some() {
+                            msr::hwp_with_epp(stock774, s.epp.unwrap())
+                        } else {
+                            stock774
+                        };
+                        if cur == target {
+                            return Ok(true);
+                        }
+                        d.write_msr(msr::MSR_HWP_REQUEST, target)?;
+                        Ok(d.read_msr(msr::MSR_HWP_REQUEST)? == target)
+                    })
+                });
+                match r {
+                    Ok(true) => {}
+                    Ok(false) => all_ok = false,
+                    Err(e) => {
+                        err = Some(e);
+                        break;
+                    }
                 }
-                d.write_msr(msr::MSR_HWP_REQUEST, target)?;
-                Ok(d.read_msr(msr::MSR_HWP_REQUEST)? == target)
+            }
+            res_hwp = Some(match err {
+                Some(e) => Err(e),
+                None => Ok(all_ok),
             });
-            res_hwp = Some(res);
         }
 
         // Сводка для пользователя: результат, а не названия регистров. Уровень
@@ -236,29 +268,36 @@ pub fn apply(
         } else {
             0
         };
-        let power = crate::power::set_max_mhz(cap_mhz);
         // Действующий потолок для живой проверки: MSR сильнее power-профиля
         let eff_cap = if msr_freq_ok { msr_cap_mhz } else { cap_mhz };
-        let prev_cap = FREQ_CAP_MHZ.swap(eff_cap, Ordering::Relaxed);
-        let power_ok = power.is_ok();
-        if eff_cap > 0 && (msr_freq_ok || power_ok) {
-            log(format!("OK| Ограничение {} ГГц применено.", ghz_text(eff_cap)));
-        } else if eff_cap == 0 && prev_cap > 0 {
-            log("OK| Ограничение частоты снято.".into());
-        }
-        match power {
-            Err(e) if eff_cap > 0 && !msr_freq_ok => {
-                let detail = match (&res_1ad, &res_hwp) {
-                    (Some(Err(e)), _) => e.clone(),
-                    (_, Some(Err(e))) => e.clone(),
-                    _ => "запись не подтвердилась".into(),
-                };
-                log(format!("FAIL| Не удалось применить ограничение ({detail}; профиль питания: {e})."));
+        // turbo_off при неопределённой базе (0xCE = 0): 0 в PROCFREQMAX
+        // значит «снять ограничение», а пользователь просил ограничить.
+        // Не пишем 0 и не трогаем действующий потолок — честный FAIL.
+        if turbo_off && cap_mhz == 0 && !msr_freq_ok {
+            log("FAIL| Ограничение частоты не применено: базовая частота CPU не определена.".into());
+        } else {
+            let power = crate::power::set_max_mhz(cap_mhz);
+            let prev_cap = FREQ_CAP_MHZ.swap(eff_cap, Ordering::Relaxed);
+            let power_ok = power.is_ok();
+            if eff_cap > 0 && (msr_freq_ok || power_ok) {
+                log(format!("OK| Ограничение {} ГГц применено.", ghz_text(eff_cap)));
+            } else if eff_cap == 0 && prev_cap > 0 {
+                log("OK| Ограничение частоты снято.".into());
             }
-            Err(e) if eff_cap == 0 => {
-                log(format!("FAIL| Не удалось снять ограничение частоты ({e})."));
+            match power {
+                Err(e) if eff_cap > 0 && !msr_freq_ok => {
+                    let detail = match (&res_1ad, &res_hwp) {
+                        (Some(Err(e)), _) => e.clone(),
+                        (_, Some(Err(e))) => e.clone(),
+                        _ => "запись не подтвердилась".into(),
+                    };
+                    log(format!("FAIL| Не удалось применить ограничение ({detail}; профиль питания: {e})."));
+                }
+                Err(e) if eff_cap == 0 => {
+                    log(format!("FAIL| Не удалось снять ограничение частоты ({e})."));
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
     if s.pl1.is_some() || s.pl2.is_some() {
@@ -315,11 +354,12 @@ pub fn apply(
             Ok(d.read_msr(msr::MSR_TEMPERATURE_TARGET)? == target)
         });
         match res {
-            Ok(true) => log(format!(
+            Ok(true) if tjmax > off as u32 => log(format!(
                 "порог троттлинга: {} °C (TCC offset {})",
                 tjmax.saturating_sub(off as u32),
                 off
             )),
+            Ok(true) => log("порог троттлинга: записан, но TjMax не определён (0x1A2 не читается)".to_string()),
             Ok(false) => log("порог троттлинга: запись не подтвердилась".to_string()),
             Err(e) => log(format!("порог троттлинга: {e}")),
         }
@@ -330,15 +370,33 @@ pub fn apply(
     // удерживает (плата может переутверждать сигнал).
     if let Some(off) = s.bd_prochot_off {
         if bd_unlocked {
-            let res: Result<bool, String> = msr::on_cpu(0, || {
-                let cur = d.read_msr(msr::MSR_POWER_CTL)?;
-                let target = if off { cur & !1 } else { cur | 1 };
-                if target == cur {
-                    return Ok(true);
+            // 0x1FC — тоже регистр логического ядра: пишем на каждом CPU
+            // (плата может переутверждать сигнал на отдельных ядрах).
+            let mut all_ok = true;
+            let mut err: Option<String> = None;
+            for cpu in 0..msr::logical_count() {
+                let r = msr::on_cpu(cpu, || {
+                    let cur = d.read_msr(msr::MSR_POWER_CTL)?;
+                    let target = if off { cur & !1 } else { cur | 1 };
+                    if target == cur {
+                        return Ok(true);
+                    }
+                    d.write_msr(msr::MSR_POWER_CTL, target)?;
+                    Ok(d.read_msr(msr::MSR_POWER_CTL)? == target)
+                });
+                match r {
+                    Ok(true) => {}
+                    Ok(false) => all_ok = false,
+                    Err(e) => {
+                        err = Some(e);
+                        break;
+                    }
                 }
-                d.write_msr(msr::MSR_POWER_CTL, target)?;
-                Ok(d.read_msr(msr::MSR_POWER_CTL)? == target)
-            });
+            }
+            let res: Result<bool, String> = match err {
+                Some(e) => Err(e),
+                None => Ok(all_ok),
+            };
             match res {
                 Ok(true) if off => log("OK| Внешний троттлинг (BD PROCHOT) отключён.".into()),
                 Ok(true) => log("OK| Внешний троттлинг (BD PROCHOT) включён (сток).".into()),
@@ -361,6 +419,9 @@ pub fn spawn_watchdog(state: Arc<AppState>, report: impl Fn(String) + Send + 'st
             let mut lines: Vec<String> = Vec::new();
             if let Some(d) = state.driver.lock().unwrap().as_ref() {
                 let s = state.settings.lock().unwrap().clone();
+                // Клон settings делаем ДО блокировки apply — не держим mutex
+                // настроек, пока пишем MSR (внутри apply он не нужен)
+                let _apply_guard = lock_apply();
                 match state.backend.get() {
                     // Основной путь: бэкенд сам знает, что переприменять (Intel —
                     // контроль::apply, AMD — перепосылка STAPM/Slow/Fast/Tctl в SMU).

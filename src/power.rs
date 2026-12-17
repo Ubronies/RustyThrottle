@@ -22,14 +22,21 @@ static POLICY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static EXITING: AtomicBool = AtomicBool::new(false);
 static USED: AtomicBool = AtomicBool::new(false);
 static AMD_BOOST_OFF: AtomicBool = AtomicBool::new(false);
+// Исходные значения AC/DC, сохраняются при ПЕРВОЙ записи каждого ключа:
+// restore при выходе возвращает именно их, а не константы (сток Windows
+// часто PerfBoostMode = 2 «Aggressive», раньше писали 1 «Enabled»).
+static ORIG_FREQ: std::sync::Mutex<Option<(u32, u32)>> = std::sync::Mutex::new(None);
+static ORIG_BOOST: std::sync::Mutex<Option<(u32, u32)>> = std::sync::Mutex::new(None);
 
 pub fn reset_on_exit() {
     let _guard = POLICY_LOCK.lock().unwrap();
     EXITING.store(true, Ordering::Relaxed);
     if USED.load(Ordering::Relaxed) {
-        force_next();
-        let boost = AMD_BOOST_OFF.load(Ordering::Relaxed).then_some(true);
-        let _ = write_policy(0, boost);
+        let freq = ORIG_FREQ.lock().unwrap().take();
+        let boost = ORIG_BOOST.lock().unwrap().take();
+        if freq.is_some() || boost.is_some() {
+            let _ = restore_policy(freq, boost);
+        }
     }
 }
 
@@ -50,6 +57,14 @@ fn guid(s: &str) -> Result<GUID, String> {
     })
 }
 
+fn check(name: &str, code: u32) -> Result<(), String> {
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(format!("{name}: ошибка {code}"))
+    }
+}
+
 pub fn set_max_mhz(mhz: u32) -> Result<(), String> {
     apply_policy(mhz, None)
 }
@@ -58,7 +73,8 @@ pub fn set_max_mhz(mhz: u32) -> Result<(), String> {
 pub fn apply_policy(mhz: u32, boost: Option<bool>) -> Result<(), String> {
     let _guard = POLICY_LOCK.lock().unwrap();
     if EXITING.load(Ordering::Relaxed) {
-        return Ok(());
+        // Честный отказ вместо «Ok»: watchdog не логирует фиктивное «применено»
+        return Err("программа завершается".into());
     }
     write_policy(mhz, boost)
 }
@@ -68,13 +84,6 @@ fn write_policy(mhz: u32, boost: Option<bool>) -> Result<(), String> {
     let freq = guid(PROCFREQMAX)?;
     let mode = guid(PERFBOOSTMODE)?;
     let mut scheme = std::ptr::null_mut();
-    let check = |name: &str, code: u32| {
-        if code == 0 {
-            Ok(())
-        } else {
-            Err(format!("{name}: ошибка {code}"))
-        }
-    };
     unsafe {
         let root = std::ptr::null_mut();
         check(
@@ -84,15 +93,19 @@ fn write_policy(mhz: u32, boost: Option<bool>) -> Result<(), String> {
         let force = FORCE.swap(false, Ordering::Relaxed);
         let result = (|| {
             let mut changed = false;
-            for (key, target) in [(&freq, Some(mhz)), (&mode, boost.map(u32::from))] {
-                let Some(value) = target else { continue };
+            for (key, value, orig_slot) in [
+                (&freq, Some(mhz), &ORIG_FREQ),
+                (&mode, boost.map(u32::from), &ORIG_BOOST),
+            ] {
+                let Some(value) = value else { continue };
                 let (mut ac, mut dc) = (0, 0);
-                if !force
-                    && PowerReadACValueIndex(root, scheme, &subgroup, key, &mut ac) == 0
-                    && PowerReadDCValueIndex(root, scheme, &subgroup, key, &mut dc) == 0
-                    && ac == value
-                    && dc == value
-                {
+                let read_ok = PowerReadACValueIndex(root, scheme, &subgroup, key, &mut ac) == 0
+                    && PowerReadDCValueIndex(root, scheme, &subgroup, key, &mut dc) == 0;
+                // первый раз видим этот ключ — запоминаем исходные AC/DC
+                if read_ok && orig_slot.lock().unwrap().is_none() {
+                    *orig_slot.lock().unwrap() = Some((ac, dc));
+                }
+                if !force && read_ok && ac == value && dc == value {
                     continue;
                 }
                 check(
@@ -118,6 +131,35 @@ fn write_policy(mhz: u32, boost: Option<bool>) -> Result<(), String> {
             AMD_BOOST_OFF.store(boost == Some(false), Ordering::Relaxed);
         }
         result
+    }
+}
+
+/// Вернуть исходные AC/DC значения (могли различаться между AC и DC —
+/// write_policy писал одно и то же, restore восстанавливает по отдельности).
+fn restore_policy(freq: Option<(u32, u32)>, boost: Option<(u32, u32)>) -> Result<(), String> {
+    let subgroup = guid(SUB_PROCESSOR)?;
+    let freq_guid = guid(PROCFREQMAX)?;
+    let mode = guid(PERFBOOSTMODE)?;
+    unsafe {
+        let root = std::ptr::null_mut();
+        let mut scheme = std::ptr::null_mut();
+        check("PowerGetActiveScheme", PowerGetActiveScheme(root, &mut scheme))?;
+        let mut r = Ok(());
+        if let Some((ac, dc)) = freq {
+            r = check("AC", PowerWriteACValueIndex(root, scheme, &subgroup, &freq_guid, ac))
+                .and_then(|_| check("DC", PowerWriteDCValueIndex(root, scheme, &subgroup, &freq_guid, dc)));
+        }
+        if r.is_ok() {
+            if let Some((ac, dc)) = boost {
+                r = check("AC", PowerWriteACValueIndex(root, scheme, &subgroup, &mode, ac))
+                    .and_then(|_| check("DC", PowerWriteDCValueIndex(root, scheme, &subgroup, &mode, dc)));
+            }
+        }
+        if r.is_ok() {
+            r = check("PowerSetActiveScheme", PowerSetActiveScheme(root, scheme));
+        }
+        windows_sys::Win32::Foundation::LocalFree(scheme.cast());
+        r
     }
 }
 
