@@ -215,10 +215,17 @@ pub fn main() {
 
     apply_config_to_ui(&ui, &state);
 
-    // Per-user установка (%LOCALAPPDATA%\RustyThrottle): копируем себя, если
-    // запущены не оттуда; задача планировщика всегда на установленную копию;
-    // задачи прошлых версий удаляются — в планировщике висит одна задача.
+    // Установка (ProgramData\RustyThrottle, общая для машины): копируем себя,
+    // если запущены не оттуда; задача планировщика всегда на установленную
+    // копию; задачи прошлых версий удаляются — в планировщике висит одна.
     let mut install_notes: Vec<String> = Vec::new();
+    autostart::diag_log(&format!(
+        "старт v{}: exe={:?}, интерактивный юзер={:?}, автозапуск включён={}",
+        env!("CARGO_PKG_VERSION"),
+        std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default(),
+        interactive_user().unwrap_or_else(|| "-".into()),
+        autostart::is_enabled(),
+    ));
     match autostart::self_install() {
         Ok(Some(m)) => install_notes.push(m),
         Ok(None) => {}
@@ -245,6 +252,7 @@ pub fn main() {
         install_notes.push(m);
     }
     if !install_notes.is_empty() {
+        autostart::diag_log(&format!("установка: {}", install_notes.join("; ")));
         ui.set_status(SharedString::from(install_notes.join("; ")));
     }
 
@@ -917,11 +925,15 @@ fn update_install(ui: &MainWindow) {
                     } else {
                         Err(std::io::Error::new(std::io::ErrorKind::NotFound, "нет задачи"))
                     };
+                    if run.is_ok() {
+                        autostart::diag_log("update: новая копия поднята через задачу \\RustyThrottle");
+                    }
                     if run.is_err() {
                         if let Err(e) = std::process::Command::new(&exe)
                             .args(["--minimized", "--after-update"])
                             .spawn()
                         {
+                            autostart::diag_log(&format!("update: не поднять новую копию: {e}"));
                             ui.set_update_state(3);
                             ui.set_update_text(format!("Не удалось запустить обновление: {e}").into());
                             return;
@@ -1941,9 +1953,10 @@ fn uninstall_cli() -> i32 {
     0
 }
 
-/// Установка без GUI и без записей MSR: скопировать exe в %LOCALAPPDATA%\Programs,
+/// Установка без GUI и без записей MSR: скопировать exe в общую папку машины,
 /// пересоздать задачу автозапуска (если включена), удалить задачи прошлых версий.
 fn install_cli() -> i32 {
+    autostart::diag_log("--install (CLI): установка из командной строки");
     match autostart::self_install() {
         Ok(Some(m)) => println!("{m}"),
         Ok(None) => println!("уже установлена: {}", autostart::installed_exe().display()),

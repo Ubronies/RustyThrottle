@@ -1,30 +1,78 @@
 //! Установка в систему и автозапуск с Windows.
 //!
-//! Exe живёт в %LOCALAPPDATA%\Programs\RustyThrottle (профиль того, кто
-//! повышает права — на машинах с отдельным сисадминским аккаунтом это админ).
-//! Ярлыки — в ОБЩЕМ меню «Пуск» (ProgramData → Rusty Inc): видны и юзеру,
-//! и админу. Автозапуск — задача планировщика (без UAC при входе); если
-//! интерактивный юзер не совпадает с тем, под кем работает программа, ему
-//! дополнительно кладётся ярлык в Startup — задача с повышением в чужой
-//! сессии не стартует, а ярлык честно покажет UAC при входе.
+//! Exe живёт в ОБЩЕЙ папке машины C:\ProgramData\RustyThrottle: на ноутбуках
+//! с двумя аккаунтами exe в профиле сисадмина недоступен юзеру (ACL чужого
+//! профиля) — задача и Startup-ярлык молча не стартуют. Ярлыки — в общем
+//! меню «Пуск» (ProgramData → Rusty Inc). Автозапуск — задача планировщика
+//! на ГРУППУ Users (RegisteredGroup): стреляет при входе любого юзера и без
+//! UAC для членов «Администраторы»; чтобы задача не глохла на батарее
+//! (дефолт schtasks /Create — DisallowStartIfOnBatteries), она создаётся из
+//! XML. Обычному юзеру без прав админа дополнительно кладётся ярлык в
+//! Startup — задачу с повышением в его сессии не стартовать, ярлык честно
+//! покажет UAC при входе. Диагностика — install.log в той же папке (юзер
+//! может показать его без UAC).
 
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use windows::Win32::System::SystemInformation::GetLocalTime;
+
 const TASK_NAME: &str = "RustyThrottle";
 const START_MENU_DIR: &str = "Rusty Inc";
 
-/// Папка per-user установки (как у соседей: %LOCALAPPDATA%\Programs\<App>).
+/// Папка установки — ОБЩАЯ для машины (ProgramData\RustyThrottle): на
+/// ноутбуках с двумя аккаунтами exe в профиле сисадмина недоступен юзеру
+/// (ACL чужого профиля) — задача и Startup-ярлык молча не стартуют. Exe в
+/// ProgramData читается всеми, права Users-M (grant_users_write) дают юзеру
+/// и автообновление.
 pub fn install_dir() -> PathBuf {
-    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
-    PathBuf::from(base).join("Programs").join("RustyThrottle")
+    let base = std::env::var("ProgramData").unwrap_or_else(|_| ".".into());
+    PathBuf::from(base).join("RustyThrottle")
 }
 
-/// Старая папка установки (до появления ярлыков в Пуске) — мигрируем из неё.
-pub fn legacy_install_dir() -> PathBuf {
-    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
-    PathBuf::from(base).join("RustyThrottle")
+/// Журнал установки/автозапуска (install.log в общей папке): виден обычному
+/// юзеру без UAC — по нему диагностируем автозапуск удалённо (дискорд/почта).
+pub fn diag_log(msg: &str) {
+    let file = install_dir().join("install.log");
+    let st = unsafe { GetLocalTime() };
+    let now = format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+    );
+    let line = format!(
+        "[{} {}] {}\r\n",
+        now,
+        std::env::var("USERNAME").unwrap_or_else(|_| "-".into()),
+        msg
+    );
+    // Кап 256 КБ: при превышении начинаем заново (простая ротация).
+    let ok = match std::fs::metadata(&file) {
+        Ok(m) if m.len() > 256 * 1024 => std::fs::write(&file, &line).is_ok(),
+        Ok(_) => std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(&file)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()))
+            .is_ok(),
+        Err(_) => {
+            let _ = std::fs::create_dir_all(install_dir());
+            std::fs::write(&file, &line).is_ok()
+        }
+    };
+    if !ok {
+        eprintln!("diag_log: {}", line.trim());
+    }
+}
+
+/// Старые папки установки (в профиле запустившего) — мигрируем из них.
+pub fn legacy_dirs() -> Vec<PathBuf> {
+    let mut v = Vec::new();
+    if let Some(base) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+        v.push(base.join("Programs").join("RustyThrottle"));
+        v.push(base.join("RustyThrottle"));
+    }
+    v
 }
 
 /// Путь установленного exe — на него указывают задача и ярлыки.
@@ -67,6 +115,11 @@ pub fn self_install() -> Result<Option<String>, String> {
                 )
             })?;
             notes = Some(format!("установлено: {}", target.display()));
+            diag_log(&format!(
+                "self_install: скопирован exe {} → {}",
+                cur.display(),
+                target.display()
+            ));
         }
     }
     // Users (S-1-5-32-545) — запись в папку установки: автообновление должно
@@ -120,21 +173,27 @@ fn create_shortcuts() -> Result<(), String> {
     )
 }
 
-/// Удалить старую папку установки (%LOCALAPPDATA%\RustyThrottle) — миграция
-/// в Programs\RustyThrottle; из неё запущены — не трогаем (файл занят).
+/// Удалить старые папки установки в профиле (до переезда в ProgramData);
+/// из них запущены — не трогаем (файл занят).
 pub fn remove_legacy() -> Option<String> {
-    let old = legacy_install_dir();
-    if !old.exists() {
-        return None;
-    }
-    if let Ok(cur) = std::env::current_exe() {
-        if same_file(&cur, &old.join("RustyThrottle.exe")) {
-            return None;
+    let cur = std::env::current_exe().ok();
+    let mut removed = Vec::new();
+    for old in legacy_dirs() {
+        if !old.exists() {
+            continue;
+        }
+        if cur.as_deref().map(|c| same_file(c, &old.join("RustyThrottle.exe"))).unwrap_or(false) {
+            continue;
+        }
+        match std::fs::remove_dir_all(&old) {
+            Ok(_) => removed.push(format!("убрана {}", old.display())),
+            Err(e) => removed.push(format!("{}: {e}", old.display())),
         }
     }
-    match std::fs::remove_dir_all(&old) {
-        Ok(_) => Some(format!("убрана старая папка установки {}", old.display())),
-        Err(e) => Some(format!("старая папка {}: {e}", old.display())),
+    if removed.is_empty() {
+        None
+    } else {
+        Some(removed.join("; "))
     }
 }
 
@@ -181,14 +240,86 @@ pub fn is_enabled() -> bool {
 
 /// Включить автозапуск: задача указывает на установленную копию
 /// (%LOCALAPPDATA%\Programs\RustyThrottle), а не на то место, откуда запустили.
+/// XML задачи: принципал — ГРУППА Users (S-1-5-32-545). Триггер «вход любого
+/// пользователя»: программа поднимается в сессии того, кто вошёл, с
+/// наивысшими правами (для администраторов — без UAC). Задача для
+/// конкретного админ-аккаунта («Interactive only») в чужой сессии не
+/// стреляет, а дефолт schtasks «не стартовать на батарее» молча глушит
+/// автозапуск на ноутбуках — здесь оба исправлены.
+fn task_xml() -> String {
+    let exe = installed_exe().display().to_string();
+    let work = install_dir().display().to_string();
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Principals>
+    <Principal id="Author">
+      <GroupId>S-1-5-32-545</GroupId>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Triggers>
+    <LogonTrigger/>
+  </Triggers>
+  <Settings>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{exe}</Command>
+      <Arguments>--minimized</Arguments>
+      <WorkingDirectory>{work}</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>"#
+    )
+}
+
+/// Включить автозапуск: задача всегда указывает на установленную копию,
+/// старт — свернутым в трей.
 pub fn enable() -> Result<(), String> {
     let exe = installed_exe();
     if !exe.exists() {
         return Err("программа ещё не установлена — запустите exe один раз".into());
     }
-    // Автозапуск всегда свернутым в трей: окно при входе в систему не нужно.
+    // XML-задача группы Users (см. task_xml): UTF-16LE с BOM, как ждёт schtasks
+    let xml = task_xml();
+    let mut bytes: Vec<u8> = Vec::new();
+    for u in std::iter::once(0xFEFFu16).chain(xml.encode_utf16()) {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    let xml_path = std::env::temp_dir().join("rustythrottle-task.xml");
+    if std::fs::write(&xml_path, &bytes).is_ok() {
+        let created = run(&[
+            "/Create", "/F", "/XML",
+            xml_path.to_str().unwrap_or_default(),
+            "/TN", TASK_NAME,
+        ]);
+        let _ = std::fs::remove_file(&xml_path);
+        match created {
+            Ok(_) => {
+                diag_log("enable: задача создана из XML (группа Users, батарея разрешена)");
+                return Ok(());
+            }
+            Err(e) => {
+                diag_log(&format!("enable: XML-задача не создана: {e} — пробую fallback"));
+            }
+        }
+    } else {
+        diag_log("enable: не записать temp XML — пробую fallback");
+    }
+    // Fallback: задача аккаунта, под которым работаем (старый путь)
     let tr = format!("\"{}\" --minimized", exe.display());
-    run(&["/Create", "/F", "/TN", TASK_NAME, "/SC", "ONLOGON", "/RL", "HIGHEST", "/TR", &tr])
+    let fb = run(&["/Create", "/F", "/TN", TASK_NAME, "/SC", "ONLOGON", "/RL", "HIGHEST", "/TR", &tr]);
+    match &fb {
+        Ok(_) => diag_log("enable: fallback-задача создана (ONLOGON)"),
+        Err(e) => diag_log(&format!("enable: fallback не создан: {e}")),
+    }
+    fb
 }
 
 pub fn disable() -> Result<(), String> {
@@ -226,7 +357,15 @@ pub fn enable_user_startup(user: &str) -> Result<(), String> {
          $a = $s.CreateShortcut('{dir_s}\\RustyThrottle.lnk'); \
          $a.TargetPath = '{exe}'; $a.WorkingDirectory = '{work}'; $a.IconLocation = '{exe},0'; $a.Save();"
     );
-    run_hidden("powershell", &["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &ps])
+    let res = run_hidden(
+        "powershell",
+        &["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &ps],
+    );
+    match &res {
+        Ok(_) => diag_log(&format!("enable_user_startup: Startup-ярлык создан ({user})")),
+        Err(e) => diag_log(&format!("enable_user_startup: ярлык не создан ({user}): {e}")),
+    }
+    res
 }
 
 /// Убрать Startup-ярлык интерактивного юзера (выключение автозапуска/uninstall).
@@ -261,15 +400,16 @@ pub fn uninstall(interactive: Option<&str>) -> Result<String, String> {
     // Папку меню Пуска не трогаем: её используют соседние программы.
     let cur = std::env::current_exe().ok();
     let exe = installed_exe();
-    let dir = install_dir();
-    let legacy = legacy_install_dir();
     let running_from_here = cur.as_deref().map(|c| same_file(c, &exe)).unwrap_or(false);
-    // Отцепленный cmd дочистит папку, когда процесс умрёт и отпустит exe
-    let script = format!(
-        "timeout /t 2 /nobreak >nul & rd /s /q \"{dir}\" & rd /s /q \"{legacy}\"",
-        dir = dir.display(),
-        legacy = legacy.display()
-    );
+    // Отцепленный cmd дочистит папки, когда процесс умрёт и отпустит exe
+    let mut dirs = vec![install_dir()];
+    dirs.extend(legacy_dirs());
+    let rd = dirs
+        .iter()
+        .map(|d| format!("rd /s /q \"{}\"", d.display()))
+        .collect::<Vec<_>>()
+        .join(" & ");
+    let script = format!("timeout /t 2 /nobreak >nul & {rd}");
     Command::new("cmd")
         .args(["/c", &script])
         .creation_flags(0x08000000 | 0x00000008) // CREATE_NO_WINDOW | DETACHED_PROCESS
