@@ -970,6 +970,9 @@ export component MainWindow inherits Window {
     in-out property <bool> batch-applying: false;
     in property <string> limits-line;
     in property <string> status;
+    // Результат применения профиля: 0 нейтрально, 1 зелёный «применено»,
+    // 2 жёлтый «принято, но превышает», 3 красный «не удалось»
+    in property <int> status-level: 0;
     // — профили (config.json; имена/цвета/лимиты правятся встроенной панелью) —
     in property <string> preset-name-0: "Тихий";
     in property <string> preset-name-1: "Баланс";
@@ -1578,7 +1581,15 @@ export component MainWindow inherits Window {
                         }
                     }
 
-                    Text { text: status; color: Theme.accent; font-size: 11px; wrap: word-wrap; }
+                    Text {
+                        text: status;
+                        color: root.status-level == 3 ? #F87171
+                            : root.status-level == 2 ? #FBBF24
+                            : root.status-level == 1 ? #34D399
+                            : Theme.accent;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
                 }
             }
     }

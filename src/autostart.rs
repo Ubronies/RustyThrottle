@@ -1,11 +1,12 @@
 //! Установка в систему и автозапуск с Windows.
 //!
-//! Per-user установка как у остальных программ Rusty Inc: exe живёт в
-//! %LOCALAPPDATA%\Programs\RustyThrottle, ярлыки — в «Пуск → Rusty Inc»
-//! (RustyThrottle + «Удалить RustyThrottle»), автозапуск — разовая задача
-//! планировщика с правами наивысшего уровня (без запроса UAC при входе,
-//! чего не даёт обычный ярлык в автозагрузке). Задача всегда указывает на
-//! установленную копию; задачи прошлых версий удаляются.
+//! Exe живёт в %LOCALAPPDATA%\Programs\RustyThrottle (профиль того, кто
+//! повышает права — на машинах с отдельным сисадминским аккаунтом это админ).
+//! Ярлыки — в ОБЩЕМ меню «Пуск» (ProgramData → Rusty Inc): видны и юзеру,
+//! и админу. Автозапуск — задача планировщика (без UAC при входе); если
+//! интерактивный юзер не совпадает с тем, под кем работает программа, ему
+//! дополнительно кладётся ярлык в Startup — задача с повышением в чужой
+//! сессии не стартует, а ярлык честно покажет UAC при входе.
 
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -31,9 +32,12 @@ pub fn installed_exe() -> PathBuf {
     install_dir().join("RustyThrottle.exe")
 }
 
-/// Папка «Пуск → Rusty Inc» (per-user).
+/// Папка «Пуск → Rusty Inc» — ОБЩАЯ для всех пользователей (ProgramData):
+/// программа всегда работает с повышением, часто под другим аккаунтом
+/// (сисадминским), и per-user ярлыки оказываются не в меню интерактивного
+/// юзера — общий каталог виден всем и всегда доступен для записи админу.
 pub fn start_menu_dir() -> PathBuf {
-    let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
+    let base = std::env::var("ProgramData").unwrap_or_else(|_| ".".into());
     PathBuf::from(base)
         .join("Microsoft")
         .join("Windows")
@@ -71,6 +75,18 @@ pub fn self_install() -> Result<Option<String>, String> {
             Some(n) => Some(format!("{n}; {e}")),
             None => Some(e),
         };
+    }
+    // Остатки v0.2.6: per-user ярлыки в профиле текущего аккаунта — убираем
+    if let Some(base) = std::env::var_os("APPDATA").map(PathBuf::from) {
+        let old_dir = base
+            .join("Microsoft")
+            .join("Windows")
+            .join("Start Menu")
+            .join("Programs")
+            .join(START_MENU_DIR);
+        for name in ["RustyThrottle.lnk", "Удалить RustyThrottle.lnk"] {
+            let _ = std::fs::remove_file(old_dir.join(name));
+        }
     }
     Ok(notes)
 }
@@ -170,14 +186,61 @@ pub fn disable() -> Result<(), String> {
     run(&["/Delete", "/F", "/TN", TASK_NAME])
 }
 
-/// Полное удаление: задача, ярлыки «Rusty Inc», обе папки установки.
-/// Сам exe запущен и не удаляется — папку дочищает отцепленный cmd через 2 с.
-pub fn uninstall() -> Result<String, String> {
+/// Путь к Startup-папке профиля пользователя.
+fn user_startup_dir(user: &str) -> PathBuf {
+    PathBuf::from("C:\\Users").join(user)
+        .join("AppData")
+        .join("Roaming")
+        .join("Microsoft")
+        .join("Windows")
+        .join("Start Menu")
+        .join("Programs")
+        .join("Startup")
+}
+
+/// Ярлык в Startup интерактивного юзера. Задача с повышением в чужой сессии
+/// не стартует (Run As User — админ, «Interactive only», а логинится юзер):
+/// ярлык при входе юзера честно покажет UAC и поднимет программу в его сессии.
+pub fn enable_user_startup(user: &str) -> Result<(), String> {
+    if user.is_empty() {
+        return Err("интерактивный юзер не определён".into());
+    }
+    let dir = user_startup_dir(user);
+    if !dir.is_dir() {
+        return Err(format!("профиль {} не найден", dir.display()));
+    }
+    let exe = installed_exe().display().to_string();
+    let work = install_dir().display().to_string();
+    let dir_s = dir.display().to_string();
+    let ps = format!(
+        "$s = New-Object -ComObject WScript.Shell; \
+         $a = $s.CreateShortcut('{dir_s}\\RustyThrottle.lnk'); \
+         $a.TargetPath = '{exe}'; $a.WorkingDirectory = '{work}'; $a.IconLocation = '{exe},0'; $a.Save();"
+    );
+    run_hidden("powershell", &["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &ps])
+}
+
+/// Убрать Startup-ярлык интерактивного юзера (выключение автозапуска/uninstall).
+pub fn disable_user_startup(user: &str) {
+    if user.is_empty() {
+        return;
+    }
+    let _ = std::fs::remove_file(user_startup_dir(user).join("RustyThrottle.lnk"));
+}
+
+/// Полное удаление: задача, ярлыки «Rusty Inc» (общие), Startup-ярлык юзера,
+/// обе папки установки. Сам exe запущен и не удаляется — папку дочищает
+/// отцепленный cmd через 2 с.
+pub fn uninstall(interactive: Option<&str>) -> Result<String, String> {
     let mut notes = Vec::new();
     if disable().is_ok() {
         notes.push("задача автозапуска удалена");
     } else {
         notes.push("задача автозапуска не найдена");
+    }
+    if let Some(u) = interactive {
+        disable_user_startup(u);
+        notes.push("Startup-ярлык проверен");
     }
     let menu = start_menu_dir();
     for name in ["RustyThrottle.lnk", "Удалить RustyThrottle.lnk"] {

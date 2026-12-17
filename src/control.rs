@@ -2,7 +2,7 @@
 //! MSR 0x1A0/0x770/0x1FC подписанному модулю IntelMSR недоступны: турбо
 //! выключается капом множителей 0x1AD на базовую частоту (тот же эффект).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -11,6 +11,15 @@ use serde::{Deserialize, Serialize};
 use crate::backend::CpuBackend;
 use crate::driver::Driver;
 use crate::msr;
+
+/// Действующий потолок частоты, МГц (0 — лимита нет). Живая проверка в цикле
+/// телеметрии сравнивает с ним фактическую частоту (жёлтый статус).
+pub static FREQ_CAP_MHZ: AtomicU32 = AtomicU32::new(0);
+
+/// Частота по-русски: «1,80 ГГц» (запятая, всегда 2 знака).
+pub fn ghz_text(mhz: u32) -> String {
+    format!("{:.2}", mhz as f64 / 1000.0).replace('.', ",")
+}
 
 /// Пользовательский профиль: имя/цвет для UI, режим турбо, лимиты.
 /// Заполняется с реального железа при первом старте (hardware_presets в main.rs):
@@ -188,24 +197,19 @@ pub fn apply(
             res_hwp = Some(res);
         }
 
-        // Сводка: что именно сработало
-        let desc = if turbo_off {
-            format!("потолок = база {}x (без буста)", base_ratio)
-        } else if let Some(r) = s.turbo_ratios {
-            format!("потолок = {}x", r.iter().max().unwrap_or(&0))
-        } else {
-            "заводские множители восстановлены".into()
-        };
+        // Сводка для пользователя: результат, а не названия регистров. Уровень
+        // передаётся маркером в начале строки: OK| зелёный, WARN| жёлтый,
+        // FAIL| красный (маркеры снимает UI в main.rs).
         let ok_1ad = matches!(res_1ad, Some(Ok(true)));
-        let ok_hwp = matches!(res_hwp, Some(Ok(true)));
-        if ok_1ad {
-            log(format!("турбо-буст: {desc} (0x1AD)"));
-        } else if ok_hwp {
-            log(format!(
-                "турбо-буст: {desc} (HWP 0x774{})",
-                if res_1ad.is_some() { "; 0x1AD залочен BIOS" } else { "" }
-            ));
-        }
+        // MSR-слой: множители 0x1AD подтверждены чтением. HWP (0x774) в учёт
+        // потолка не идёт: он режет только буст, база остаётся ниже лимита.
+        let msr_cap_mhz = if turbo_off {
+            base_ratio as u32 * 100
+        } else if let Some(r) = &s.turbo_ratios {
+            (*r.iter().max().unwrap_or(&0) as u32) * 100
+        } else {
+            0
+        };
         // Фоллбэк частоты через профиль питания Windows (PROCFREQMAX): на CPU,
         // где запись множителей недоступна (N100: 0x1AD нет физически, 0x774
         // закрыт подписанным модулем), режет потолок честно. MSR-слой сработал —
@@ -220,21 +224,29 @@ pub fn apply(
         } else {
             0
         };
-        match crate::power::set_max_mhz(cap_mhz) {
-            Ok(()) if !msr_freq_ok && cap_mhz > 0 => {
-                log(format!("Лимит частоты {:.2} ГГц (профиль питания Windows)", cap_mhz as f64 / 1000.0));
-            }
-            Ok(()) => {}
-            Err(e) => {
+        let power = crate::power::set_max_mhz(cap_mhz);
+        // Действующий потолок для живой проверки: MSR сильнее power-профиля
+        let eff_cap = if msr_freq_ok { msr_cap_mhz } else { cap_mhz };
+        let prev_cap = FREQ_CAP_MHZ.swap(eff_cap, Ordering::Relaxed);
+        let power_ok = power.is_ok();
+        if eff_cap > 0 && (msr_freq_ok || power_ok) {
+            log(format!("OK| Ограничение {} ГГц применено.", ghz_text(eff_cap)));
+        } else if eff_cap == 0 && prev_cap > 0 {
+            log("OK| Ограничение частоты снято.".into());
+        }
+        match power {
+            Err(e) if eff_cap > 0 && !msr_freq_ok => {
                 let detail = match (&res_1ad, &res_hwp) {
                     (Some(Err(e)), _) => e.clone(),
                     (_, Some(Err(e))) => e.clone(),
                     _ => "запись не подтвердилась".into(),
                 };
-                log(format!(
-                    "ОГРАНИЧЕНИЕ НЕ СРАБОТАЛО ({detail}; профиль питания: {e}) — держите лимит через PL"
-                ));
+                log(format!("FAIL| Не удалось применить ограничение ({detail}; профиль питания: {e})."));
             }
+            Err(e) if eff_cap == 0 => {
+                log(format!("FAIL| Не удалось снять ограничение частоты ({e})."));
+            }
+            _ => {}
         }
     }
     if s.pl1.is_some() || s.pl2.is_some() {

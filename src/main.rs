@@ -13,7 +13,7 @@ pub(crate) mod power;
 mod tray;
 mod updater;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -99,7 +99,7 @@ pub fn main() {
     let deadline = Instant::now() + Duration::from_secs(if after_update { 6 } else { 2 });
     while INSTANCE_HANDLE.load(Ordering::SeqCst) == 0 {
         unsafe {
-            match CreateMutexW(None, false, w!("RustyThrottle_SingleInstance")) {
+            match CreateMutexW(None, false, w!("Global\\RustyThrottle_SingleInstance")) {
                 Ok(h) if GetLastError() != ERROR_ALREADY_EXISTS => {
                     INSTANCE_HANDLE.store(h.0 as isize, Ordering::SeqCst);
                     break;
@@ -229,6 +229,8 @@ pub fn main() {
         if let Err(e) = autostart::enable() {
             install_notes.push(format!("задача планировщика: {e}"));
         }
+        // Юзерская сессия ≠ аккаунт программы: ярлык в Startup юзера
+        sync_user_startup(&mut install_notes);
     }
     match autostart::cleanup_stale_tasks() {
         Ok(list) if !list.is_empty() => {
@@ -279,8 +281,15 @@ pub fn main() {
         let st = state.clone();
         let weak = ui.as_weak();
         control::spawn_watchdog(st, move |msg| {
+            let (level, text) = status_level(&msg);
             let _ = weak.upgrade_in_event_loop(move |ui| {
-                ui.set_status(SharedString::from(format!("watchdog: {msg}")));
+                let shown = if level > 0 {
+                    format!("● {text}")
+                } else {
+                    format!("watchdog: {msg}")
+                };
+                ui.set_status(SharedString::from(shown));
+                ui.set_status_level(level);
             });
         });
     }
@@ -715,11 +724,25 @@ fn apply_and_save(ui: &MainWindow, state: &Arc<control::AppState>, note: &str) {
     }
     config::save(&s);
     *state.settings.lock().unwrap() = s;
-    let mut text = lines.join("; ");
+    // Уровень статуса — по самому тяжёлому маркеру применения (OK/WARN/FAIL)
+    let mut level = 0;
+    let parts = lines
+        .into_iter()
+        .map(|l| {
+            let (lv, t) = status_level(&l);
+            if lv > level {
+                level = lv;
+            }
+            if lv > 0 { format!("● {t}") } else { l }
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    let mut text = parts;
     if !note.is_empty() {
         text = format!("{note}; {text}");
     }
     ui.set_status(SharedString::from(text));
+    ui.set_status_level(level);
 }
 
 // --- Обновление (по мотивам RustShoter): сеть в фоне, ответ — полоской в окне ---
@@ -1082,9 +1105,24 @@ fn wire_callbacks(ui: &MainWindow, state: &Arc<control::AppState>) {
         ui.on_toggle_autostart(move |on| {
             let Some(ui) = weak.upgrade() else { return };
             let res = if on {
-                autostart::enable()
+                let r = autostart::enable();
+                // Юзерская сессия ≠ аккаунт программы: Startup-ярлык ему
+                if r.is_ok() {
+                    let mut notes = Vec::new();
+                    sync_user_startup(&mut notes);
+                    if let Some(n) = notes.into_iter().next() {
+                        ui.set_status(SharedString::from(n));
+                    }
+                }
+                r
             } else {
-                autostart::disable()
+                let r = autostart::disable();
+                if r.is_ok() {
+                    if let Some(u) = interactive_user() {
+                        autostart::disable_user_startup(&u);
+                    }
+                }
+                r
             };
             match res {
                 Ok(_) => {
@@ -1645,6 +1683,9 @@ fn start_monitoring(
     let mr = model_r.clone();
     let tray = tray.clone();
     let prev_color: RefCell<Option<tray::TrayColor>> = RefCell::new(None);
+    // Жёлтая проверка лимита: сколько тиков подряд частота выше потолка
+    let over_ticks: Cell<u32> = Cell::new(0);
+    let over_active: Cell<bool> = Cell::new(false);
     timer.start(slint::TimerMode::Repeated, Duration::from_millis(1500), move || {
         let guard = st.driver.lock().unwrap();
         let Some(d) = guard.as_ref() else { return };
@@ -1701,6 +1742,31 @@ fn start_monitoring(
                     state.win.set_current_freq(text);
                 }
             });
+            // Жёлтая проверка лимита: частота выше потолка 2 тика подряд
+            // (запас 5 % — не мигаем на коротких пиках)
+            let valid: Vec<u32> = freqs.iter().copied().filter(|&v| v > 0).collect();
+            let avg_mhz = if valid.is_empty() {
+                0
+            } else {
+                valid.iter().sum::<u32>() / valid.len() as u32
+            };
+            let cap = control::FREQ_CAP_MHZ.load(Ordering::Relaxed);
+            let over = cap > 0 && avg_mhz > cap + cap / 20;
+            over_ticks.set(if over { over_ticks.get() + 1 } else { 0 });
+            if over_ticks.get() >= 2 && !over_active.get() {
+                over_active.set(true);
+                ui.set_status(SharedString::from(
+                    "● Windows приняла настройку, но процессор превышает лимит.",
+                ));
+                ui.set_status_level(2);
+            } else if !over && over_active.get() {
+                over_active.set(false);
+                ui.set_status(SharedString::from(format!(
+                    "● Ограничение {} ГГц применено.",
+                    control::ghz_text(cap)
+                )));
+                ui.set_status_level(1);
+            }
         }
     });
 }
@@ -1712,10 +1778,72 @@ fn frequency_label(samples: &[u32]) -> SharedString {
     format!("{:.2} ГГц", freq).into()
 }
 
+/// Маркеры уровня из control::apply: OK| зелёный, WARN| жёлтый, FAIL| красный.
+/// Нейтральные строки — без маркера, уровень 0.
+fn status_level(msg: &str) -> (i32, String) {
+    if let Some(t) = msg.strip_prefix("OK| ") {
+        return (1, t.to_string());
+    }
+    if let Some(t) = msg.strip_prefix("WARN| ") {
+        return (2, t.to_string());
+    }
+    if let Some(t) = msg.strip_prefix("FAIL| ") {
+        return (3, t.to_string());
+    }
+    (0, msg.to_string())
+}
+
+/// Интерактивный юзер сессии, в которой работает программа: UAC сохраняет
+/// сессию вызывавшего, поэтому на split-profile машинах (юзер + сисадмин)
+/// это НЕ аккаунт, под которым запущен процесс.
+fn interactive_user() -> Option<String> {
+    use windows::core::PWSTR;
+    use windows::Win32::System::RemoteDesktop::{
+        WTSFreeMemory, WTSQuerySessionInformationW, WTS_INFO_CLASS, WTS_CURRENT_SESSION,
+        WTS_CURRENT_SERVER_HANDLE, WTSUserName,
+    };
+    unsafe {
+        let mut buf: PWSTR = PWSTR::null();
+        let mut len: u32 = 0;
+        let ok = WTSQuerySessionInformationW(
+            Some(WTS_CURRENT_SERVER_HANDLE),
+            WTS_CURRENT_SESSION,
+            WTS_INFO_CLASS(WTSUserName.0),
+            &mut buf,
+            &mut len,
+        );
+        if ok.is_ok() && !buf.as_ptr().is_null() {
+            let name = buf.to_string().unwrap_or_default();
+            WTSFreeMemory(buf.as_ptr().cast());
+            (!name.is_empty()).then_some(name)
+        } else {
+            None
+        }
+    }
+}
+
+/// Split-profile: интерактивный юзер ≠ аккаунт программы — задача с
+/// повышением в его сессии не стартует, поэтому ему кладётся Startup-ярлык
+/// (при входе покажет UAC и поднимет программу в его сессии).
+fn sync_user_startup(notes: &mut Vec<String>) {
+    let cur_user = std::env::var("USERNAME").unwrap_or_default();
+    if let Some(u) = interactive_user() {
+        if !u.eq_ignore_ascii_case(&cur_user) {
+            match autostart::enable_user_startup(&u) {
+                Ok(()) => notes.push(format!(
+                    "автозапуск в сессии {}: ярлык Startup добавлен (при входе попросит подтверждение)",
+                    u
+                )),
+                Err(e) => notes.push(format!("Startup {}: {e}", u)),
+            }
+        }
+    }
+}
+
 /// --uninstall: убрать задачу автозапуска, ярлыки «Rusty Inc» и папки
 /// установки (без GUI; вызывается ярлыком «Удалить RustyThrottle»).
 fn uninstall_cli() -> i32 {
-    match autostart::uninstall() {
+    match autostart::uninstall(interactive_user().as_deref()) {
         Ok(m) => println!("удалено: {m}"),
         Err(e) => {
             eprintln!("удаление: {e}");

@@ -1,6 +1,6 @@
 [package]
 name = "rusty-throttle"
-version = "0.2.6"
+version = "0.2.7"
 edition = "2021"
 description = "Русский аналог ThrottleStop: лимиты мощности и температуры для Intel и AMD Ryzen (Rust + Slint)"
 license = "MIT"
@@ -33,6 +33,7 @@ windows = { version = "0.61", features = [
     "Win32_Graphics_Gdi",
     "Win32_UI_Shell",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_System_RemoteDesktop",
 ] }
 
 [dependencies.windows-sys]
