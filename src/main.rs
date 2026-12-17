@@ -363,9 +363,9 @@ fn init_baseline(ui: &MainWindow, state: &Arc<control::AppState>) {
             .unwrap_or(if n100 { 6.0 } else { 0.0 });
         *state.stock_tdp.lock().unwrap() = tdp.round() as u32;
         ui.set_stock_tdp(tdp.round() as i32);
-        // Шкала ватт от железа: пассивные нано-ПК (N100, TDP 6 Вт) должны
-        // уметь 5–10 Вт — порог 15 Вт для них бесполезен
-        let (min_w, max_w) = if tdp > 0.0 && tdp <= 15.0 {
+        // Шкала ватт от железа: мобильные ≤ 18 Вт (нано-ПК и U-серия) должны
+        // уметь экономные 5–12 Вт — порог 15 Вт съедал «Тихий» клампом к 15
+        let (min_w, max_w) = if tdp > 0.0 && tdp <= 18.0 {
             (5.0, 25.0)
         } else {
             (15.0, (tdp * 1.25).max(60.0))
@@ -495,7 +495,9 @@ fn init_baseline(ui: &MainWindow, state: &Arc<control::AppState>) {
 
 fn amd_tdp(value: Option<f32>, mobile: bool) -> u32 {
     if mobile {
-        value.filter(|v| (15.0..=65.0).contains(v)).unwrap_or(45.0).round() as u32
+        // Нижняя граница 3 Вт: у слабых APU STAPM 4.5–5 Вт (Dali, Athlon 3015e) —
+        // фильтр от 15 Вт подменял их заводу на 45 Вт с чужими пресетами
+        value.filter(|v| (3.0..=65.0).contains(v)).unwrap_or(45.0).round() as u32
     } else {
         value.filter(|v| (5.0..=350.0).contains(v)).unwrap_or(0.0).round() as u32
     }
@@ -516,11 +518,20 @@ fn apply_amd_baseline(ui: &MainWindow, state: &Arc<control::AppState>, b: &dyn C
     }
 
     let mobile = backend::mobile_amd(std::arch::x86_64::__cpuid(1).eax) || caps.limits_supported;
-    let (min_w, max_w) = if mobile { (10.0, 65.0) } else { (25.0, 170.0) };
-    ui.set_min_watts(min_w);
-    ui.set_max_watts(max_w);
     let measured = b.as_amd().and_then(|amd| amd.stapm_limit());
     let tdp = amd_tdp(measured, mobile);
+    // Шкала ватт: слабые APU (Athlon/Dali, 4.5–18 Вт) — от 5 Вт, остальные
+    // мобильные — 10–65, десктоп — 25–170. До 0.2.10 минимум 10 Вт съедал
+    // «Тихий» слабых APU клампом.
+    let (min_w, max_w) = if !mobile {
+        (25.0, 170.0)
+    } else if tdp > 0 && tdp <= 18 {
+        (5.0, 65.0)
+    } else {
+        (10.0, 65.0)
+    };
+    ui.set_min_watts(min_w);
+    ui.set_max_watts(max_w);
     *state.stock_tdp.lock().unwrap() = tdp;
     ui.set_stock_tdp(tdp as i32);
     ui.set_pl1_watts(tdp as f32);
@@ -1637,6 +1648,16 @@ fn hardware_presets(stock_tdp: u32, base_mhz: u32, max_ratio: i32) -> Vec<contro
             control::PresetConfig { name: "Баланс".into(), accent: 1, turbo_mode: 1, max_freq_ghz: base_ghz, pl1: 15.0, pl2: 18.0, link_pl2: false, epp_mode: 1, voltage_offset_mv: None, max_temp_c: Some(90), bd_prochot_off: None },
             control::PresetConfig { name: "Турбо".into(), accent: 2, turbo_mode: 2, max_freq_ghz: base_ghz, pl1: 20.0, pl2: 25.0, link_pl2: false, epp_mode: 2, voltage_offset_mv: None, max_temp_c: Some(95), bd_prochot_off: bd_default_off.then_some(true) },
         ]
+    } else if stock_tdp <= 18 {
+        // 12–18 Вт С Turbo Boost (i5-8250U, Jasper N5095, Y-серия и пр.):
+        // Тихий — эконом 10/12 с потолком 0.8×базы, Баланс — заводские 15/20
+        // без капа, Турбо — разблокировка 20/25. До 0.2.10 они попадали в
+        // десктопную ветку с «Тихим» = полный TDP (без снижения мощности).
+        vec![
+            control::PresetConfig { name: "Тихий".into(), accent: 0, turbo_mode: 1, max_freq_ghz: (base_ghz * 0.8 * 10.0).round() / 10.0, pl1: 10.0, pl2: 12.0, link_pl2: false, epp_mode: 0, voltage_offset_mv: None, max_temp_c: Some(85), bd_prochot_off: None },
+            control::PresetConfig { name: "Баланс".into(), accent: 1, turbo_mode: 1, max_freq_ghz: max_ghz, pl1: 15.0, pl2: 20.0, link_pl2: false, epp_mode: 1, voltage_offset_mv: None, max_temp_c: Some(90), bd_prochot_off: None },
+            control::PresetConfig { name: "Турбо".into(), accent: 2, turbo_mode: 2, max_freq_ghz: max_ghz, pl1: 20.0, pl2: 25.0, link_pl2: false, epp_mode: 2, voltage_offset_mv: None, max_temp_c: Some(95), bd_prochot_off: bd_default_off.then_some(true) },
+        ]
     } else {
         vec![
             control::PresetConfig { name: "Тихий".into(), accent: 0, turbo_mode: 0, max_freq_ghz: base_ghz, pl1: (stock * 0.4).round().max(15.0), pl2: (stock * 0.4 * 1.15).round(), link_pl2: true, epp_mode: 0, voltage_offset_mv: Some(-50), max_temp_c: Some(85), bd_prochot_off: None },
@@ -1650,8 +1671,6 @@ fn hardware_presets(stock_tdp: u32, base_mhz: u32, max_ratio: i32) -> Vec<contro
 /// Профили по умолчанию для AMD (мини-ПК/ноутбуки, по спеку владельца):
 /// Тихий 20/25 Вт и Tctl 75, Баланс 35/45 и 85, Турбо 54/65 и 95.
 fn hardware_presets_amd(stock_tdp: u32) -> Vec<control::PresetConfig> {
-    // stock_tdp сейчас не масштабирует пресеты — по спеку владельца они фиксированы
-    let _ = stock_tdp;
     let mk = |name: &str, accent: u8, pl1: f32, pl2: f32, temp: u8| control::PresetConfig {
         name: name.into(),
         accent,
@@ -1665,6 +1684,19 @@ fn hardware_presets_amd(stock_tdp: u32) -> Vec<control::PresetConfig> {
         max_temp_c: Some(temp),
         bd_prochot_off: None,
     };
+    // Слабые APU (Athlon Silver/Gold, Dali — 4.5–18 Вт): фиксированная таблица
+    // рассчитана на 45–54-ваттные APU, Баланс 35/45 на 15-ваттном Athlon
+    // абсурден — масштабируем от STAPM. Заводской TDP: Тихий — эконом,
+    // Баланс — заводской STAPM, Турбо — разблокировка +25/+65 %.
+    if (1..=18).contains(&stock_tdp) {
+        let s = stock_tdp as f32;
+        let q = (s * 0.6).round().max(4.0);
+        return vec![
+            mk("Тихий", 0, q, q.max((s * 0.8).round()), 75),
+            mk("Баланс", 1, s, (s * 1.35).round(), 85),
+            mk("Турбо", 2, (s * 1.25).round(), (s * 1.65).round(), 95),
+        ];
+    }
     vec![mk("Тихий", 0, 20.0, 25.0, 75), mk("Баланс", 1, 35.0, 45.0, 85), mk("Турбо", 2, 54.0, 65.0, 95)]
 }
 
@@ -2201,6 +2233,9 @@ mod profile_tests {
             assert_eq!(amd_tdp(v, true), 45);
         }
         for v in [15, 35, 65] { assert_eq!(amd_tdp(Some(v as f32), true), v); }
+        // слабые APU: STAPM 4.5–5 Вт больше не подменяется заводом на 45 Вт
+        assert_eq!(amd_tdp(Some(4.5f32), true), 5);
+        assert_eq!(amd_tdp(Some(2.5f32), true), 45); // вне 3–65 → завод 45
         let p = hardware_presets_amd(45);
         assert_eq!(p.iter().map(|p| (p.pl1,p.pl2,p.turbo_mode)).collect::<Vec<_>>(),
             [(20.,25.,0), (35.,45.,2), (54.,65.,2)]);
@@ -2234,9 +2269,55 @@ mod profile_tests {
         // 18-ваттный чип не получает BD-дефолт (правило ≤ 15 Вт)
         let q = hardware_presets(18, 2400, 24);
         assert_eq!(q[2].bd_prochot_off, None);
-        // Турбо-чип (множитель выше базы) — обычная десктопная ветка
-        let r = hardware_presets(15, 1800, 36);
-        let mid = (1.8f32 + 3.6f32) / 2.0 * 10.0;
-        assert_eq!(r[1].max_freq_ghz, mid.round() / 10.0);
+    }
+
+    #[test]
+    fn mobile_turbo_profiles() {
+        // i5-8250U (15 Вт, база 1.6, турбо 3.4): до 0.2.10 попадал в десктопную
+        // ветку, где «Тихий» был равен полному TDP (guard max(15))
+        let p = hardware_presets(15, 1600, 34);
+        assert_eq!((p[0].pl1, p[0].pl2), (10., 12.));
+        assert_eq!(p[0].max_freq_ghz, 1.3); // 80 % базы
+        assert_eq!((p[1].pl1, p[1].pl2), (15., 20.));
+        assert_eq!(p[1].max_freq_ghz, 3.4);
+        assert_eq!((p[2].pl1, p[2].pl2, p[2].turbo_mode), (20., 25., 2));
+        // база 1.6 ≤ 2.5 ГГц и TDP 15 Вт → в Турбо снимаем BD PROCHOT
+        assert_eq!(p[2].bd_prochot_off, Some(true));
+        // Jasper Lake N5095 (15 Вт, база 2.0, burst 2.9) — тот же класс
+        let q = hardware_presets(15, 2000, 29);
+        assert_eq!(q[0].max_freq_ghz, 1.6);
+        assert_eq!(q[1].pl2, 20.);
+        // десктопный турбо-чип (> 18 Вт) по-прежнему в десктопной ветке
+        let d = hardware_presets(65, 3400, 50);
+        assert_eq!(d[0].turbo_mode, 0);
+        assert_eq!(d[0].pl1, 26.); // 40 % от 65
+    }
+
+    #[test]
+    fn desktop_pentium_no_turbo() {
+        // Pentium Gold G5400 (58 Вт, фиксированный множитель 37 == базе):
+        // пресеты масштабируются от заводских 58 Вт, частоты — на базе
+        let p = hardware_presets(58, 3700, 37);
+        assert_eq!((p[0].pl1, p[0].pl2, p[0].turbo_mode), (23., 27., 0));
+        assert_eq!((p[1].pl1, p[1].pl2, p[1].max_freq_ghz), (38., 45., 3.7));
+        assert_eq!((p[2].pl1, p[2].pl2, p[2].max_freq_ghz), (73., 116., 3.7));
+    }
+
+    #[test]
+    fn weak_amd_scaled_profiles() {
+        // Athlon Silver 3050U (STAPM 15 Вт): масштабированные пресеты вместо
+        // таблицы под 45–54-ваттные APU (Баланс 35/45 был выше заводского)
+        let p = hardware_presets_amd(15);
+        assert_eq!((p[0].pl1, p[0].pl2), (9., 12.));
+        assert_eq!((p[1].pl1, p[1].pl2), (15., 20.));
+        assert_eq!((p[2].pl1, p[2].pl2), (19., 25.));
+        // Dali (STAPM ~5 Вт): Тихий не ниже 4 Вт, Баланс — заводской STAPM
+        let d = hardware_presets_amd(5);
+        assert_eq!((d[0].pl1, d[0].pl2), (4., 4.));
+        assert_eq!((d[1].pl1, d[1].pl2), (5., 7.));
+        assert_eq!((d[2].pl1, d[2].pl2), (6., 8.));
+        // 45-ваттные APU — прежняя фиксированная таблица (по спеку владельца)
+        let h = hardware_presets_amd(45);
+        assert_eq!((h[0].pl1, h[1].pl1, h[2].pl1), (20., 35., 54.));
     }
 }
