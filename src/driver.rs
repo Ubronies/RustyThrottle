@@ -85,8 +85,17 @@ impl Driver {
             Vendor::Intel => MODULE_BYTES_INTEL,
             Vendor::Amd => MODULE_BYTES_AMD,
         };
+        let driver = Driver { handle };
         load_module(handle, module, vendor)?;
-        Ok(Driver { handle })
+        Ok(driver)
+    }
+
+    /// Отдельный сеанс PawnIO: RyzenSMU не экспортирует ioctl_read_msr.
+    pub fn amd_energy() -> Result<Driver, String> {
+        let driver = Driver { handle: open_device()? };
+        let module = include_bytes!("../drivers/pawnio/AMDFamily17.bin");
+        load_module(driver.handle, module, Vendor::Amd)?;
+        Ok(driver)
     }
 
     /// Ввод: 1 ячейка (адрес MSR). Вывод: 1 ячейка (значение).
@@ -191,7 +200,7 @@ fn execute(handle: HANDLE, name: &str, input: &[u64], out: &mut [u64]) -> Result
         // 5 = ERROR_ACCESS_DENIED: MSR запрещён белым списком модуля (вход. ячейка 0 — адрес).
         if e.code().0 & 0xFFFF == 5 {
             format!(
-                "{name}: регистр {:#x} не в белом списке модуля IntelMSR",
+                "{name}: регистр {:#x} не в белом списке модуля",
                 input.first().copied().unwrap_or(0)
             )
         } else {

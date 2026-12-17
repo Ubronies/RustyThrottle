@@ -147,7 +147,7 @@ pub fn apply(
 
         // Слой 1: множители турбо 0x1AD (кап до базы / свои множители / заводские)
         let mut res_1ad: Option<Result<bool, String>> = None;
-        if managed || stock_ratios.is_some() {
+        if stock_ratios.is_some_and(|v| v != 0) {
             let res = d.read_msr(msr::MSR_TURBO_RATIO_LIMIT).and_then(|cur| {
                 let target = if turbo_off {
                     msr::clamp_turbo_ratios(cur, cap.ok_or("базовая частота не определена")?)
@@ -210,7 +210,7 @@ pub fn apply(
         // где запись множителей недоступна (N100: 0x1AD нет физически, 0x774
         // закрыт подписанным модулем), режет потолок честно. MSR-слой сработал —
         // снимаем power-ограничение (0 = без ограничения частоты).
-        let msr_freq_ok = ok_1ad || ok_hwp;
+        let msr_freq_ok = ok_1ad;
         let cap_mhz = if msr_freq_ok {
             0u32
         } else if turbo_off {
@@ -222,7 +222,7 @@ pub fn apply(
         };
         match crate::power::set_max_mhz(cap_mhz) {
             Ok(()) if !msr_freq_ok && cap_mhz > 0 => {
-                log(format!("лимит частоты применён через профиль питания Windows ({} МГц)", cap_mhz));
+                log(format!("Лимит частоты {:.2} ГГц (профиль питания Windows)", cap_mhz as f64 / 1000.0));
             }
             Ok(()) => {}
             Err(e) => {
@@ -311,9 +311,9 @@ pub fn spawn_watchdog(state: Arc<AppState>, report: impl Fn(String) + Send + 'st
             if !state.keep_alive.load(Ordering::Relaxed) {
                 continue;
             }
-            let s = state.settings.lock().unwrap().clone();
             let mut lines: Vec<String> = Vec::new();
             if let Some(d) = state.driver.lock().unwrap().as_ref() {
+                let s = state.settings.lock().unwrap().clone();
                 match state.backend.get() {
                     // Основной путь: бэкенд сам знает, что переприменять (Intel —
                     // контроль::apply, AMD — перепосылка STAPM/Slow/Fast/Tctl в SMU).

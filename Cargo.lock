@@ -4322,10 +4322,11 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rusty-throttle"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "embed-resource",
  "ico",
+ "raw-window-handle",
  "resvg 0.45.1",
  "serde",
  "serde_json",
@@ -4588,6 +4589,7 @@ dependencies = [
  "i-slint-renderer-software",
  "once_cell",
  "pin-weak",
+ "raw-window-handle",
  "slint-macros",
  "vtable",
 ]

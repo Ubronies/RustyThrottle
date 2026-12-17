@@ -4,18 +4,18 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod autostart;
-mod backend;
+pub(crate) mod backend;
 mod config;
-mod control;
-mod driver;
-mod msr;
-mod power;
+pub(crate) mod control;
+pub(crate) mod driver;
+pub(crate) mod msr;
+pub(crate) mod power;
 mod tray;
 mod updater;
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -25,25 +25,41 @@ use slint::CloseRequestResponse;
 use windows::core::w;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITOR_DEFAULTTONEAREST, MONITORINFO};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, SetActiveWindow, SetFocus, VK_LBUTTON, VK_RBUTTON};
-use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, FindWindowW, GetCursorPos, GetForegroundWindow,
+    CallNextHookEx, FindWindowW, GetCursorPos,
     BringWindowToTop, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
-    GetWindowThreadProcessId, LoadImageW, SendMessageW,
-    SetForegroundWindow, SetWindowLongPtrW, ASFW_ANY, GWL_EXSTYLE, ICON_BIG,
-    ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, SM_CXSMICON, WM_ACTIVATE, WM_SETICON,
-    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    LoadImageW, SendMessageW,
+    SetForegroundWindow, SetWindowsHookExW, SetWindowLongPtrW,
+    UnhookWindowsHookEx, GWL_EXSTYLE, HHOOK, ICON_BIG, ICON_SMALL,
+    IMAGE_ICON, LR_DEFAULTCOLOR, MSLLHOOKSTRUCT, SM_CXSMICON, WH_MOUSE_LL,
+    WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_SETICON, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{AttachThreadInput, CreateMutexW, GetCurrentThreadId};
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOW};
 use windows::core::PCWSTR;
 
 slint::include_modules!();
 
-fn main() {
+fn app_state(settings: control::Settings) -> Arc<control::AppState> {
+    Arc::new(control::AppState {
+        driver: Mutex::new(None),
+        settings: Mutex::new(settings),
+        keep_alive: AtomicBool::new(false),
+        tjmax: Mutex::new(100),
+        stock_tdp: Mutex::new(0),
+        base_mhz: Mutex::new(0),
+        stock_ratios: Mutex::new(None),
+        hwp_stock: Mutex::new(None),
+        fivr_unlocked: AtomicBool::new(false),
+        backend: OnceLock::new(),
+    })
+}
+
+pub fn main() {
     if std::env::args().any(|a| a == "--selftest") {
         std::process::exit(selftest());
     }
@@ -54,6 +70,19 @@ fn main() {
         std::process::exit(dry_run_amd());
     }
     let minimized = std::env::args().any(|a| a == "--minimized");
+    // Установленная копия стартует до exit_app старой версии. Не проигрываем
+    // гонку с её single-instance mutex во время снятия лимитов и иконки.
+    if std::env::args().any(|a| a == "--after-update") {
+        for _ in 0..50 {
+            unsafe {
+                let Ok(h) = CreateMutexW(None, false, w!("RustyThrottle_SingleInstance")) else { break };
+                let running = GetLastError() == ERROR_ALREADY_EXISTS;
+                let _ = windows::Win32::Foundation::CloseHandle(h);
+                if !running { break; }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
 
     // Один экземпляр: если копия уже работает — показываем её окно и выходим,
     // иначе после «закрыл крестиком / обновился» накапливались дубли в трее
@@ -75,9 +104,11 @@ fn main() {
     ui.set_cpu_name(SharedString::from(msr::cpu_name()));
     ui.set_app_version(SharedString::from(env!("CARGO_PKG_VERSION")));
     ui.set_is_amd(is_amd);
-    // На AMD фиксация частоты и турбо-переключатель не поддержаны в v0.2.0
+    // До открытия драйвера отключаем управление AMD.
     if is_amd {
         ui.set_turbo_supported(false);
+        ui.set_freq_cap_supported(false);
+        ui.set_limits_supported(false);
     }
 
     // Ядра в две колонки (левая/правая половины логических процессоров)
@@ -92,18 +123,7 @@ fn main() {
     ui.set_cores_l(ModelRc::from(model_l.clone()));
     ui.set_cores_r(ModelRc::from(model_r.clone()));
 
-    let state = Arc::new(control::AppState {
-        driver: Mutex::new(None),
-        settings: Mutex::new(config::load()),
-        keep_alive: AtomicBool::new(false),
-        tjmax: Mutex::new(100),
-        stock_tdp: Mutex::new(0),
-        base_mhz: Mutex::new(0),
-        stock_ratios: Mutex::new(None),
-        hwp_stock: Mutex::new(None),
-        fivr_unlocked: AtomicBool::new(false),
-        backend: OnceLock::new(),
-    });
+    let state = app_state(config::load());
 
     // Конфиг, скопированный с машины другого вендора, не применяем к железу:
     // переносим в config.json.bak и создаём пресеты заново под этот CPU
@@ -136,7 +156,7 @@ fn main() {
                 apply_amd_baseline(&ui, &state, backend.as_ref());
                 if !caps.limits_supported {
                     ui.set_status(SharedString::from(format!(
-                        "AMD {}: только телеметрия — запись лимитов для этого семейства не поддерживается",
+                        "AMD {}: лимиты мощности SMU недоступны",
                         caps.codename
                     )));
                 }
@@ -150,6 +170,12 @@ fn main() {
             } else {
                 format!("Драйвер MSR не загрузился: {e}")
             }));
+        }
+    }
+
+    if !is_amd {
+        if let Err(e) = power::set_max_mhz(0) {
+            ui.set_status(format!("Сброс лимита частоты Windows: {e}").into());
         }
     }
 
@@ -234,11 +260,14 @@ fn main() {
 
     if !minimized {
         let _ = ui.show();
-        // Иконка в тайтлбаре главного окна (HWND живёт после show)
-        if let Ok(hwnd) = unsafe { FindWindowW(None, w!("RustyThrottle — контроль мощности CPU")) } {
-            set_titlebar_icon(hwnd);
-        }
     }
+    // Подсистема окон может выдать дескриптор лишь на первом тике Slint.
+    let weak = ui.as_weak();
+    slint::Timer::single_shot(Duration::from_millis(100), move || {
+        if let Some(ui) = weak.upgrade() {
+            apply_titlebar_icon(&ui);
+        }
+    });
     // until_quit: скрытие окна в трей не завершает цикл событий (иначе крестик убивает процесс)
     slint::run_event_loop_until_quit().unwrap();
 }
@@ -252,6 +281,7 @@ fn init_baseline(ui: &MainWindow, state: &Arc<control::AppState>) {
     }).clamp(40, 150);
     *state.tjmax.lock().unwrap() = tjmax;
 
+    let n100 = msr::cpu_name().split_whitespace().any(|part| part == "N100");
     // Базовая частота и поддержка турбо — MSR_PLATFORM_INFO (0xCE, биты 15:8)
     match msr::on_cpu(0, || d.read_msr(msr::MSR_PLATFORM_INFO)) {
         Ok(ce) => {
@@ -264,19 +294,28 @@ fn init_baseline(ui: &MainWindow, state: &Arc<control::AppState>) {
         Err(_) => ui.set_turbo_supported(false),
     }
 
+    if n100 && *state.base_mhz.lock().unwrap() == 0 {
+        *state.base_mhz.lock().unwrap() = 800;
+        ui.set_base_mhz(800);
+        ui.set_base_freq_label("база 0.8 ГГц".into());
+        ui.set_turbo_supported(true);
+    }
+
     // Заводской TDP (0x614) и динамическая шкала ватт
     if let Ok(u) = d.read_msr(msr::MSR_RAPL_POWER_UNIT) {
         let unit = msr::power_unit(u);
         let tdp = d
             .read_msr(msr::MSR_PKG_POWER_INFO)
             .map(|i| (i & 0x7FFF) as f64 * unit)
-            .unwrap_or(0.0);
+            .ok()
+            .filter(|&v| !n100 || (1.0..=15.0).contains(&v))
+            .unwrap_or(if n100 { 6.0 } else { 0.0 });
         *state.stock_tdp.lock().unwrap() = tdp.round() as u32;
         ui.set_stock_tdp(tdp.round() as i32);
         // Шкала ватт от железа: пассивные нано-ПК (N100, TDP 6 Вт) должны
         // уметь 5–10 Вт — порог 15 Вт для них бесполезен
         let (min_w, max_w) = if tdp > 0.0 && tdp <= 15.0 {
-            (3.0, 25.0)
+            (5.0, 25.0)
         } else {
             (15.0, (tdp * 1.25).max(60.0))
         };
@@ -290,8 +329,17 @@ fn init_baseline(ui: &MainWindow, state: &Arc<control::AppState>) {
         }
     }
 
+    if n100 && *state.stock_tdp.lock().unwrap() == 0 {
+        *state.stock_tdp.lock().unwrap() = 6;
+        ui.set_stock_tdp(6);
+        ui.set_min_watts(5.);
+        ui.set_max_watts(25.);
+        ui.set_pl1_watts(6.);
+        ui.set_pl2_watts(8.);
+    }
+
     // Заводские множители — для восстановления в «Стоке» и при включении турбо
-    let stock = d.read_msr(msr::MSR_TURBO_RATIO_LIMIT).ok();
+    let stock = d.read_msr(msr::MSR_TURBO_RATIO_LIMIT).ok().filter(|v| !n100 && *v != 0);
     *state.stock_ratios.lock().unwrap() = stock;
     let base_mhz_val = *state.base_mhz.lock().unwrap();
     let base_ratio = (base_mhz_val / 100).max(1) as i32;
@@ -303,6 +351,9 @@ fn init_baseline(ui: &MainWindow, state: &Arc<control::AppState>) {
         if let Ok(hc) = d.read_msr(msr::MSR_HWP_CAPABILITIES) {
             max_ratio = max_ratio.max((hc & 0xFF) as i32);
         }
+    }
+    if n100 {
+        max_ratio = 34;
     }
     let max_ratio = max_ratio.max(base_ratio);
     let r: [u32; 8] = stock.map(msr::turbo_ratios).unwrap_or([max_ratio as u32; 8]);
@@ -368,11 +419,19 @@ fn init_baseline(ui: &MainWindow, state: &Arc<control::AppState>) {
         d.write_msr(msr::MSR_TURBO_RATIO_LIMIT, cur)?;
         Ok(d.read_msr(msr::MSR_TURBO_RATIO_LIMIT)? == cur)
     });
-    let oc_ok = oc.unwrap_or(false);
+    let oc_ok = !n100 && oc.unwrap_or(false);
     ui.set_oc_unlocked(oc_ok);
     ui.set_slider_max_ghz(max_ratio as f32 / 10.0 + if oc_ok { 0.4 } else { 0.0 });
 
     ui.set_limits_line(SharedString::from(read_limits_line(d)));
+}
+
+fn amd_tdp(value: Option<f32>, mobile: bool) -> u32 {
+    if mobile {
+        value.filter(|v| (15.0..=65.0).contains(v)).unwrap_or(45.0).round() as u32
+    } else {
+        value.filter(|v| (5.0..=350.0).contains(v)).unwrap_or(0.0).round() as u32
+    }
 }
 
 /// Базовая линия AMD: шкала ватт по классу, «заводской TDP» из STAPM-лимита
@@ -381,22 +440,25 @@ fn apply_amd_baseline(ui: &MainWindow, state: &Arc<control::AppState>, b: &dyn C
     let caps = b.caps();
 
     let base = b.base_mhz(state);
+    *state.base_mhz.lock().unwrap() = base;
+    ui.set_turbo_supported(caps.freq_cap_supported);
     ui.set_base_mhz(base as i32);
     if base > 0 {
         ui.set_base_freq_label(SharedString::from(format!("база {:.1} ГГц", base as f64 / 1000.0)));
         ui.set_base_ghz(base as f32 / 1000.0);
     }
 
-    // Шкала ватт: мобильные APU 10–65 Вт, десктопные 25–170 Вт (по спеку)
-    let (min_w, max_w) = if caps.limits_supported { (10.0, 65.0) } else { (25.0, 170.0) };
+    let mobile = backend::mobile_amd(std::arch::x86_64::__cpuid(1).eax) || caps.limits_supported;
+    let (min_w, max_w) = if mobile { (10.0, 65.0) } else { (25.0, 170.0) };
     ui.set_min_watts(min_w);
     ui.set_max_watts(max_w);
-    // «Заводской TDP» — текущий STAPM-лимит из PM Table (снят при init)
-    if let Some(stapm) = b.as_amd().and_then(|bnd| bnd.stapm_limit()) {
-        if stapm > 5.0 {
-            ui.set_stock_tdp(stapm.round() as i32);
-        }
-    }
+    let measured = b.as_amd().and_then(|amd| amd.stapm_limit());
+    let tdp = amd_tdp(measured, mobile);
+    *state.stock_tdp.lock().unwrap() = tdp;
+    ui.set_stock_tdp(tdp as i32);
+    ui.set_pl1_watts(tdp as f32);
+    ui.set_pl2_watts((tdp as f32 * 1.25).min(max_w));
+    ui.set_max_temp_c(95);
     // На AMD Tctl — абсолютная температура; tjmax не участвует
     *state.tjmax.lock().unwrap() = 95;
     ui.set_tj_max_c(95);
@@ -407,8 +469,11 @@ fn apply_amd_baseline(ui: &MainWindow, state: &Arc<control::AppState>, b: &dyn C
     // Множители не управляются — держим нейтральные значения для UI
     let r = (base / 100).max(1) as i32;
     ui.set_base_ratio(r);
-    ui.set_max_ratio(r);
-    ui.set_freq_cap(r as f32);
+    // Верхняя точка шкалы Windows снимает ограничение, это не обещание разгона.
+    ui.set_max_ratio(60);
+    ui.set_max_ghz(6.0);
+    ui.set_slider_max_ghz(6.0);
+    ui.set_freq_cap(60.0);
     for i in 1..=8 {
         match i {
             1 => ui.set_ratio_1(r),
@@ -517,8 +582,14 @@ fn apply_config_to_ui(ui: &MainWindow, state: &Arc<control::AppState>) {
             max_ratio as f32
         });
     }
+    if let Some(off) = s.tcc_offset.filter(|_| !ui.get_is_amd()) {
+        ui.set_max_temp_c(ui.get_tj_max_c().saturating_sub(off as i32));
+    }
+    if let Some(temp) = s.tctl_target.filter(|_| ui.get_is_amd()) {
+        ui.set_max_temp_c(temp.clamp(70, 95) as i32);
+    }
     if let Some(v) = s.pl1 {
-        ui.set_pl1_watts(v as f32);
+        ui.set_pl1_watts((v as f32).max(ui.get_min_watts()));
     }
     if let Some(v) = s.pl2 {
         ui.set_pl2_watts(v as f32);
@@ -574,6 +645,12 @@ fn collect_settings(ui: &MainWindow, tjmax: u32) -> control::Settings {
 /// Применить настройки UI к железу и сохранить конфиг.
 fn apply_and_save(ui: &MainWindow, state: &Arc<control::AppState>, note: &str) {
     let tjmax = *state.tjmax.lock().unwrap();
+    if ui.get_pl_managed() && (ui.get_is_amd() || ui.get_min_watts() == 5.0) {
+        let max = ui.get_max_watts();
+        let pl1 = ui.get_pl1_watts().clamp(ui.get_min_watts(), max);
+        ui.set_pl1_watts(pl1);
+        ui.set_pl2_watts(ui.get_pl2_watts().clamp(pl1, if ui.get_is_amd() { max } else { max * 1.25 }));
+    }
     let mut s = collect_settings(ui, tjmax);
     // Профили/вендор не зависят от свойств UI — переносим из state; EPP — только при HWP
     {
@@ -585,7 +662,9 @@ fn apply_and_save(ui: &MainWindow, state: &Arc<control::AppState>, note: &str) {
     s.epp = state.hwp_stock.lock().unwrap().is_some().then(|| ui.get_epp_value() as u8);
     control::set_keep_alive(state, s.keep_alive);
     let mut lines = Vec::new();
-    if let Some(d) = state.driver.lock().unwrap().as_ref() {
+    let driver = state.driver.lock().unwrap();
+    power::force_next();
+    if let Some(d) = driver.as_ref() {
         match state.backend.get() {
             Some(b) => b.apply(d, &s, state, &mut |m| lines.push(m)),
             None => {
@@ -624,7 +703,7 @@ static TRAY_HANDLE: OnceLock<tray::TrayHandle> = OnceLock::new();
 /// Полный выход: снять power-кап, убрать иконку трея, убить процесс.
 /// quit_event_loop не гарантирует смерть процесса — даёт дубли в трее.
 fn exit_app() {
-    let _ = crate::power::set_max_mhz(0);
+    power::reset_on_exit();
     if let Some(h) = TRAY_HANDLE.get() {
         h.quit();
         std::thread::sleep(Duration::from_millis(150));
@@ -744,7 +823,11 @@ fn update_install(ui: &MainWindow) {
                     ui.set_update_state(0);
                     ui.set_update_status(SharedString::from(""));
                     ui.set_update_message(SharedString::from(""));
-                    let _ = std::process::Command::new(&exe).arg("--minimized").spawn();
+                    if let Err(e) = std::process::Command::new(&exe).args(["--minimized", "--after-update"]).spawn() {
+                        ui.set_update_state(3);
+                        ui.set_update_text(format!("Не удалось запустить обновление: {e}").into());
+                        return;
+                    }
                     exit_app();
                 }
                 Err(e) => {
@@ -758,6 +841,14 @@ fn update_install(ui: &MainWindow) {
     });
 }
 
+fn open_github() {
+    use std::os::windows::process::CommandExt;
+    let _ = std::process::Command::new("cmd")
+        .args(["/c", "start", "", updater::PAGE])
+        .creation_flags(0x08000000) // CREATE_NO_WINDOW
+        .spawn();
+}
+
 fn wire_update(ui: &MainWindow) {
     {
         let weak = ui.as_weak();
@@ -768,7 +859,7 @@ fn wire_update(ui: &MainWindow) {
         });
     }
     ui.on_update_open_page(move || {
-        let _ = std::process::Command::new("cmd").args(["/c", "start", "", updater::PAGE]).spawn();
+        open_github();
     });
     // «О программе»: ручная проверка обновлений и ссылка на GitHub
     {
@@ -780,7 +871,7 @@ fn wire_update(ui: &MainWindow) {
         });
     }
     ui.on_about_open_github(move || {
-        let _ = std::process::Command::new("cmd").args(["/c", "start", "", updater::PAGE]).spawn();
+        open_github();
     });
 }
 
@@ -841,7 +932,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Arc<control::AppState>) {
                 ui.set_editor_accent(p.accent as i32);
                 ui.set_editor_turbo(p.turbo_mode as i32);
                 // Турбо выключен — в редакторе показываем базу, а не сохранённый 0
-                ui.set_editor_max_freq(if p.turbo_mode == 0 { ui.get_base_ghz() } else { p.max_freq_ghz });
+                ui.set_editor_max_freq(if p.turbo_mode == 0 || p.max_freq_ghz <= 0.0 { ui.get_base_ghz() } else { p.max_freq_ghz });
                 ui.set_editor_pl1(p.pl1);
                 ui.set_editor_pl2(p.pl2);
                 ui.set_editor_link(p.link_pl2);
@@ -867,11 +958,13 @@ fn wire_callbacks(ui: &MainWindow, state: &Arc<control::AppState>) {
             let Some(ui) = weak.upgrade() else { return };
             let idx = i as usize;
             let max_r = ui.get_max_ratio().max(ui.get_base_ratio());
-            let defs = hardware_presets(
+            let defs = if ui.get_is_amd() {
+                hardware_presets_amd(*st.stock_tdp.lock().unwrap())
+            } else { hardware_presets(
                 *st.stock_tdp.lock().unwrap(),
                 *st.base_mhz.lock().unwrap(),
                 max_r,
-            );
+            ) };
             let Some(p) = defs.get(idx).cloned() else { return };
             let name = p.name.clone();
             {
@@ -883,11 +976,11 @@ fn wire_callbacks(ui: &MainWindow, state: &Arc<control::AppState>) {
             let saved = st.settings.lock().unwrap().clone();
             config::save(&saved);
             load_preset_props(&ui, &st);
-            sync_popup_props(&ui, &st);
+            sync_popup_props(&st);
             ui.set_editor_name(p.name.clone().into());
             ui.set_editor_accent(p.accent as i32);
             ui.set_editor_turbo(p.turbo_mode as i32);
-            ui.set_editor_max_freq(p.max_freq_ghz);
+            ui.set_editor_max_freq(if p.max_freq_ghz <= 0.0 { ui.get_base_ghz() } else { p.max_freq_ghz });
             ui.set_editor_pl1(p.pl1);
             ui.set_editor_pl2(p.pl2);
             ui.set_editor_link(p.link_pl2);
@@ -943,7 +1036,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Arc<control::AppState>) {
             config::save(&saved);
             ui.set_show_editor(false);
             load_preset_props(&ui, &st);
-            sync_popup_props(&ui, &st);
+            sync_popup_props(&st);
             apply_preset(&ui, &st, i);
         });
     }
@@ -998,32 +1091,68 @@ struct PopupState {
     /// Момент последнего скрытия: только что скрытый попап не переоткрываем
     /// (кнопку мыши от того же клика мы можем увидеть в опросе позже).
     hidden_at: Option<Instant>,
-    // Опрос клика мимо, пока попап виден: WM_ACTIVATE(WA_INACTIVE) не придёт,
-    // если окно не удалось активировать — опрос закрывает по кнопке вне окна.
+    // Страховка к LL-хуку (40 мс): закрытие по зажатой кнопке вне окна / Esc.
     focus_timer: slint::Timer,
 }
 
-const POPUP_SUBCLASS_ID: usize = 0x5254_5050; // "RTPP"
+const POPUP_GRACE: Duration = Duration::from_millis(250);
+static OUTSIDE_CLICK: AtomicBool = AtomicBool::new(false);
 
-unsafe extern "system" fn popup_subclass_proc(
-    hwnd: windows::Win32::Foundation::HWND,
-    msg: u32,
-    wparam: windows::Win32::Foundation::WPARAM,
-    lparam: windows::Win32::Foundation::LPARAM,
-    _id: usize,
-    _data: usize,
-) -> windows::Win32::Foundation::LRESULT {
-    // Клик мимо: окно потеряло фокус (WA_INACTIVE) — закрываем
-    if msg == WM_ACTIVATE && (wparam.0 & 0xFFFF) == 0 {
-        hide_popup();
-        return windows::Win32::Foundation::LRESULT(0);
+/// Хук мыши установлен, пока попап виден (0 — нет).
+static MOUSE_HOOK: AtomicIsize = AtomicIsize::new(0);
+
+fn native_hwnd(window: &slint::Window) -> isize {
+    let handle = window.window_handle();
+    match handle.window_handle().map(|h| h.as_raw()) {
+        Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
+        _ => 0,
     }
-    DefSubclassProc(hwnd, msg, wparam, lparam)
 }
 
-/// Скрыть попап (event-loop поток: колбэки slint, proc подкласса).
-/// Окно не уничтожается — оно живёт до выхода приложения.
+fn pt_in_window(pt: POINT, hwnd: isize) -> bool {
+    if hwnd == 0 {
+        return true;
+    }
+    unsafe {
+        let mut rect = RECT::default();
+        if GetWindowRect(HWND(hwnd as *mut core::ffi::c_void), &mut rect).is_err() {
+            return true;
+        }
+        pt.x >= rect.left && pt.x < rect.right && pt.y >= rect.top && pt.y < rect.bottom
+    }
+}
+
+// Короткий клик между тиками опроса. Не вызываем Slint из Win32-хука:
+// при show/hide Windows может войти сюда повторно с занятым RefCell.
+unsafe extern "system" fn mouse_hook_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> windows::Win32::Foundation::LRESULT {
+    if ncode >= 0 {
+        record_click(wparam.0 as u32, (*(lparam.0 as *const MSLLHOOKSTRUCT)).pt);
+    }
+    CallNextHookEx(None, ncode, wparam, lparam)
+}
+
+fn record_click(message: u32, pt: POINT) {
+    if matches!(message, WM_LBUTTONDOWN | WM_RBUTTONDOWN) {
+        let _ = POPUP.try_with(|p| {
+            if let Ok(state) = p.try_borrow() {
+                if let Some(s) = state.as_ref() {
+                    if s.opened_at.elapsed() >= POPUP_GRACE && !pt_in_window(pt, s.hwnd) {
+                        OUTSIDE_CLICK.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+        });
+    }
+}
+
+/// Скрыть попап и прекратить наблюдение за мышью до следующего открытия.
 fn hide_popup() {
+    let hook = MOUSE_HOOK.swap(0, Ordering::SeqCst);
+    if hook != 0 {
+        unsafe {
+            let _ = UnhookWindowsHookEx(HHOOK(hook as *mut core::ffi::c_void));
+        }
+    }
     POPUP.with(|p| {
         if let Some(state) = p.borrow_mut().as_mut() {
             let _ = state.win.hide();
@@ -1033,19 +1162,17 @@ fn hide_popup() {
     });
 }
 
-/// Предсоздать попап один раз при старте: show+hide прогревает рендер (первый
-/// show занимает секунды), hwnd и подкласс ставятся заранее — первый клик
-/// открывает мгновенно.
-/// Иконка программы в тайтлбаре: winit не берёт её из exe-ресурса, поэтому
-/// ставим WM_SETICON из вшитого app.ico (ресурс id 1: 16/32/48/256).
-fn set_titlebar_icon(hwnd: HWND) {
+fn apply_titlebar_icon(ui: &MainWindow) {
+    let raw = native_hwnd(ui.window());
+    if raw == 0 { return; }
+    let hwnd = HWND(raw as _);
     unsafe {
         let Ok(hmod) = GetModuleHandleW(None) else { return };
         let sm = GetSystemMetrics(SM_CXSMICON).max(16);
-        if let Ok(small) = LoadImageW(Some(HINSTANCE(hmod.0)), PCWSTR(1 as _), IMAGE_ICON, sm, sm, LR_DEFAULTCOLOR) {
+        if let Ok(small) = LoadImageW(Some(HINSTANCE(hmod.0)), PCWSTR(1 as _), IMAGE_ICON, sm, sm, LR_DEFAULTCOLOR | windows::Win32::UI::WindowsAndMessaging::LR_SHARED) {
             let _ = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(small.0 as isize)));
         }
-        if let Ok(big) = LoadImageW(Some(HINSTANCE(hmod.0)), PCWSTR(1 as _), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR) {
+        if let Ok(big) = LoadImageW(Some(HINSTANCE(hmod.0)), PCWSTR(1 as _), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR | windows::Win32::UI::WindowsAndMessaging::LR_SHARED) {
             let _ = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(big.0 as isize)));
         }
     }
@@ -1054,28 +1181,19 @@ fn set_titlebar_icon(hwnd: HWND) {
 fn prime_popup(ui: &MainWindow, state: &Arc<control::AppState>) -> Result<(), String> {
     let win = TrayPopupWindow::new().map_err(|e| e.to_string())?;
     wire_popup(&win, ui, state);
-    sync_popup_props(ui, state);
+    win.on_dismiss(hide_popup);
+    win.window().on_close_requested(|| {
+        hide_popup();
+        CloseRequestResponse::HideWindow
+    });
     // Прогрев вне экрана: кадр не показывается, зато рендер инициализирован
     win.window().set_position(slint::PhysicalPosition::new(-32000, -32000));
     let _ = win.show();
     let _ = win.hide();
-    // Без кнопки на панели задач; hwnd нужен для фокуса и подкласса
-    let hwnd = unsafe { FindWindowW(None, w!("RustyThrottle Tray")).unwrap_or_default() };
-    let hwnd_isize = hwnd.0 as isize;
-    if hwnd_isize != 0 {
-        set_titlebar_icon(hwnd);
-        unsafe {
-            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex | WS_EX_TOOLWINDOW.0 & !WS_EX_APPWINDOW.0) as isize);
-            if !SetWindowSubclass(hwnd, Some(popup_subclass_proc), POPUP_SUBCLASS_ID, 0).as_bool() {
-                return Err("не удалось установить закрытие по клику мимо".into());
-            }
-        }
-    }
     POPUP.with_borrow_mut(|p| {
         *p = Some(PopupState {
             win,
-            hwnd: hwnd_isize,
+            hwnd: 0,
             opened_at: Instant::now(),
             hidden_at: None,
             focus_timer: slint::Timer::default(),
@@ -1103,8 +1221,10 @@ fn wire_popup(win: &TrayPopupWindow, ui: &MainWindow, state: &Arc<control::AppSt
     {
         let weak = ui.as_weak();
         win.on_open_main_window(move || {
+            hide_popup();
             if let Some(ui) = weak.upgrade() {
                 let _ = ui.show();
+                apply_titlebar_icon(&ui);
             }
         });
     }
@@ -1140,7 +1260,7 @@ fn toggle_tray_popup(ui: &MainWindow, state: &Arc<control::AppState>, x: f64, y:
             return;
         }
     }
-    sync_popup_props(ui, state);
+    sync_popup_props(state);
 
     POPUP.with_borrow_mut(|p| {
         let Some(s) = p.as_mut() else { return };
@@ -1148,16 +1268,13 @@ fn toggle_tray_popup(ui: &MainWindow, state: &Arc<control::AppState>, x: f64, y:
         // Телеметрия — из кэша свойств главного окна, без обращения к драйверу
         win.set_temperature(ui.get_temperature());
         win.set_current_power(ui.get_current_power() as f32);
-        win.set_current_freq(SharedString::from(format!(
-            "{:.2} ГГц",
-            ui.get_freq_mhz() as f64 / 1000.0
-        )));
+        win.set_current_freq(ui.get_current_freq());
         win.set_active_preset(ui.get_active_preset());
 
         // Позиция: над и левее курсора, с клампом в рабочую область монитора.
         // shortcut: масштаб берём от главного окна (на однопанельной машине совпадает)
         let scale = ui.window().scale_factor() as f64;
-        let w = 248.0 * scale;
+        let w = 260.0 * scale;
         let h = 292.0 * scale;
         let mut px = (x - w).round() as i32;
         let mut py = (y - h - 8.0 * scale).round() as i32;
@@ -1171,66 +1288,60 @@ fn toggle_tray_popup(ui: &MainWindow, state: &Arc<control::AppState>, x: f64, y:
             }
         }
         win.window().set_position(slint::PhysicalPosition::new(px, py));
-        let _ = win.show();
+        if win.show().is_err() { return; }
+        // После hide() backend может пересоздать HWND. Запрашиваем именно
+        // показанное окно, не ищем его по заголовку до открытия.
+        s.hwnd = native_hwnd(win.window());
         s.opened_at = Instant::now();
-
-        // Без фокуса система не пошлёт WM_ACTIVATE(WA_INACTIVE) при клике мимо.
-        // Когда главное окно скрыто, foreground — панель задач (Shell_TrayWnd) и
-        // простой SetForegroundWindow не проходит: временно присоединяем свою
-        // очередь ввода к очереди активного окна — тогда фокус отдаётся попапу.
-        if s.hwnd != 0 {
-            unsafe {
-                let _ = AllowSetForegroundWindow(ASFW_ANY);
-                let popup = HWND(s.hwnd as *mut core::ffi::c_void);
-                let fg = GetForegroundWindow();
-                let fg_tid = if fg.0.is_null() { 0 } else { GetWindowThreadProcessId(fg, None) };
-                let my_tid = GetCurrentThreadId();
-                let attached = fg_tid != 0 && fg_tid != my_tid;
-                if attached {
-                    let _ = AttachThreadInput(my_tid, fg_tid, true);
-                }
-                let _ = BringWindowToTop(popup);
-                let _ = SetForegroundWindow(popup);
-                let _ = SetFocus(Some(popup));
-                let _ = SetActiveWindow(popup);
-                if attached {
-                    let _ = AttachThreadInput(my_tid, fg_tid, false);
-                }
+        OUTSIDE_CLICK.store(false, Ordering::Relaxed);
+        unsafe {
+            if s.hwnd != 0 {
+                let hwnd = HWND(s.hwnd as _);
+                let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ((ex | WS_EX_TOOLWINDOW.0) & !WS_EX_APPWINDOW.0) as isize);
+                let _ = BringWindowToTop(hwnd);
+                let _ = SetForegroundWindow(hwnd);
+            }
+            let module = GetModuleHandleW(None).ok().map(|m| HINSTANCE(m.0));
+            if let Ok(h) = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), module, 0) {
+                MOUSE_HOOK.store(h.0 as isize, Ordering::SeqCst);
             }
         }
-        // Страховка: раз в 100 мс смотрим, не зажата ли кнопка мыши вне окна —
-        // это и есть «клик мимо» (рабочий стол, панель задач). Проверка фокуса
-        // не надёжна: панель задач может не отдать фокус попапу вовсе.
-        s.focus_timer.start(slint::TimerMode::Repeated, Duration::from_millis(30), || {
-            POPUP.with_borrow_mut(|p| {
-                if let Some(s) = p.as_mut() {
+        // Страховка к хуку (подход EarTrumpet/FanControl): раз в 40 мс смотрим,
+        // зажата ли ЛКМ/ПКМ прямо сейчас (старший бит GetAsyncKeyState), и если
+        // с открытия прошло > 250 мс — это не наш клик по иконке — а курсор
+        // вне окна, закрываем. Esc закрывает независимо от фокуса.
+        s.focus_timer.start(slint::TimerMode::Repeated, Duration::from_millis(40), || {
+            let close = POPUP.with_borrow_mut(|p| {
+                p.as_mut().is_some_and(|s| {
+                    if s.hwnd == 0 {
+                        s.hwnd = native_hwnd(s.win.window());
+                    }
                     if !s.win.window().is_visible() {
-                        return;
+                        return false;
                     }
                     unsafe {
+                        let down = |vk: i32| (GetAsyncKeyState(vk) as u16 & 0x8000) != 0;
+                        if OUTSIDE_CLICK.swap(false, Ordering::Relaxed) || down(VK_ESCAPE.0 as i32) {
+                            return true;
+                        }
+                        if !down(VK_LBUTTON.0 as i32) && !down(VK_RBUTTON.0 as i32) {
+                            return false;
+                        }
+                        if s.opened_at.elapsed() < POPUP_GRACE {
+                            return false;
+                        }
                         let mut pt = POINT::default();
                         if GetCursorPos(&mut pt).is_err() {
-                            return;
+                            return false;
                         }
-                        let mut rect = RECT::default();
-                        if s.hwnd == 0 || GetWindowRect(HWND(s.hwnd as *mut core::ffi::c_void), &mut rect).is_err() {
-                            return;
-                        }
-                        let inside = pt.x >= rect.left && pt.x < rect.right
-                            && pt.y >= rect.top && pt.y < rect.bottom;
-                        if inside {
-                            return;
-                        }
-                        // старший бит GetAsyncKeyState — кнопка зажата
-                        if GetAsyncKeyState(VK_LBUTTON.0 as i32) >= 0 && GetAsyncKeyState(VK_RBUTTON.0 as i32) >= 0 {
-                            return;
-                        }
-                        let _ = s.win.hide();
-                        s.focus_timer.stop();
-                        s.hidden_at = Some(Instant::now());
+                        !pt_in_window(pt, s.hwnd)
                     }
-                }
+                })
             });
+            if close {
+                hide_popup();
+            }
         });
     });
 }
@@ -1253,7 +1364,8 @@ fn apply_preset(ui: &MainWindow, state: &Arc<control::AppState>, i: i32) {
             ui.set_disable_turbo(false);
             ui.set_manage_ratios(true);
             let base_ratio = (*state.base_mhz.lock().unwrap() / 100).max(1) as i32;
-            let r = ((p.max_freq_ghz * 10.0).round() as i32).max(base_ratio);
+            let min = if ui.get_is_amd() || ui.get_min_watts() == 5.0 { 8 } else { base_ratio };
+            let r = ((p.max_freq_ghz * 10.0).round() as i32).max(min);
             ui.set_ratio_1(r);
             ui.set_ratio_2(r);
             ui.set_ratio_3(r);
@@ -1274,8 +1386,8 @@ fn apply_preset(ui: &MainWindow, state: &Arc<control::AppState>, i: i32) {
     }
     ui.set_batch_applying(false);
     ui.set_active_preset(i);
-    ui.set_pl1_watts(p.pl1);
-    ui.set_pl2_watts(p.pl2);
+    ui.set_pl1_watts(p.pl1.clamp(ui.get_min_watts(), ui.get_max_watts()));
+    ui.set_pl2_watts(p.pl2.max(ui.get_pl1_watts()));
     ui.set_pl_managed(true);
     if ui.get_hwp_available() {
         ui.set_epp_value(control::epp_value(p.epp_mode) as i32);
@@ -1340,12 +1452,11 @@ fn load_preset_props(ui: &MainWindow, state: &Arc<control::AppState>) {
 }
 
 /// Имена/цвета профилей в открытом попапе трея — зеркало главного окна.
-fn sync_popup_props(ui: &MainWindow, state: &Arc<control::AppState>) {
+fn sync_popup_props(state: &Arc<control::AppState>) {
     let s = state.settings.lock().unwrap();
     if s.presets.len() != 3 {
         return;
     }
-    let _ = ui;
     POPUP.with_borrow(|p| {
         if let Some(st) = p {
             let w = &st.win;
@@ -1375,9 +1486,9 @@ fn hardware_presets(stock_tdp: u32, base_mhz: u32, max_ratio: i32) -> Vec<contro
         // Пассивные нано-ПК (N100/N95): турбо 3.4 ГГц мгновенно уводит пассив
         // в троттлинг — Тихий/Баланс держат и ватты, и потолок частоты.
         vec![
-            control::PresetConfig { name: "Тихий".into(), accent: 0, turbo_mode: 1, max_freq_ghz: 1.6, pl1: 5.0, pl2: 7.0, link_pl2: false, epp_mode: 0, voltage_offset_mv: Some(-50), max_temp_c: Some(85) },
+            control::PresetConfig { name: "Тихий".into(), accent: 0, turbo_mode: 1, max_freq_ghz: 1.8, pl1: 6.0, pl2: 8.0, link_pl2: false, epp_mode: 0, voltage_offset_mv: Some(-50), max_temp_c: Some(85) },
             control::PresetConfig { name: "Баланс".into(), accent: 1, turbo_mode: 1, max_freq_ghz: 2.0, pl1: 8.0, pl2: 12.0, link_pl2: false, epp_mode: 1, voltage_offset_mv: Some(-30), max_temp_c: Some(90) },
-            control::PresetConfig { name: "Турбо".into(), accent: 2, turbo_mode: 2, max_freq_ghz: max_ghz, pl1: stock, pl2: (stock * 2.0).max(15.0), link_pl2: false, epp_mode: 2, voltage_offset_mv: Some(-30), max_temp_c: Some(100) },
+            control::PresetConfig { name: "Турбо".into(), accent: 2, turbo_mode: 2, max_freq_ghz: max_ghz, pl1: 12.0, pl2: 15.0, link_pl2: false, epp_mode: 2, voltage_offset_mv: Some(-30), max_temp_c: Some(100) },
         ]
     } else {
         vec![
@@ -1397,7 +1508,7 @@ fn hardware_presets_amd(stock_tdp: u32) -> Vec<control::PresetConfig> {
     let mk = |name: &str, accent: u8, pl1: f32, pl2: f32, temp: u8| control::PresetConfig {
         name: name.into(),
         accent,
-        turbo_mode: 0, // фиксация частоты на AMD не поддержана — лимит мощности сам её срезает
+        turbo_mode: if accent == 0 { 0 } else { 2 },
         max_freq_ghz: 0.0,
         pl1,
         pl2,
@@ -1409,10 +1520,28 @@ fn hardware_presets_amd(stock_tdp: u32) -> Vec<control::PresetConfig> {
     vec![mk("Тихий", 0, 20.0, 25.0, 75), mk("Баланс", 1, 35.0, 45.0, 85), mk("Турбо", 2, 54.0, 65.0, 95)]
 }
 
+// Меняем только прежние стандартные сочетания. Сохраняем пользовательские параметры.
+fn upgrade_low_power(p: &mut [control::PresetConfig], stock: u32) -> bool {
+    let mut changed = false;
+    if p[0].name == "Тихий" && p[0].turbo_mode == 1
+        && (p[0].max_freq_ghz, p[0].pl1, p[0].pl2) == (1.6, 5.0, 7.0)
+    {
+        (p[0].max_freq_ghz, p[0].pl1, p[0].pl2) = (1.8, 6.0, 8.0);
+        changed = true;
+    }
+    if p[2].name == "Турбо" && p[2].turbo_mode == 2
+        && (p[2].pl1, p[2].pl2) == (stock as f32, (stock as f32 * 2.0).max(15.0))
+    {
+        (p[2].pl1, p[2].pl2) = (12.0, 15.0);
+        changed = true;
+    }
+    changed
+}
+
 /// Заполнить профили из железа при первом запуске (в config нет секции presets)
 /// и мигрировать конфиги прошлых версий («Сток» → «Турбо», напряжение/потолок).
 fn ensure_presets(ui: &MainWindow, state: &Arc<control::AppState>) {
-    let is_amd = state.backend.get().map(|b| b.caps().vendor == "amd").unwrap_or(false);
+    let is_amd = state.backend.get().map_or(ui.get_is_amd(), |b| b.caps().vendor == "amd");
     let fill = {
         let mut s = state.settings.lock().unwrap();
         if s.presets.len() == 3 {
@@ -1421,8 +1550,18 @@ fn ensure_presets(ui: &MainWindow, state: &Arc<control::AppState>) {
                 s.presets[2].name = "Турбо".into();
                 changed = true;
             }
+            // До 0.2.5 у AMD turbo_mode=0 был заглушкой, регулировки частоты не было.
+            if is_amd && s.presets.iter().all(|p| p.turbo_mode == 0 && p.max_freq_ghz == 0.0) {
+                for p in &mut s.presets[1..] { p.turbo_mode = 2; }
+                if matches!(s.active_preset, Some(1 | 2)) { s.turbo_off = Some(false); }
+                changed = true;
+            }
             // у конфигов до 0.1.4 напряжения/потолки не заданы — проставляем (только Intel)
             if !is_amd {
+                let stock = *state.stock_tdp.lock().unwrap();
+                if (1..=15).contains(&stock) {
+                    changed |= upgrade_low_power(&mut s.presets, stock);
+                }
                 let defs = [(-50i16, 85u8), (-30, 95), (-30, 100)];
                 for i in 0..3 {
                     if s.presets[i].voltage_offset_mv.is_none() {
@@ -1475,39 +1614,32 @@ fn start_monitoring(
     timer.start(slint::TimerMode::Repeated, Duration::from_millis(1500), move || {
         let guard = st.driver.lock().unwrap();
         let Some(d) = guard.as_ref() else { return };
+        let Some(ui) = weak.upgrade() else { return };
         let backend = st.backend.get();
         let tjmax = *st.tjmax.lock().unwrap();
         let total = nl + mr.row_count();
 
-        // Температуры ядер через бэкенд (Intel — per-core MSR, AMD — Tctl по всем)
-        let temps = backend.map(|b| b.core_temps(d, total, tjmax)).unwrap_or_default();
-
-        // Частота: '% Processor Performance' × база (как в Диспетчере задач)
+        let details = !ui.get_is_amd() && ui.get_advanced() && ui.window().is_visible();
         let base_mhz = *st.base_mhz.lock().unwrap();
         let freqs = msr::current_freqs_mhz(base_mhz);
-        let mut sum_ratio = 0u64;
-        let mut cnt = 0u32;
-        let mut update = |model: &Rc<VecModel<CoreInfo>>, range: std::ops::Range<usize>| {
-            for i in range {
-                let temp = temps.get(i).copied().unwrap_or(0);
-                let mhz = freqs.get(i).copied().unwrap_or(0);
-                sum_ratio += mhz as u64;
-                cnt += 1;
-                model.set_row_data(
-                    i - if i >= nl { nl } else { 0 },
-                    CoreInfo { id: i as i32, temp: temp as i32, mhz: mhz as i32 },
-                );
+        if details {
+            let temps = backend.map(|b| b.core_temps(d, total, tjmax)).unwrap_or_default();
+            for i in 0..total {
+                let (model, row) = if i < nl { (&ml, i) } else { (&mr, i - nl) };
+                model.set_row_data(row, CoreInfo {
+                    id: i as i32,
+                    temp: temps.get(i).copied().unwrap_or(0) as i32,
+                    mhz: freqs.get(i).copied().unwrap_or(0) as i32,
+                });
             }
-        };
-        update(&ml, 0..nl);
-        update(&mr, nl..total);
+        }
 
         // Пакетная температура и потребление — через бэкенд вендора
         let (pkg, watts) = backend.map(|b| b.read_telemetry(d, &st)).unwrap_or((None, None));
         let pkg_c = pkg.unwrap_or(0.0).round() as i32;
-        let watts = watts.unwrap_or(0.0);
-
-        if let Some(ui) = weak.upgrade() {
+        let watts = watts.unwrap_or(-1.0);
+        drop(guard);
+        {
             ui.set_temperature(pkg_c);
             // Цвет трея: тревога (драйвер/перегрев) → цвет активного профиля
             let color = if !ui.get_driver_ok() || (pkg_c >= 85 && pkg_c < 115) {
@@ -1526,22 +1658,24 @@ fn start_monitoring(
                 *prev_color.borrow_mut() = Some(color);
             }
             ui.set_current_power(watts.round() as i32);
-            if cnt > 0 {
-                let avg_mhz = (sum_ratio / cnt.max(1) as u64) as i32;
-                ui.set_freq_mhz(avg_mhz);
-                POPUP.with_borrow(|p| {
-                    if let Some(state) = p.as_ref() {
-                        state.win.set_temperature(pkg_c);
-                        state.win.set_current_power(watts as f32);
-                        state.win.set_current_freq(SharedString::from(format!(
-                            "{:.2} ГГц",
-                            avg_mhz as f64 / 1000.0
-                        )));
-                    }
-                });
-            }
+            let text = frequency_label(&freqs);
+            ui.set_current_freq(text.clone());
+            POPUP.with_borrow(|p| {
+                if let Some(state) = p.as_ref().filter(|s| s.win.window().is_visible()) {
+                    state.win.set_temperature(pkg_c);
+                    state.win.set_current_power(watts);
+                    state.win.set_current_freq(text);
+                }
+            });
         }
     });
+}
+
+fn frequency_label(samples: &[u32]) -> SharedString {
+    let count = samples.iter().filter(|&&v| v > 0).count();
+    if count == 0 { return "—".into(); }
+    let freq = samples.iter().sum::<u32>() as f64 / count as f64 / 1000.0;
+    format!("{:.2} ГГц", freq).into()
 }
 
 /// Установка без GUI и без записей MSR: скопировать exe в %LOCALAPPDATA%,
@@ -1600,7 +1734,7 @@ fn dry_run_amd() -> i32 {
         println!("Семейство не поддерживает запись лимитов — режим «Только телеметрия».");
         println!("При изменении настроек в статус попало бы:");
         println!(
-            "  AMD {}: только телеметрия — запись лимитов для этого семейства не поддерживается",
+            "  AMD {}: лимиты мощности SMU недоступны",
             caps.codename
         );
         return 0;
@@ -1720,4 +1854,92 @@ fn selftest() -> i32 {
     }
     println!("selftest: ОК (только чтение, MSR не менялись)");
     0
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+    #[test]
+    #[ignore = "требуется интерактивный рабочий стол Windows"]
+    fn popup_lifecycle() {
+        let ui = MainWindow::new().unwrap();
+        let state = app_state(control::Settings::default());
+        prime_popup(&ui, &state).unwrap();
+        let pump = || {
+            slint::Timer::single_shot(Duration::from_millis(160), || slint::quit_event_loop().unwrap());
+            slint::run_event_loop_until_quit().unwrap();
+        };
+        for click in [WM_LBUTTONDOWN, WM_RBUTTONDOWN] {
+            toggle_tray_popup(&ui, &state, 510., 540.);
+            pump();
+            let mut rect = RECT::default();
+            POPUP.with_borrow_mut(|p| {
+                let s = p.as_mut().unwrap();
+                assert!(s.win.window().is_visible());
+                assert_ne!(s.hwnd, 0);
+                unsafe { GetWindowRect(HWND(s.hwnd as _), &mut rect).unwrap(); }
+                assert!(rect.right > rect.left);
+                assert!(pt_in_window(POINT { x: rect.left + 5, y: rect.top + 5 }, s.hwnd));
+                s.opened_at -= POPUP_GRACE;
+            });
+            assert_ne!(MOUSE_HOOK.load(Ordering::SeqCst), 0);
+            record_click(click, POINT { x: rect.left + 8, y: rect.top + 8 });
+            assert!(!OUTSIDE_CLICK.load(Ordering::Relaxed));
+            record_click(click, POINT { x: rect.right + 4, y: rect.bottom });
+            pump();
+            POPUP.with_borrow_mut(|p| {
+                let s = p.as_mut().unwrap();
+                assert!(!s.win.window().is_visible());
+                assert!(!s.focus_timer.running());
+                s.hidden_at = None;
+            });
+            assert_eq!(MOUSE_HOOK.load(Ordering::SeqCst), 0);
+        }
+        toggle_tray_popup(&ui, &state, 510., 540.);
+        pump();
+        let win = POPUP.with_borrow(|p| p.as_ref().unwrap().win.clone_strong());
+        win.window().dispatch_event(slint::platform::WindowEvent::KeyPressed {
+            text: slint::platform::Key::Escape.into(),
+        });
+        assert!(!win.window().is_visible());
+        POPUP.with_borrow_mut(|p| *p = None);
+    }
+
+    #[test]
+    #[ignore = "запрос GitHub Releases по сети"]
+    fn latest_release() {
+        let r = updater::latest().unwrap().unwrap();
+        assert!(r.exe_url.unwrap().ends_with("/RustyThrottle.exe"));
+        println!("GitHub v{}", r.version);
+    }
+
+    #[test]
+    fn stable_frequency() {
+        assert_eq!(frequency_label(&[1900, 0]).as_str(), "1.90 ГГц");
+        assert_eq!(frequency_label(&[1900, 1920]).as_str(), "1.91 ГГц");
+        assert_eq!(frequency_label(&[]).as_str(), "—");
+    }
+    #[test]
+    fn mobile_defaults() {
+        for v in [None, Some(f32::NAN), Some(0.0), Some(125.0)] {
+            assert_eq!(amd_tdp(v, true), 45);
+        }
+        for v in [15, 35, 65] { assert_eq!(amd_tdp(Some(v as f32), true), v); }
+        let p = hardware_presets_amd(45);
+        assert_eq!(p.iter().map(|p| (p.pl1,p.pl2,p.turbo_mode)).collect::<Vec<_>>(),
+            [(20.,25.,0), (35.,45.,2), (54.,65.,2)]);
+    }
+    #[test]
+    fn n100_profiles_and_migration() {
+        let mut p = hardware_presets(6, 800, 34);
+        assert_eq!((p[0].pl1,p[0].pl2,p[0].max_freq_ghz), (6.,8.,1.8));
+        assert_eq!((p[1].pl1,p[1].pl2,p[1].max_freq_ghz), (8.,12.,2.));
+        assert_eq!((p[2].pl1,p[2].pl2,p[2].turbo_mode), (12.,15.,2));
+        p[0].pl1 = 7.;
+        p[2].pl1 = 6.;
+        assert!(upgrade_low_power(&mut p, 6));
+        assert_eq!(p[0].pl1, 7.);
+        assert_eq!(p[2].pl1, 12.);
+        assert!(!upgrade_low_power(&mut p, 6));
+    }
 }

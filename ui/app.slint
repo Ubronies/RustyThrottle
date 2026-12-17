@@ -181,7 +181,7 @@ component EditorCard inherits Rectangle {
 }
 
 // export: нужен slint-viewer'у для скриншотов; в рантайме используется внутри окна
-export component PresetEditorView inherits Rectangle {
+component PresetEditorView inherits Rectangle {
     background: Theme.bg;
 
     in property <int> preset-index;
@@ -346,12 +346,12 @@ export component PresetEditorView inherits Rectangle {
                             spacing: 6px;
                             ModePill { label: "База (" + Math.round(root.base-freq-ghz * 10) / 10 + " ГГц)"; selected: root.turbo-mode == 0; clicked => { root.turbo-mode = 0; } }
                             ModePill { label: "Свой потолок"; selected: root.turbo-mode == 1; clicked => { root.turbo-mode = 1; } }
-                            ModePill { label: "Максимум (" + Math.round(root.stock-max-freq-ghz * 10) / 10 + " ГГц)"; selected: root.turbo-mode == 2; clicked => { root.turbo-mode = 2; } }
+                            ModePill { label: root.is-amd ? "Без лимита" : "Максимум (" + Math.round(root.stock-max-freq-ghz * 10) / 10 + " ГГц)"; selected: root.turbo-mode == 2; clicked => { root.turbo-mode = 2; } }
                         }
                         Text {
-                            text: root.turbo-mode == 0 ? "Частота держится на базе — минимум тепла"
-                                : root.turbo-mode == 2 ? "Заводские множители, без ограничений"
-                                : "Жёсткий потолок частоты";
+                            text: root.turbo-mode == 0 ? "Буст выключен, частота может опускаться ниже базовой"
+                                : root.turbo-mode == 2 ? "Потолок частоты снят, действуют лимиты мощности"
+                                : "Потолок частоты зависит от поддержки процессором и Windows";
                             color: Theme.fg-muted;
                             font-size: 11px;
                             wrap: word-wrap;
@@ -374,7 +374,7 @@ export component PresetEditorView inherits Rectangle {
                                 }
                             }
                             Slider {
-                                minimum: root.base-freq-ghz;
+                                minimum: root.is-amd || root.min-watts == 5 ? 0.8 : root.base-freq-ghz;
                                 maximum: root.slider-max-freq-ghz;
                                 value <=> root.max-freq-ghz;
                             }
@@ -428,7 +428,7 @@ export component PresetEditorView inherits Rectangle {
                                 }
                                 Switch {
                                     checked <=> root.link-pl2;
-                                    toggled => { root.pl2-watts = root.link-pl2 ? root.pl1-watts * 1.15 : root.pl2-watts; }
+                                    toggled => { root.pl2-watts = root.link-pl2 ? Math.min(root.pl1-watts * 1.15, root.is-amd ? root.max-watts : root.max-watts * 1.25) : Math.max(root.pl1-watts, root.pl2-watts); }
                                 }
                             }
                         }
@@ -456,7 +456,7 @@ export component PresetEditorView inherits Rectangle {
                                 maximum: root.max-watts;
                                 value <=> root.pl1-watts;
                                 changed(value) => {
-                                    root.pl2-watts = root.link-pl2 ? root.pl1-watts * 1.15 : root.pl2-watts;
+                                    root.pl2-watts = root.link-pl2 ? Math.min(root.pl1-watts * 1.15, root.is-amd ? root.max-watts : root.max-watts * 1.25) : Math.max(root.pl1-watts, root.pl2-watts);
                                 }
                             }
                         }
@@ -481,7 +481,7 @@ export component PresetEditorView inherits Rectangle {
                             Slider {
                                 enabled: root.limits-supported;
                                 minimum: root.pl1-watts;
-                                maximum: root.max-watts * 1.25;
+                                maximum: root.is-amd ? root.max-watts : root.max-watts * 1.25;
                                 value <=> root.pl2-watts;
                             }
                         }
@@ -505,13 +505,14 @@ export component PresetEditorView inherits Rectangle {
                                 vertical-alignment: center;
                             }
                             if root.is-amd: Rectangle {
+                                width: 110px;
                                 height: 18px;
                                 border-radius: 5px;
                                 background: #2D1A1E;
                                 border-width: 1px;
                                 border-color: Theme.danger;
                                 Text {
-                                    text: "CO недоступен в этой версии";
+                                    text: "CO недоступен";
                                     color: #FCA5A5;
                                     font-size: 9.5px;
                                     font-weight: 600;
@@ -520,13 +521,14 @@ export component PresetEditorView inherits Rectangle {
                                 }
                             }
                             if !root.is-amd && !root.fivr-unlocked: Rectangle {
+                                width: 110px;
                                 height: 18px;
                                 border-radius: 5px;
                                 background: #2D1A1E;
                                 border-width: 1px;
                                 border-color: Theme.danger;
                                 Text {
-                                    text: "FIVR закрыт в BIOS";
+                                    text: "FIVR недоступен";
                                     color: #FCA5A5;
                                     font-size: 9.5px;
                                     font-weight: 600;
@@ -733,7 +735,7 @@ component AboutDialogView inherits Rectangle {
     // Полупрозрачная подложка поверх главного окна
     background: #090A0Dcc;
 
-    in property <string> app-version: "0.2.4";
+    in property <string> app-version: "0.2.5";
     in property <string> update-status: ""; // "", "checking", "latest", "available", "error"
     in property <string> update-message: "";
 
@@ -937,10 +939,12 @@ export component MainWindow inherits Window {
     in property <bool> limits-supported: true;
     in property <bool> co-supported: true;
     in property <bool> freq-cap-supported: true;
-    in property <int> freq-mhz: 3800;
+    // Готовая строка из Rust (всегда 2 знака: «1.90 ГГц») — в Slint нельзя
+    // дописать ноль, а переменное число цифр двигало соседей по ширине
+    in property <string> current-freq: "—";
     in property <int> base-mhz: 3800;
     in property <int> temperature: 0;
-    in property <int> current-power: 0;
+    in property <int> current-power: -1;
     in property <bool> driver-ok: true;
     in property <[CoreInfo]> cores-l;
     in property <[CoreInfo]> cores-r;
@@ -1008,7 +1012,7 @@ export component MainWindow inherits Window {
     in-out property <float> update-progress: 0;
     // «О программе»: оверлей + результат ручной проверки обновлений
     in-out property <bool> show-about: false;
-    in property <string> app-version: "0.2.4";
+    in property <string> app-version: "0.2.5";
     in-out property <string> update-status: "";
     in-out property <string> update-message: "";
 
@@ -1136,7 +1140,7 @@ export component MainWindow inherits Window {
                 }
                 Text {
                     // длинные названия Ryzen не выталкивают бейдж драйвера
-                    text: root.cpu-name + " (TDP " + root.stock-tdp + " Вт)";
+                    text: root.stock-tdp > 0 ? root.cpu-name + " (TDP " + root.stock-tdp + " Вт)" : root.cpu-name;
                     color: Theme.fg-muted;
                     font-size: 12px;
                     overflow: elide;
@@ -1162,18 +1166,19 @@ export component MainWindow inherits Window {
             }
         }
 
-        // Телеметрия: три колонки равной ширины — цифры разной длины не двигают
-        // разделители и соседние колонки (fixed stretch вместо space-between)
+        // Телеметрия: три колонки жёсткой ширины (152px — в контент 552px
+        // больше не влезает) и Consolas у цифр: все знаки одной ширины,
+        // «1.90»→«1.91» не двигает ни колонку, ни соседей
         Card {
             height: 76px;
             HorizontalLayout {
                 padding-left: 16px;
                 padding-right: 16px;
-                spacing: 16px;
+                spacing: 12px;
 
-                // Колонка 1: Температура
+                // Колонка 1: Температура (фиксированные 152px)
                 VerticalLayout {
-                    horizontal-stretch: 1;
+                    width: 152px;
                     alignment: center;
                     spacing: 2px;
                     HorizontalLayout {
@@ -1194,18 +1199,19 @@ export component MainWindow inherits Window {
                         }
                     }
                     Text {
-                        text: root.temperature + " °C";
+                        text: root.temperature <= 0 ? "—" : root.temperature + " °C";
                         color: root.temperature > 80 ? #F87171 : (root.temperature > 65 ? #FBBF24 : #38BDF8);
-                        font-size: 26px;
+                        font-family: "Consolas";
+                        font-size: 25px;
                         font-weight: 700;
                     }
                 }
 
                 Rectangle { width: 1px; height: 44px; background: #2A2F3A; y: 16px; }
 
-                // Колонка 2: Потребление
+                // Колонка 2: Потребление (фиксированные 152px)
                 VerticalLayout {
-                    horizontal-stretch: 1;
+                    width: 152px;
                     alignment: center;
                     spacing: 2px;
                     Text {
@@ -1216,18 +1222,19 @@ export component MainWindow inherits Window {
                         letter-spacing: 0.8px;
                     }
                     Text {
-                        text: Math.round(root.current-power) + " Вт";
+                        text: root.current-power < 0 ? "—" : Math.round(root.current-power) + " Вт";
                         color: #E2E8F0;
-                        font-size: 26px;
+                        font-family: "Consolas";
+                        font-size: 25px;
                         font-weight: 700;
                     }
                 }
 
                 Rectangle { width: 1px; height: 44px; background: #2A2F3A; y: 16px; }
 
-                // Колонка 3: Частота
+                // Колонка 3: Частота (фиксированные 152px)
                 VerticalLayout {
-                    horizontal-stretch: 1;
+                    width: 152px;
                     alignment: center;
                     spacing: 2px;
                     Text {
@@ -1238,9 +1245,10 @@ export component MainWindow inherits Window {
                         letter-spacing: 0.8px;
                     }
                     Text {
-                        text: root.freq-mhz > 0 ? Math.round(root.freq-mhz / 10) / 100 + " ГГц" : "—";
+                        text: root.current-freq;
                         color: #34D399;
-                        font-size: 26px;
+                        font-family: "Consolas";
+                        font-size: 25px;
                         font-weight: 700;
                     }
                 }
@@ -1299,13 +1307,13 @@ export component MainWindow inherits Window {
                     VerticalLayout {
                         spacing: 2px;
                         Text {
-                            text: "Отключить разгон (Turbo Boost)";
+                            text: "Отключить буст процессора";
                             color: Theme.fg;
                             font-size: 13px;
                             font-weight: 600;
                         }
                         Text {
-                            text: "Фиксирует " + root.base-freq-label + " без резких скачков температуры";
+                            text: "Не превышать базовую частоту (" + root.base-freq-label + ")";
                             color: Theme.fg-muted;
                             font-size: 11px;
                         }
@@ -1330,19 +1338,20 @@ export component MainWindow inherits Window {
                 if root.turbo-supported: VerticalLayout {
                     spacing: 4px;
                     Text {
-                        text: "Максимальная частота: \{Math.round(root.freq-cap) / 10} ГГц";
+                        text: !root.manage-ratios && !root.disable-turbo && Math.round(root.freq-cap) >= root.max-ratio ? "Максимальная частота без ограничения" : "Максимальная частота: \{Math.round(root.freq-cap) / 10} ГГц";
                         color: Theme.fg-mid;
                         font-size: 13px;
                         font-weight: 600;
                     }
                     Slider {
-                        minimum: root.base-ratio;
+                        minimum: root.is-amd || root.min-watts == 5 ? 8 : root.base-ratio;
                         maximum: root.max-ratio;
                         value <=> root.freq-cap;
                         released(value) => {
                             root.batch-applying = true;
                             root.disable-turbo = false;
-                            root.manage-ratios = true;
+                            root.active-preset = -1;
+                            root.manage-ratios = Math.round(root.freq-cap) < root.max-ratio;
                             root.ratio-1 = Math.round(root.freq-cap);
                             root.ratio-2 = Math.round(root.freq-cap);
                             root.ratio-3 = Math.round(root.freq-cap);
@@ -1409,7 +1418,7 @@ export component MainWindow inherits Window {
                     Slider {
                         enabled: root.limits-supported;
                         minimum: root.min-watts;
-                        maximum: root.max-watts * 1.25;
+                        maximum: root.is-amd ? root.max-watts : root.max-watts * 1.25;
                         value <=> root.pl2-watts;
                         changed(value) => { root.active-preset = -1; }
                         released(value) => { root.pl-managed = true; root.apply-settings(); }
@@ -1516,7 +1525,7 @@ export component MainWindow inherits Window {
                     padding: 14px;
                     spacing: 10px;
 
-                    Text { text: limits-line; color: Theme.fg-muted; font-size: 11px; wrap: word-wrap; }
+                    if !root.is-amd: Text { text: limits-line; color: Theme.fg-muted; font-size: 11px; wrap: word-wrap; }
 
                     HorizontalLayout {
                         alignment: space-between;
@@ -1524,14 +1533,14 @@ export component MainWindow inherits Window {
                         Switch { checked <=> root.keep-alive; toggled => { root.apply-settings(); } }
                     }
 
-                    Rectangle { height: 1px; background: Theme.line; }
+                    if !root.is-amd: Rectangle { height: 1px; background: Theme.line; }
 
-                    CheckBox {
+                    if !root.is-amd: CheckBox {
                         text: "Множители турбо по ядрам (1C–8C):";
                         checked <=> root.manage-ratios;
                         toggled => { root.apply-settings(); }
                     }
-                    GridLayout {
+                    if !root.is-amd: GridLayout {
                         spacing: 6px;
                         Row {
                             RatioCell { label: "1C"; enabled: root.manage-ratios; value-rr <=> root.ratio-1; }
@@ -1547,9 +1556,9 @@ export component MainWindow inherits Window {
                         }
                     }
 
-                    Rectangle { height: 1px; background: Theme.line; }
+                    if !root.is-amd: Rectangle { height: 1px; background: Theme.line; }
 
-                    HorizontalLayout {
+                    if !root.is-amd: HorizontalLayout {
                         spacing: 16px;
                         VerticalLayout {
                             spacing: 2px;
@@ -1736,7 +1745,8 @@ component TrayActionRow inherits Rectangle {
 export component TrayPopupWindow inherits Window {
     title: "RustyThrottle Tray";
     icon: @image-url("../assets/icon.svg");
-    width: 248px;
+    // 260: фиксированные колонки телеметрии 66/66/70 (в 248 не влезали)
+    width: 260px;
     height: 292px;
     no-frame: true;
     always-on-top: true;
@@ -1750,7 +1760,7 @@ export component TrayPopupWindow inherits Window {
     // Имена/цвета профилей синхронизируются с редактором (задаёт Rust)
     in property <string> preset-name-0: "Тихий";
     in property <string> preset-name-1: "Баланс";
-    in property <string> preset-name-2: "Сток";
+    in property <string> preset-name-2: "Турбо";
     in property <string> preset-sub-0: "";
     in property <string> preset-sub-1: "";
     in property <string> preset-sub-2: "";
@@ -1761,6 +1771,17 @@ export component TrayPopupWindow inherits Window {
     callback select-preset(int);
     callback open-main-window();
     callback quit-app();
+    callback dismiss();
+    forward-focus: keys;
+    keys := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.dismiss();
+                return accept;
+            }
+            return reject;
+        }
+    }
 
     Rectangle {
         background: #15181E;
@@ -1781,20 +1802,21 @@ export component TrayPopupWindow inherits Window {
                 border-color: #262B36;
 
                 HorizontalLayout {
-                    padding-left: 10px;
-                    padding-right: 10px;
-                    alignment: space-between;
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    spacing: 4px;
 
+                    // Колонка 1: Нагрев (фиксированные 66px)
                     VerticalLayout {
+                        width: 66px;
                         alignment: center;
-                        spacing: 1px;
                         Text {
-                            min-width: 52px;
-                            horizontal-alignment: center;
-                            text: root.temperature + " °C";
+                            text: root.temperature <= 0 ? "—" : root.temperature + " °C";
                             color: root.temperature > 80 ? #F87171 : (root.temperature > 65 ? #FBBF24 : #38BDF8);
-                            font-size: 14px;
+                            font-family: "Consolas";
+                            font-size: 13.5px;
                             font-weight: 700;
+                            horizontal-alignment: center;
                         }
                         Text {
                             text: "нагрев";
@@ -1804,18 +1826,19 @@ export component TrayPopupWindow inherits Window {
                         }
                     }
 
-                    Rectangle { width: 1px; height: 24px; background: #2A2F3A; }
+                    Rectangle { width: 1px; height: 24px; y: 11px; background: #2A2F3A; }
 
+                    // Колонка 2: Мощность (фиксированные 66px)
                     VerticalLayout {
+                        width: 66px;
                         alignment: center;
-                        spacing: 1px;
                         Text {
-                            min-width: 52px;
-                            horizontal-alignment: center;
-                            text: Math.round(root.current-power) + " Вт";
+                            text: root.current-power < 0 ? "—" : Math.round(root.current-power) + " Вт";
                             color: #E2E8F0;
-                            font-size: 14px;
+                            font-family: "Consolas";
+                            font-size: 13.5px;
                             font-weight: 700;
+                            horizontal-alignment: center;
                         }
                         Text {
                             text: "мощность";
@@ -1825,18 +1848,19 @@ export component TrayPopupWindow inherits Window {
                         }
                     }
 
-                    Rectangle { width: 1px; height: 24px; background: #2A2F3A; }
+                    Rectangle { width: 1px; height: 24px; y: 11px; background: #2A2F3A; }
 
+                    // Колонка 3: Частота (фиксированные 70px)
                     VerticalLayout {
+                        width: 70px;
                         alignment: center;
-                        spacing: 1px;
                         Text {
-                            min-width: 62px;
-                            horizontal-alignment: center;
                             text: root.current-freq;
                             color: #34D399;
+                            font-family: "Consolas";
                             font-size: 13px;
                             font-weight: 700;
+                            horizontal-alignment: center;
                         }
                         Text {
                             text: "частота";

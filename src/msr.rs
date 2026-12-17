@@ -108,6 +108,7 @@ static FREQ: OnceLock<Mutex<Result<PdhFreq, String>>> = OnceLock::new();
 /// base_mhz — базовая частота из 0xCE. Пустой вектор — счётчик недоступен.
 pub fn current_freqs_mhz(base_mhz: u32) -> Vec<u32> {
     let cell = FREQ.get_or_init(|| {
+        let amd = crate::driver::detect_vendor() == crate::driver::Vendor::Amd;
         let init = (|| {
             let mut query = 0isize;
             unsafe {
@@ -122,10 +123,13 @@ pub fn current_freqs_mhz(base_mhz: u32) -> Vec<u32> {
                     }
                     Ok(h)
                 };
-                let n = logical_count();
-                let mut cores = Vec::with_capacity(n as usize);
-                for i in 0..n {
-                    cores.push(add(format!("\\Processor Information(0,{i})\\% Processor Performance"))?);
+                let mut cores = Vec::new();
+                if amd {
+                    cores.push(add(r"\Processor Information(_Total)\% Processor Performance".into())?);
+                } else {
+                    for i in 0..logical_count() {
+                        cores.push(add(format!(r"\Processor Information(0,{i})\% Processor Performance"))?);
+                    }
                 }
                 // первый collect даёт невалидный сэмпл — делаем прогревочный
                 PdhCollectQueryData(query);
@@ -149,7 +153,7 @@ pub fn current_freqs_mhz(base_mhz: u32) -> Vec<u32> {
             .map(|&h| {
                 let mut v = PdhFmtCounterValue { c_status: 0, _pad: 0, double_value: 0.0 };
                 // у rate-счётчиков статус PDH_CSTATUS_NEW_DATA (1) — тоже валидные данные
-                if PdhGetFormattedCounterValue(h, PDH_FMT_DOUBLE, std::ptr::null_mut(), &mut v) == 0
+                if PdhGetFormattedCounterValue(h, PDH_FMT_DOUBLE | 0x8000, std::ptr::null_mut(), &mut v) == 0
                     && v.c_status <= 1
                 {
                     (v.double_value * base_mhz as f64 / 100.0).round() as u32

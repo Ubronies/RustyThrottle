@@ -251,7 +251,63 @@ fn pm_table_offsets(table_ver: u32) -> Option<(usize, usize)> {
     }
 }
 
+fn registry_mhz() -> Option<u32> {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD};
+    let mut value = 0u32;
+    let mut size = 4;
+    let result = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            w!(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0").as_ptr(),
+            w!("~MHz").as_ptr(), RRF_RT_REG_DWORD, std::ptr::null_mut(),
+            (&mut value as *mut u32).cast(), &mut size,
+        )
+    };
+    (result == 0 && (400..=8000).contains(&value)).then_some(value)
+}
+
+pub fn mobile_amd(signature: u32) -> bool {
+    let family = ((signature >> 8) & 15) + ((signature >> 20) & 255);
+    let model = ((signature >> 12) & 0xf0) | ((signature >> 4) & 15);
+    matches!((family, model), (0x19, 0x40..=0x7f) | (0x17, 0x60..=0x6f))
+}
+
+fn decode_tctl(raw: u32) -> Option<f32> {
+    let mut t = ((raw >> 21) & 0x7ff) as f32 * 0.125;
+    if raw & (1 << 19) != 0 { t -= 49.0; }
+    (t > 0.0 && t < 130.0).then_some(t)
+}
+
+struct AmdEnergy {
+    driver: Driver,
+    unit: f64,
+    prev: (u32, Instant),
+}
+
+impl AmdEnergy {
+    fn open() -> Result<Self, String> {
+        let driver = Driver::amd_energy()?;
+        let unit = msr::energy_unit(driver.read_msr(0xc0010299)?);
+        let prev = (driver.read_msr(0xc001029b)? as u32, Instant::now());
+        Ok(Self { driver, unit, prev })
+    }
+
+    fn watts(&mut self) -> Option<f32> {
+        let current = self.driver.read_msr(0xc001029b).ok()? as u32;
+        let now = Instant::now();
+        let (old, time) = std::mem::replace(&mut self.prev, (current, now));
+        package_watts(old, current, self.unit, now.duration_since(time).as_secs_f64())
+    }
+}
+
+fn package_watts(old: u32, new: u32, unit: f64, seconds: f64) -> Option<f32> {
+    if seconds < 0.2 { return None; }
+    let watts = (new.wrapping_sub(old) as f64 * unit / seconds) as f32;
+    (watts > 0.0 && watts < 1500.0).then_some(watts)
+}
+
 pub struct AmdBackend {
+    energy: Mutex<Option<AmdEnergy>>,
     caps: Caps,
     code: u32,
     mailbox: Option<(Mailbox, CmdSet)>,
@@ -270,11 +326,15 @@ impl AmdBackend {
             let code = out[0] as u32;
 
             let mut out2 = [0u64; 2];
-            d.raw("ioctl_resolve_pm_table", &[], &mut out2)?;
+            if d.raw("ioctl_resolve_pm_table", &[], &mut out2).is_err() {
+                return Ok((code, 0, None));
+            }
             let table_ver = out2[0] as u32;
 
             // текущий STAPM-лимит (офсет 0x0, float Вт) — «заводской TDP» для шкалы
-            let _ = d.raw("ioctl_update_pm_table", &[], &mut []);
+            if d.raw("ioctl_update_pm_table", &[], &mut []).is_err() {
+                return Ok((code, table_ver, None));
+            }
             let mut t = [0u64; 2];
             let stapm = match d.raw("ioctl_read_pm_table", &[], &mut t) {
                 Ok(n) if n >= 1 => {
@@ -300,16 +360,19 @@ impl AmdBackend {
 
     fn build(code: u32, table_ver: u32, dry_run: bool, stapm_limit: Option<f32>) -> AmdBackend {
         let setup = command_setup(code);
-        // База частоты: CPUID 0x16 EAX (Zen2+); 0 — нет источника
-        let leaf = std::arch::x86_64::__cpuid(0x16);
-        let base = leaf.eax.clamp(400, 8000);
+        let base = registry_mhz().unwrap_or_else(|| {
+            if std::arch::x86_64::__cpuid(0).eax >= 0x16 {
+                std::arch::x86_64::__cpuid(0x16).eax
+            } else { 0 }
+        });
         AmdBackend {
+            energy: Mutex::new(if dry_run { None } else { AmdEnergy::open().ok() }),
             caps: Caps {
                 vendor: "amd",
                 codename: codename_name(code),
                 limits_supported: setup.is_some(),
                 co_supported: false, // Curve Optimizer: протокол не верифицирован — честно блокируем
-                freq_cap_supported: false,
+                freq_cap_supported: !dry_run && base > 0,
                 temp_limit_supported: setup.is_some(),
             },
             code,
@@ -368,8 +431,10 @@ impl AmdBackend {
             return (None, None);
         }
         let mut temp = None;
-        let mut watts = None;
+        let mut watts = self.energy.lock().unwrap().as_mut().and_then(AmdEnergy::watts);
         let _ = pci_lock(|| {
+            temp = reg_read(d, 0x00059800).ok().and_then(decode_tctl);
+            if temp.is_some() && watts.is_some() { return Ok(()); }
             d.raw("ioctl_update_pm_table", &[], &mut [])?;
             let mut out = [0u64; 16]; // 128 байт хватает на офсеты до 0x5C
             let n = d.raw("ioctl_read_pm_table", &[], &mut out)?;
@@ -386,9 +451,9 @@ impl AmdBackend {
                 }
             };
             // Живое потребление: STAPM current (офсет 0x4, все версии таблиц)
-            watts = f(0x4).filter(|v| *v > 0.5 && *v < 250.0);
+            watts = watts.or_else(|| f(0x4).filter(|v| *v > 0.1 && *v < 250.0));
             if let Some((_, t_off)) = self.offsets() {
-                temp = f(t_off).filter(|v| *v > 20.0 && *v < 110.0);
+                temp = temp.or_else(|| f(t_off).filter(|v| *v > 20.0 && *v < 110.0));
             }
             Ok::<(), String>(())
         });
@@ -413,10 +478,8 @@ impl CpuBackend for AmdBackend {
         Some(self)
     }
 
-    fn core_temps(&self, d: &Driver, n: usize, _tjmax: u32) -> Vec<u32> {
-        // У AMD один сенсор Tctl — показываем его по всем ядрам
-        let (t, _) = self.read_pm(d);
-        vec![t.unwrap_or(0.0).round() as u32; n]
+    fn core_temps(&self, _: &Driver, _: usize, _: u32) -> Vec<u32> {
+        Vec::new()
     }
 
     fn apply(&self, d: &Driver, s: &Settings, _st: &AppState, log: &mut dyn FnMut(String)) {
@@ -426,9 +489,20 @@ impl CpuBackend for AmdBackend {
             }
             return;
         }
+        if let Some(off) = s.turbo_off {
+            let mhz = if off { self.base } else {
+                s.turbo_ratios.map(|v| v[0] as u32 * 100).unwrap_or(0)
+            };
+            match crate::power::apply_policy(mhz, Some(!off)) {
+                Ok(()) if off => log("Windows: буст отключён".into()),
+                Ok(()) if mhz == 0 => log("Windows: без потолка частоты".into()),
+                Ok(()) => log(format!("Windows: до {mhz} МГц")),
+                Err(e) => log(format!("Ошибка настройки частоты Windows: {e}")),
+            }
+        }
         let Some((mb, set)) = self.mailbox else {
             log(format!(
-                "AMD {}: только телеметрия — запись лимитов для этого семейства не поддерживается",
+                "AMD {}: лимиты мощности SMU недоступны",
                 self.caps.codename
             ));
             return;
@@ -473,7 +547,7 @@ impl CpuBackend for AmdBackend {
         lines.push(format!("PM Table версия: {:#x}", self.table_ver));
         match self.offsets() {
             Some((lo, hi)) => lines.push(format!("Офсеты PM Table: Tctl limit {lo:#x}, Tctl value {hi:#x}")),
-            None => lines.push("Офсеты PM Table: неизвестная версия — температура недоступна".into()),
+            None => lines.push("Офсеты PM Table: неизвестная версия, Tctl через SMN".into()),
         }
         match self.mailbox {
             Some((mb, set)) => {
@@ -484,14 +558,18 @@ impl CpuBackend for AmdBackend {
             }
             None => lines.push("Запись лимитов для этого семейства не поддерживается (только телеметрия)".into()),
         }
-        lines.push(format!("База частоты (CPUID 0x16): {} МГц", self.base));
+        lines.push(format!("База частоты PDH: {} МГц", self.base));
         lines.push(format!(
             "STAPM-лимит (заводской TDP): {} Вт",
             self.stapm_limit.map(|v| v.to_string()).unwrap_or_else(|| "—".into())
         ));
+        lines.push(format!("AMD RAPL: {}", self.energy.lock().unwrap().is_some()));
+        let _ = msr::current_freqs_mhz(self.base);
+        std::thread::sleep(std::time::Duration::from_millis(650));
+        lines.push(format!("PDH (_Total): {:?} МГц", msr::current_freqs_mhz(self.base).first()));
         let (t, w) = self.read_pm(d);
         lines.push(format!(
-            "Телеметрия PM Table: Tctl {} °C, STAPM {:.1} Вт",
+            "Телеметрия: Tctl {} °C, пакет {} Вт",
             t.map(|v| v.to_string()).unwrap_or_else(|| "—".into()),
             w.map(|v| v.to_string()).unwrap_or_else(|| "—".into())
         ));
@@ -513,7 +591,9 @@ fn pci_lock<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     if h != 0 {
         let handle = HANDLE(h as *mut _);
         unsafe {
-            WaitForSingleObject(handle, 5000);
+            if !matches!(WaitForSingleObject(handle, 500).0, 0 | 0x80) {
+                return Err("Access_PCI: шина занята".into());
+            }
         }
         let r = f();
         unsafe {
@@ -521,7 +601,7 @@ fn pci_lock<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
         }
         r
     } else {
-        f() // мьютекс не создался — работаем без него (единственный процесс)
+        Err("Access_PCI: нет доступа к мьютексу".into())
     }
 }
 
@@ -583,4 +663,28 @@ fn smu_send(d: &Driver, mb: &Mailbox, msg: u32, args: &mut [u32; 6]) -> Result<u
         }
         Ok(rsp)
     })
+}
+
+#[cfg(test)]
+mod amd_tests {
+    use super::*;
+    #[test]
+    fn mobile_signatures() {
+        for sig in [0xa70f41, 0xa40f00, 0xa70ff0, 0x860f10] {
+            assert!(mobile_amd(sig));
+        }
+        assert!(!mobile_amd(0xa20f10));
+    }
+    #[test]
+    fn thermal_offset_and_invalid_samples() {
+        assert_eq!(decode_tctl(401 << 21), Some(50.125));
+        assert_eq!(decode_tctl((800 << 21) | (1 << 19)), Some(51.0));
+        assert_eq!(decode_tctl(0), None);
+        assert_eq!(decode_tctl(u32::MAX), None);
+    }
+    #[test]
+    fn energy_wrap_and_short_interval() {
+        assert_eq!(package_watts(u32::MAX - 15, 16, 0.5, 2.0), Some(8.0));
+        assert_eq!(package_watts(0, 1, 0.5, 0.01), None);
+    }
 }

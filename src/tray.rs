@@ -5,10 +5,13 @@
 //! требует на Windows свой цикл сообщений — иконка живёт в одном потоке.
 
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::time::Duration;
+use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::System::Threading::GetCurrentThreadId;
 
 use tray_icon::{Icon, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, GetMessageW, PostThreadMessageW, TranslateMessage, MSG, WM_APP,
+};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum TrayColor {
@@ -25,16 +28,24 @@ enum TrayMsg {
 
 /// Ручка трея из основного потока: цвет иконки и команды попапа.
 #[derive(Clone)]
-pub struct TrayHandle(Sender<TrayMsg>);
+pub struct TrayHandle(Sender<TrayMsg>, u32);
 
 impl TrayHandle {
+    fn send(&self, msg: TrayMsg) {
+        if self.0.send(msg).is_ok() {
+            unsafe {
+                let _ = PostThreadMessageW(self.1, WM_APP, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
     pub fn set_color(&self, c: TrayColor) {
-        let _ = self.0.send(TrayMsg::Color(c));
+        self.send(TrayMsg::Color(c));
     }
 
     /// Снять иконку трея и завершить тред (перед принудительным выходом).
     pub fn quit(&self) {
-        let _ = self.0.send(TrayMsg::Quit);
+        self.send(TrayMsg::Quit);
     }
 }
 
@@ -43,18 +54,23 @@ where
     P: Fn(f64, f64) + Send + Sync + Clone + 'static,
 {
     let (tx, rx) = channel();
+    let (ready, id) = channel();
     std::thread::spawn(move || {
-        if let Err(e) = run_tray(initial, rx, popup_cb) {
+        if let Err(e) = run_tray(initial, rx, popup_cb, ready) {
             eprintln!("трей: {e}");
         }
     });
-    Ok(TrayHandle(tx))
+    Ok(TrayHandle(
+        tx,
+        id.recv().map_err(|_| "не удалось создать трей")?,
+    ))
 }
 
 fn run_tray(
     initial: TrayColor,
     rx: Receiver<TrayMsg>,
     popup_cb: impl Fn(f64, f64) + Send + Sync + Clone + 'static,
+    ready: Sender<u32>,
 ) -> Result<(), String> {
     // _tray нельзя ронять: Drop убирает иконку — живёт до конца бесконечного цикла.
     let tray = TrayIconBuilder::new()
@@ -67,31 +83,34 @@ fn run_tray(
     // Обработчик вызывается в момент события (без опроса receiver и каналов) и
     // сразу пробуждает UI-поток: попап открывается мгновенно.
     TrayIconEvent::set_event_handler(Some(move |ev: TrayIconEvent| {
-        if let TrayIconEvent::Click { position, button_state: MouseButtonState::Up, .. } = ev {
+        if let TrayIconEvent::Click {
+            position,
+            button_state: MouseButtonState::Up,
+            ..
+        } = ev
+        {
             popup_cb(position.x, position.y);
         }
     }));
-    // quit сейчас приходит из попап-окна (slint quit_event_loop)
-
-    // Цикл: сообщения трей-окна (обязательны на Windows) + смена цвета иконки
+    // Окно и очередь сообщений созданы. В простое поток не просыпается.
+    let _ = ready.send(unsafe { GetCurrentThreadId() });
     loop {
         unsafe {
             let mut msg = MSG::default();
-            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+            if GetMessageW(&mut msg, None, 0, 0).0 <= 0 {
+                return Ok(());
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        while let Ok(msg) = rx.try_recv() {
+            match msg {
+                TrayMsg::Color(c) => {
+                    let _ = tray.set_icon(Some(icon_for(c)));
+                }
+                TrayMsg::Quit => return Ok(()),
             }
         }
-        match rx.try_recv() {
-            Ok(TrayMsg::Color(c)) => {
-                let _ = tray.set_icon(Some(icon_for(c)));
-            }
-            Ok(TrayMsg::Quit) => {
-                return Ok(()); // Drop у tray снимает иконку
-            }
-            Err(_) => {}
-        }
-        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
