@@ -22,8 +22,9 @@ use std::time::{Duration, Instant};
 use backend::{AmdBackend, CpuBackend, IntelBackend};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use slint::CloseRequestResponse;
-use windows::core::w;
+use windows::core::{HSTRING, w};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITOR_DEFAULTTONEAREST, MONITORINFO};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -33,7 +34,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LoadImageW, SendMessageW,
     SetForegroundWindow, SetWindowsHookExW, SetWindowLongPtrW,
     UnhookWindowsHookEx, GWL_EXSTYLE, HHOOK, ICON_BIG, ICON_SMALL,
-    IMAGE_ICON, LR_DEFAULTCOLOR, MSLLHOOKSTRUCT, SM_CXSMICON, WH_MOUSE_LL,
+    IMAGE_ICON, LR_DEFAULTCOLOR, MSLLHOOKSTRUCT, SM_CXSMICON, SW_SHOWNORMAL, WH_MOUSE_LL,
     WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_SETICON, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
@@ -140,6 +141,41 @@ pub fn main() {
             }
         }
         std::process::exit(0);
+    }
+
+    // Неповышенный экземпляр бесполезен (драйвер MSR требует админа): так
+    // стартует задача планировщика у стандартного юзера — HighestAvailable для
+    // него даёт обычные права, сервис UAC-манифест exe не поднимает. Прежний
+    // Startup-ярлык на этот случай давал ВТОРОЙ запрос UAC при входе и гонку с
+    // задачей, где побеждал бесполезный неповышенный экземпляр. Теперь сами
+    // запрашиваем повышение (тот же UAC, что раньше показывал ярлык) и
+    // уступаем место повышенной копии. Ручной запуск мимо задачи сюда не
+    // попадает: exe с requireAdministrator Windows и так поднимает через UAC.
+    if !is_elevated() {
+        autostart::diag_log(&format!(
+            "старт без повышения (USERNAME={:?}) — запрашиваю UAC",
+            std::env::var("USERNAME").unwrap_or_default()
+        ));
+        let exe = std::env::current_exe().unwrap_or_default();
+        let dir = exe.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+        let ok = unsafe {
+            ShellExecuteW(
+                None,
+                w!("runas"),
+                &HSTRING::from(exe.as_os_str()),
+                w!("--minimized"),
+                &HSTRING::from(dir.as_os_str()),
+                SW_SHOWNORMAL,
+            )
+        };
+        // Успех = код возврата > 32; иначе юзер отклонил UAC или ошибка —
+        // остаёмся в телеметрии-only (лучше, чем ничего), при следующем входе
+        // запрос повторится.
+        if ok.0 as isize > 32 {
+            autostart::diag_log("UAC подтверждён — выхожу из неповышенной копии");
+            std::process::exit(0);
+        }
+        autostart::diag_log("UAC отклонён/ошибка — работаю без управления MSR");
     }
 
     let vendor = driver::detect_vendor();
@@ -265,8 +301,9 @@ pub fn main() {
                 if let Err(e) = autostart::enable() {
                     install_notes.push(format!("задача планировщика: {e}"));
                 }
-                // Юзерская сессия ≠ аккаунт программы: ярлык в Startup юзера
-                sync_user_startup(&mut install_notes);
+                // Стандартному юзеру повышение при входе запрашивает сам
+                // неповышенный экземпляр (см. ShellExecuteW runas в main) —
+                // Startup-ярлык больше не нужен: он давал второй запрос UAC.
             }
             match autostart::cleanup_stale_tasks() {
                 Ok(list) if !list.is_empty() => {
@@ -1266,22 +1303,10 @@ fn wire_callbacks(ui: &MainWindow, state: &Arc<control::AppState>) {
             let weak_bg = ui.as_weak();
             let st_bg = st.clone();
             std::thread::spawn(move || {
-                let weak_note = weak_bg.clone();
                 let res = if on {
-                    let r = autostart::enable();
-                    // Юзерская сессия ≠ аккаунт программы: Startup-ярлык ему
-                    if r.is_ok() {
-                        let mut notes = Vec::new();
-                        sync_user_startup(&mut notes);
-                        if let Some(n) = notes.into_iter().next() {
-                            let _ = slint::invoke_from_event_loop(move || {
-                                if let Some(ui) = weak_note.upgrade() {
-                                    ui.set_status(SharedString::from(n));
-                                }
-                            });
-                        }
-                    }
-                    r
+                    // Повышение стандартному юзеру при входе запросит сам
+                    // неповышенный экземпляр — Startup-ярлык не требуется.
+                    autostart::enable()
                 } else {
                     let r = autostart::disable();
                     if r.is_ok() {
@@ -2083,24 +2108,6 @@ fn is_elevated() -> bool {
         );
         let _ = CloseHandle(token);
         ok.is_ok() && elev.TokenIsElevated != 0
-    }
-}
-
-/// Split-profile: интерактивный юзер ≠ аккаунт программы — задача с
-/// повышением в его сессии не стартует, поэтому ему кладётся Startup-ярлык
-/// (при входе покажет UAC и поднимет программу в его сессии).
-fn sync_user_startup(notes: &mut Vec<String>) {
-    let cur_user = std::env::var("USERNAME").unwrap_or_default();
-    if let Some(u) = interactive_user() {
-        if !u.eq_ignore_ascii_case(&cur_user) {
-            match autostart::enable_user_startup(&u) {
-                Ok(()) => notes.push(format!(
-                    "автозапуск в сессии {}: ярлык Startup добавлен (при входе попросит подтверждение)",
-                    u
-                )),
-                Err(e) => notes.push(format!("Startup {}: {e}", u)),
-            }
-        }
     }
 }
 

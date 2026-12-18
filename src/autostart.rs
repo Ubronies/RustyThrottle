@@ -348,28 +348,10 @@ fn user_startup_dir(user: &str) -> PathBuf {
         .join("Startup")
 }
 
-/// Ярлык в Startup интерактивного юзера. Задача с повышением в чужой сессии
-/// не стартует (Run As User — админ, «Interactive only», а логинится юзер):
-/// ярлык при входе юзера честно покажет UAC и поднимет программу в его сессии.
-pub fn enable_user_startup(user: &str) -> Result<(), String> {
-    if user.is_empty() {
-        return Err("интерактивный юзер не определён".into());
-    }
-    let dir = user_startup_dir(user);
-    if !dir.is_dir() {
-        return Err(format!("профиль {} не найден", dir.display()));
-    }
-    let exe = installed_exe().display().to_string();
-    let work = install_dir().display().to_string();
-    let res = create_lnk(&dir.join("RustyThrottle.lnk"), &exe, "", &work);
-    match &res {
-        Ok(_) => diag_log(&format!("enable_user_startup: Startup-ярлык создан ({user})")),
-        Err(e) => diag_log(&format!("enable_user_startup: ярлык не создан ({user}): {e}")),
-    }
-    res
-}
-
 /// Убрать Startup-ярлык интерактивного юзера (выключение автозапуска/uninstall).
+/// Создание ярлыков прекращено в 0.2.14 — повышение при входе запрашивает сам
+/// неповышенный экземпляр (ShellExecuteW runas), но чистка нужна для машин,
+/// где старый ярлык остался.
 pub fn disable_user_startup(user: &str) {
     if user.is_empty() {
         return;
