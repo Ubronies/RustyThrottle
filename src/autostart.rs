@@ -1,18 +1,7 @@
 //! Установка в систему и автозапуск с Windows.
 //!
-//! Exe живёт в ОБЩЕЙ папке машины C:\ProgramData\RustyThrottle: на ноутбуках
-//! с двумя аккаунтами exe в профиле сисадмина недоступен юзеру (ACL чужого
-//! профиля) — задача и Startup-ярлык молча не стартуют. Ярлыки — в общем
-//! меню «Пуск» (ProgramData → Rusty Inc). Автозапуск — задача планировщика
-//! на ГРУППУ Users (RegisteredGroup): стреляет при входе любого юзера и без
-//! UAC для членов «Администраторы»; чтобы задача не глохла на батарее
-//! (дефолт schtasks /Create — DisallowStartIfOnBatteries), она создаётся из
-//! XML. Обычному юзеру без прав админа дополнительно кладётся ярлык в
-//! Startup — задачу с повышением в его сессии не стартовать, ярлык честно
-//! покажет UAC при входе. Диагностика — install.log в той же папке (юзер
-//! может показать его без UAC).
+//! Административная сборка. Исполняемый файл находится в Program Files.
 
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -22,14 +11,15 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 const TASK_NAME: &str = "RustyThrottle";
 const START_MENU_DIR: &str = "Rusty Inc";
 
-/// Папка установки — ОБЩАЯ для машины (ProgramData\RustyThrottle): на
-/// ноутбуках с двумя аккаунтами exe в профиле сисадмина недоступен юзеру
-/// (ACL чужого профиля) — задача и Startup-ярлык молча не стартуют. Exe в
-/// ProgramData читается всеми, права Users-M (grant_users_write) дают юзеру
-/// и автообновление.
 pub fn install_dir() -> PathBuf {
-    let base = std::env::var("ProgramData").unwrap_or_else(|_| ".".into());
-    PathBuf::from(base).join("RustyThrottle")
+    use windows::Win32::UI::Shell::{FOLDERID_ProgramFiles, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+    unsafe {
+        let p = SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, None)
+            .expect("Program Files недоступен");
+        let path = PathBuf::from(p.to_string().expect("Program Files"));
+        windows::Win32::System::Com::CoTaskMemFree(Some(p.0.cast()));
+        path.join("RustyThrottle")
+    }
 }
 
 /// Журнал установки/автозапуска (install.log в общей папке): виден обычному
@@ -71,16 +61,6 @@ pub fn diag_log(msg: &str) {
 }
 
 /// Старые папки установки (в профиле запустившего) — мигрируем из них.
-pub fn legacy_dirs() -> Vec<PathBuf> {
-    let mut v = Vec::new();
-    if let Some(base) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
-        v.push(base.join("Programs").join("RustyThrottle"));
-        v.push(base.join("RustyThrottle"));
-    }
-    v
-}
-
-/// Путь установленного exe — на него указывают задача и ярлыки.
 pub fn installed_exe() -> PathBuf {
     install_dir().join("RustyThrottle.exe")
 }
@@ -127,15 +107,6 @@ pub fn self_install() -> Result<Option<String>, String> {
             ));
         }
     }
-    // Users (S-1-5-32-545) — запись в папку установки: автообновление должно
-    // работать у обычного юзера без UAC (скачать .exe.new и подменить exe).
-    // Идемпотентно и дёшево — разрешение выдаётся при каждом старте.
-    if let Err(e) = grant_users_write(&install_dir()) {
-        notes = match notes {
-            Some(n) => Some(format!("{n}; права Users: {e}")),
-            None => Some(format!("права Users: {e}")),
-        };
-    }
     // Ярлыки в Пуске: PROGRAMS\программа и PROGRAMS\деинсталлятор
     if let Err(e) = create_shortcuts() {
         notes = match notes {
@@ -169,30 +140,6 @@ fn create_shortcuts() -> Result<(), String> {
     let work = install_dir().display().to_string();
     create_lnk(&dir.join("RustyThrottle.lnk"), &exe, "", &work)?;
     create_lnk(&dir.join("Удалить RustyThrottle.lnk"), &exe, "--uninstall", &work)
-}
-
-/// Удалить старые папки установки в профиле (до переезда в ProgramData);
-/// из них запущены — не трогаем (файл занят).
-pub fn remove_legacy() -> Option<String> {
-    let cur = std::env::current_exe().ok();
-    let mut removed = Vec::new();
-    for old in legacy_dirs() {
-        if !old.exists() {
-            continue;
-        }
-        if cur.as_deref().map(|c| same_file(c, &old.join("RustyThrottle.exe"))).unwrap_or(false) {
-            continue;
-        }
-        match std::fs::remove_dir_all(&old) {
-            Ok(_) => removed.push(format!("убрана {}", old.display())),
-            Err(e) => removed.push(format!("{}: {e}", old.display())),
-        }
-    }
-    if removed.is_empty() {
-        None
-    } else {
-        Some(removed.join("; "))
-    }
 }
 
 /// Удалить задачи прошлых версий (RustyThrottle*), кроме канонической \RustyThrottle.
@@ -384,9 +331,6 @@ pub fn uninstall(interactive: Option<&str>) -> Result<String, String> {
     let cur = std::env::current_exe().ok();
     let exe = installed_exe();
     let running_from_here = cur.as_deref().map(|c| same_file(c, &exe)).unwrap_or(false);
-    // Собственный exe rd не удалит (файл занят запущенным процессом, а живая
-    // копия в трее может держать его бесконечно) — планировляем переименование
-    // при перезагрузке, остальное дочищает отцепленный cmd.
     if running_from_here {
         use std::os::windows::ffi::OsStrExt;
         let w: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
@@ -398,20 +342,14 @@ pub fn uninstall(interactive: Option<&str>) -> Result<String, String> {
             );
         }
     }
-    // Отцепленный cmd дочистит папки, когда процесс умрёт и отпустит exe
-    let mut dirs = vec![install_dir()];
-    dirs.extend(legacy_dirs());
-    let rd = dirs
-        .iter()
-        .map(|d| format!("rd /s /q \"{}\"", d.display()))
-        .collect::<Vec<_>>()
-        .join(" & ");
-    let script = format!("timeout /t 2 /nobreak >nul & {rd}");
-    Command::new("cmd")
-        .args(["/c", &script])
-        .creation_flags(0x08000000 | 0x00000008) // CREATE_NO_WINDOW | DETACHED_PROCESS
-        .spawn()
-        .map_err(|e| format!("не запустить дочистку папок: {e}"))?;
+    else if exe.is_file() {
+        std::fs::remove_file(exe).map_err(|e|e.to_string())?;
+    }
+    for name in ["RustyThrottle.exe.old", "RustyThrottle.exe.new", "PawnIO/PawnIO_setup.exe"] {
+        let _ = std::fs::remove_file(install_dir().join(name));
+    }
+    let _ = std::fs::remove_dir(install_dir().join("PawnIO"));
+    let _ = std::fs::remove_dir(install_dir());
     Ok(notes.join("; "))
 }
 
@@ -422,90 +360,6 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Users — Modify на папку установки (с наследованием на файлы): без этого
-/// обычный юзер не сможет подменить exe при автообновлении. Нативно через
-/// SetEntriesInAclW/SetNamedSecurityInfoW — спавн icacls ещё один
-/// узнаваемый эвристиками паттерн наряду со скрытым PowerShell.
-fn grant_users_write(dir: &Path) -> Result<(), String> {
-    use windows::core::PWSTR;
-    use windows::Win32::Foundation::{ERROR_SUCCESS, HLOCAL, LocalFree};
-    use windows::Win32::Security::Authorization::{
-        GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, EXPLICIT_ACCESS_W,
-        GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, TRUSTEE_IS_GROUP, TRUSTEE_IS_SID,
-        TRUSTEE_W,
-    };
-    use windows::Win32::Security::{
-        ACE_FLAGS, ACL, CreateWellKnownSid, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
-        PSID, SUB_CONTAINERS_AND_OBJECTS_INHERIT, WinBuiltinUsersSid,
-    };
-    // Modify = DELETE (0x00010000) | GENERIC_EXECUTE | GENERIC_WRITE | GENERIC_READ.
-    // Литералы: GENERIC_* в крейте — типизированные битфлаги, не u32.
-    const MODIFY: u32 = 0x0001_0000 | 0x2000_0000 | 0x4000_0000 | 0x8000_0000;
-    let mut sid = [0u8; 68]; // SID максимум 68 байт
-    let mut sid_len = sid.len() as u32;
-    unsafe {
-        CreateWellKnownSid(
-            WinBuiltinUsersSid,
-            None,
-            Some(PSID(sid.as_mut_ptr().cast())),
-            &mut sid_len,
-        )
-        .map_err(|e| format!("SID «Пользователи»: {e}"))?;
-        let path_w = windows::core::HSTRING::from(dir.display().to_string());
-        let mut sd = PSECURITY_DESCRIPTOR::default();
-        let mut dacl: *mut ACL = core::ptr::null_mut();
-        let err = GetNamedSecurityInfoW(
-            &path_w,
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            None,
-            None,
-            Some(&mut dacl),
-            None,
-            &mut sd,
-        );
-        if err != ERROR_SUCCESS {
-            return Err(format!("чтение прав папки: код {err:?}"));
-        }
-        let ea = EXPLICIT_ACCESS_W {
-            grfAccessPermissions: MODIFY,
-            grfAccessMode: GRANT_ACCESS,
-            grfInheritance: ACE_FLAGS(SUB_CONTAINERS_AND_OBJECTS_INHERIT.0),
-            Trustee: TRUSTEE_W {
-                pMultipleTrustee: core::ptr::null_mut(),
-                MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
-                TrusteeForm: TRUSTEE_IS_SID,
-                TrusteeType: TRUSTEE_IS_GROUP,
-                ptstrName: PWSTR(sid.as_mut_ptr() as *mut u16),
-            },
-        };
-        let mut new_dacl: *mut ACL = core::ptr::null_mut();
-        let err = SetEntriesInAclW(Some(&[ea]), Some(dacl), &mut new_dacl);
-        if err != ERROR_SUCCESS {
-            LocalFree(Some(HLOCAL(sd.0)));
-            return Err(format!("правка прав папки: код {err:?}"));
-        }
-        let err = SetNamedSecurityInfoW(
-            &path_w,
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            None,
-            None,
-            Some(new_dacl),
-            None,
-        );
-        LocalFree(Some(HLOCAL(new_dacl.cast())));
-        LocalFree(Some(HLOCAL(sd.0)));
-        if err != ERROR_SUCCESS {
-            return Err(format!("запись прав папки: код {err:?}"));
-        }
-        Ok(())
-    }
-}
-
-/// Нативное создание .lnk (IShellLink COM + IPersistFile::Save) — без спавна
-/// скрытого PowerShell, который является классическим триггером эвристик
-/// Defender (Behavior:Win32/Execution.Aim) на unsigned-программах.
 fn create_lnk(path: &Path, exe: &str, args: &str, work: &str) -> Result<(), String> {
     use windows::core::Interface;
     use windows::Win32::System::Com::{
@@ -605,12 +459,8 @@ mod tests {
     }
 
     #[test]
-    fn native_acl_grant() {
-        // SetEntriesInAclW/SetNamedSecurityInfoW вместо icacls: права выданы
-        let d = std::env::temp_dir().join(format!("rusty-acl-test-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&d);
-        let r = grant_users_write(&d);
-        assert!(r.is_ok(), "grant_users_write: {r:?}");
-        let _ = std::fs::remove_dir_all(&d);
+    fn protected_path() {
+        assert!(install_dir().is_absolute());
+        assert!(!install_dir().starts_with(std::env::var_os("ProgramData").unwrap()));
     }
 }

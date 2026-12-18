@@ -5,7 +5,7 @@
 //! разрешает MSR по белым спискам (см. PawnIO.Modules/IntelMSR.p).
 //!
 //! Установка: официальный подписанный PawnIO_setup.exe вшит в exe и при первом
-//! запуске извлекается в %ProgramData%\RustyThrottle\PawnIO\ и стартует тихо
+//! запуске извлекается в %ProgramFiles%\RustyThrottle\PawnIO\ и стартует тихо
 //! (`-install -silent`). Ставится один раз на систему, повторные запуски
 //! переиспользуют установленный драйвер; выгрузки при выходе нет (драйвер общий).
 
@@ -253,14 +253,13 @@ fn install_pawnio() -> Result<(), String> {
     Ok(())
 }
 
-/// Установщик кладём в %ProgramData%\RustyThrottle\PawnIO: exe может запускаться
-/// с NAS/UNC, а установщику нужен локальный путь. Перезаписываем при смене размера.
+/// Установщик кладём в %ProgramFiles%\RustyThrottle\PawnIO: exe может запускаться
+/// с NAS/UNC, а установщику нужен локальный путь. Перезаписываем при изменении содержимого.
 fn ensure_setup_file() -> Result<PathBuf, String> {
-    let base = std::env::var("ProgramData").unwrap_or_else(|_| ".".into());
-    let dir = PathBuf::from(base).join("RustyThrottle").join("PawnIO");
+    let dir = super::autostart::install_dir().join("PawnIO");
     std::fs::create_dir_all(&dir).map_err(|e| format!("создание {}: {e}", dir.display()))?;
     let p = dir.join("PawnIO_setup.exe");
-    let needs_write = std::fs::metadata(&p).map(|m| m.len() != SETUP_BYTES.len() as u64).unwrap_or(true);
+    let needs_write = std::fs::read(&p).as_deref().ok() != Some(SETUP_BYTES);
     if needs_write {
         std::fs::write(&p, SETUP_BYTES).map_err(|e| format!("запись {}: {e}", p.display()))?;
     }

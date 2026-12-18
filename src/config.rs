@@ -41,8 +41,7 @@ pub fn save(s: &Settings) {
     if let Ok(text) = serde_json::to_string_pretty(s) {
         let tmp = p.with_extension("json.tmp");
         if std::fs::write(&tmp, text).is_ok() {
-            // rename на Windows не перезаписывает существующий файл
-            let _ = std::fs::remove_file(&p);
+            // std::fs::rename на Windows заменяет файл через MoveFileExW.
             let _ = std::fs::rename(&tmp, &p);
         }
     }

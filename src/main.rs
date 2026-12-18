@@ -1,7 +1,7 @@
 //! RustyThrottle — русский аналог ThrottleStop на Rust + Slint.
 //! Один exe: драйвер вшит, служба и автозапуск ставятся самой программой.
 // GUI-приложение без консольного окна; --selftest работает под перенаправлением вывода.
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(all(not(test),not(debug_assertions)), windows_subsystem = "windows")]
 
 mod autostart;
 pub(crate) mod backend;
@@ -102,7 +102,7 @@ pub fn main() {
     // exe при обновлении ещё умирает, пока новая копия стартует (гонка спавна
     // и exit_app). Даём грейс 2 с (6 с после обновления) и только потом
     // считаем себя «вторым»: активируем чужое окно и выходим.
-    let deadline = Instant::now() + Duration::from_secs(if after_update { 6 } else { 2 });
+    let deadline = Instant::now() + Duration::from_secs(if after_update { 15 } else { 2 });
     while INSTANCE_HANDLE.load(Ordering::SeqCst) == 0 {
         unsafe {
             match CreateMutexW(None, false, w!("Global\\RustyThrottle_SingleInstance")) {
@@ -282,7 +282,7 @@ pub fn main() {
         autostart::is_enabled(),
     ));
 
-    // Установка (ProgramData\RustyThrottle) уходит в ФОН: раньше тут синхронно
+    // Установка (Program Files\RustyThrottle) уходит в ФОН: раньше тут синхронно
     // гонялись копия exe, icacls, два PowerShell-ярлыка и три schtasks — окно
     // на холодной машине появлялось через несколько секунд. Итог — в статус
     // (только если он пуст: не затираем ошибки драйвера/конфига).
@@ -311,10 +311,6 @@ pub fn main() {
                 }
                 Ok(_) => {}
                 Err(e) => install_notes.push(format!("чистка задач: {e}")),
-            }
-            // Старая папка установки (до ярлыков в Пуске) — убираем, если запущены не из неё
-            if let Some(m) = autostart::remove_legacy() {
-                install_notes.push(m);
             }
             if !install_notes.is_empty() {
                 autostart::diag_log(&format!("установка: {}", install_notes.join("; ")));
@@ -870,223 +866,146 @@ fn apply_and_save(ui: &MainWindow, state: &Arc<control::AppState>, note: &str) {
 
 // --- Обновление (по мотивам RustShoter): сеть в фоне, ответ — полоской в окне ---
 
-static UPDATE_BUSY: AtomicBool = AtomicBool::new(false);
-
+static UPDATE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const COMMITTING:u64=1<<63;
 thread_local! {
-    /// Ссылка на exe нового релиза, ждущая кнопки «Обновить» (event-loop поток).
-    static UPDATE_PENDING: RefCell<Option<String>> = RefCell::new(None);
+    static UPDATE_PENDING: RefCell<Option<updater::Release>> = const { RefCell::new(None) };
 }
-
 static TRAY_HANDLE: OnceLock<tray::TrayHandle> = OnceLock::new();
+static EXIT_STARTED:AtomicBool=AtomicBool::new(false);
 
-/// Полный выход: снять power-кап, убрать иконку трея, убить процесс.
-/// quit_event_loop не гарантирует смерть процесса — даёт дубли в трее.
 fn exit_app() {
-    // Предохранитель: жалоба 18.12 — старая копия зависла намертво на пути к
-    // выходу (поток застрял в драйвере, даже TerminateProcess не взял).
-    // Через 8 с процесс умирает принудительно, что бы ни зависло: восстановление
-    // питания и трей занимают доли секунды, зомби-окна больше не остаются.
+    if EXIT_STARTED.swap(true,Ordering::SeqCst){return}
     std::thread::spawn(|| {
         std::thread::sleep(Duration::from_secs(8));
         std::process::exit(1);
     });
-    power::reset_on_exit();
-    if let Some(h) = TRAY_HANDLE.get() {
-        h.quit();
-        std::thread::sleep(Duration::from_millis(150));
-    }
-    std::process::exit(0);
+    std::thread::spawn(|| {
+        power::reset_on_exit();
+        if let Some(h)=TRAY_HANDLE.get(){ h.quit(); std::thread::sleep(Duration::from_millis(150)); }
+        release_instance_mutex();
+        std::process::exit(0);
+    });
 }
 
-/// Проверка обновлений: `manual` — отвечаем и «у вас последняя», и ошибкой сети.
-fn update_check(ui: &MainWindow, manual: bool) {
-    if UPDATE_BUSY.swap(true, Ordering::Relaxed) { return; }
-    if manual {
-        // ручная проверка — только в диалоге «О программе»: баннер окна
-        // показываем лишь когда есть реальное обновление/загрузка/ошибка
-        ui.set_update_status(SharedString::from("checking"));
-        ui.set_update_message(SharedString::from("Проверяю обновления…"));
+fn update_error(ui:&MainWindow,e:String){
+    ui.set_update_status("error".into());
+    ui.set_update_message(e.clone().into());
+    if ui.get_update_state()!=0 {
+        ui.set_update_state(3);
+        ui.set_update_text(e.into());
     }
-    let weak = ui.as_weak();
-    std::thread::spawn(move || {
-        let r = updater::latest();
-        let _ = slint::invoke_from_event_loop(move || {
-            UPDATE_BUSY.store(false, Ordering::Relaxed);
-            let Some(ui) = weak.upgrade() else { return };
-            let cur = env!("CARGO_PKG_VERSION");
-            let rel = match r {
-                Ok(Some(rel)) if updater::is_newer(&rel.version, cur) => rel,
-                Ok(_) => {
-                    ui.set_update_state(0);
-                    ui.set_update_status(SharedString::from("latest"));
-                    ui.set_update_message(SharedString::from(format!("У вас последняя версия ({cur})")));
-                    return;
+}
+
+fn begin_update(ui:&MainWindow,seconds:u64)->Option<u64>{
+    static NEXT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
+    let id=NEXT.fetch_add(1,Ordering::Relaxed);
+    UPDATE_ID.compare_exchange(0,id,Ordering::SeqCst,Ordering::SeqCst).ok()?;
+    let weak=ui.as_weak();
+    slint::Timer::single_shot(Duration::from_secs(seconds),move||{
+        if UPDATE_ID.compare_exchange(id,0,Ordering::SeqCst,Ordering::SeqCst).is_ok(){
+            if let Some(ui)=weak.upgrade(){update_error(&ui,"Истекло время ожидания GitHub. Повторите проверку.".into())}
+        }
+    });
+    Some(id)
+}
+
+fn update_check(ui:&MainWindow,manual:bool){
+    let Some(id)=begin_update(ui,20) else{return};
+    ui.set_update_status("checking".into());
+    ui.set_update_message("Проверяю обновления…".into());
+    let weak=ui.as_weak();
+    std::thread::spawn(move||{
+        let result=updater::latest();
+        let _=weak.upgrade_in_event_loop(move|ui|{
+            if UPDATE_ID.compare_exchange(id,0,Ordering::SeqCst,Ordering::SeqCst).is_err(){return}
+            let current=env!("CARGO_PKG_VERSION");
+            match result{
+                Ok(Some(r)) if updater::is_newer(&r.version,current)=>{
+                    if r.exe_url.is_none() || r.digest.is_none(){
+                        update_error(&ui,"Релиз ещё не содержит EXE с SHA-256. Повторите позже.".into());
+                        return;
+                    }
+                    ui.set_update_status("available".into());
+                    ui.set_update_message(format!("Доступна версия {}",r.version).into());
+                    ui.set_update_text(format!("Доступна версия {} (у вас {current})",r.version).into());
+                    ui.set_update_state(1);
+                    UPDATE_PENDING.with_borrow_mut(|p|*p=Some(r));
+                    if !manual && !START_MINIMIZED.load(Ordering::Relaxed){let _=ui.show();}
                 }
-                Err(e) => {
+                Ok(Some(_))=>{
                     ui.set_update_state(0);
-                    ui.set_update_status(SharedString::from("error"));
-                    ui.set_update_message(SharedString::from(format!("Не удалось проверить обновления: {e}")));
-                    return;
+                    UPDATE_PENDING.with_borrow_mut(|p|*p=None);
+                    ui.set_update_status("latest".into());
+                    ui.set_update_message(format!("У вас последняя версия ({current})").into());
                 }
-            };
-            let Some(url) = rel.exe_url else {
-                ui.set_update_status(SharedString::from("error"));
-                ui.set_update_message(SharedString::from(format!(
-                    "Доступна версия {}, но в релизе нет exe — скачайте со страницы GitHub",
-                    rel.version
-                )));
-                return;
-            };
-            ui.set_update_state(1);
-            ui.set_update_text(SharedString::from(format!("Доступна версия {} (у вас {cur})", rel.version)));
-            ui.set_update_status(SharedString::from("available"));
-            ui.set_update_message(SharedString::from(format!("Доступна версия {} — нажмите «Обновить»", rel.version)));
-            // Старт с --minimized (автозапуск/вход в RDP): окно не выскакивает
-            // само при каждом входе — баннер виден при первом открытии окна
-            if !START_MINIMIZED.load(Ordering::Relaxed) {
-                let _ = ui.show();
+                Ok(None)=>update_error(&ui,"GitHub не вернул опубликованных релизов".into()),
+                Err(e)=>update_error(&ui,format!("Не удалось проверить обновления: {e}")),
             }
-            UPDATE_PENDING.with(|p| *p.borrow_mut() = Some(url));
         });
     });
 }
 
-/// «Обновить»: скачать со шкалой, подменить exe, запустить новую копию и выйти.
-fn update_install(ui: &MainWindow) {
-    let Some(url) = UPDATE_PENDING.with(|p| p.borrow_mut().take()) else { return };
-    if UPDATE_BUSY.swap(true, Ordering::Relaxed) { return; }
-    // Обновляем УСТАНОВЛЕННУЮ копию (%LOCALAPPDATA%\RustyThrottle) — она создаётся
-    // при каждом старте, и на неё указывает автозапуск. Свап exe, с которого
-    // запущены (флешка/NAS), не нужен и на съёмном носителе не сработает.
-    let exe = {
-        let installed = autostart::installed_exe();
-        if installed.exists() {
-            installed
-        } else {
-            match std::env::current_exe() {
-                Ok(e) => e,
-                Err(e) => {
-                    ui.set_update_state(3);
-                    ui.set_update_text(SharedString::from(format!("Не обновилось: не знаю свой exe ({e})")));
-                    return;
+fn update_install(ui:&MainWindow){
+    let Some((url,digest))=UPDATE_PENDING.with_borrow(|p|{
+        let r=p.as_ref()?;
+        Some((r.exe_url.clone()?,r.digest.clone()?))
+    }) else{return};
+    let Some(id)=begin_update(ui,160) else{return};
+    ui.set_update_state(2);
+    ui.set_update_status("downloading".into());
+    ui.set_update_text("Скачиваю обновление…".into());
+    ui.set_update_message("Скачиваю обновление…".into());
+    ui.set_update_progress(0.);
+    let weak=ui.as_weak();
+    std::thread::spawn(move||{
+        let mut last=u64::MAX;
+        let result=(||->Result<(),String>{
+            let bytes=updater::https_get(&url,|done,total|{
+                let step=if total>0{done*100/total}else{done>>20};
+                if step==last{return}
+                last=step;
+                let _=weak.upgrade_in_event_loop(move|ui|{
+                    if UPDATE_ID.load(Ordering::SeqCst)!=id{return}
+                    let msg=if total>0{
+                        ui.set_update_progress(step as f32/100.);
+                        format!("Скачиваю обновление… {step}%")
+                    }else{format!("Скачиваю обновление… {step} МБ")};
+                    ui.set_update_text(msg.clone().into());
+                    ui.set_update_message(msg.into());
+                });
+            })?;
+            updater::verify(&bytes,&digest)?;
+            UPDATE_ID.compare_exchange(id,id|COMMITTING,Ordering::SeqCst,Ordering::SeqCst).map_err(|_|"Загрузка отменена")?;
+            let _=weak.upgrade_in_event_loop(|ui|{
+                ui.set_update_text("Проверка завершена. Перезапускаю…".into());
+                ui.set_update_message("Перезапускаю…".into());
+            });
+            let exe=autostart::installed_exe();
+            updater::install_and_launch(&exe,&bytes,||{
+                let mut cmd=std::process::Command::new(&exe);
+                cmd.arg("--after-update");
+                if START_MINIMIZED.load(Ordering::Relaxed){cmd.arg("--minimized");}
+                let mut child=cmd.spawn().map_err(|e|format!("Запуск новой версии: {e}"))?;
+                std::thread::sleep(Duration::from_millis(500));
+                if let Some(status)=child.try_wait().map_err(|e|e.to_string())?{
+                    return Err(format!("Новая версия завершилась при запуске ({status})"));
                 }
+                Ok(())
+            })
+        })();
+        match result {
+            Ok(())=>exit_app(),
+            Err(e)=>{
+                let _=weak.upgrade_in_event_loop(move|ui|{
+                    let active=UPDATE_ID.load(Ordering::SeqCst);
+                    if active==id || active==(id|COMMITTING) {
+                        UPDATE_ID.store(0,Ordering::SeqCst);
+                        update_error(&ui,format!("Не обновилось: {e}"));
+                    }
+                });
             }
         }
-    };
-    ui.set_update_state(2);
-    ui.set_update_text(SharedString::from("Скачиваю обновление…"));
-    ui.set_update_progress(0.0);
-    // диалог «О программе» показывает ход, если открыт
-    ui.set_update_status(SharedString::from("checking"));
-    ui.set_update_message(SharedString::from("Скачиваю обновление…"));
-    let weak = ui.as_weak();
-    std::thread::spawn(move || {
-        let mut shown = u64::MAX;
-        let r = updater::https_get(&url, |done, total| {
-            // в окно — только когда сменился процент (или мегабайт, если размер неизвестен)
-            let step = if total > 0 { done * 100 / total } else { done >> 20 };
-            if step == shown { return; }
-            shown = step;
-            let mb = |b: u64| b as f64 / (1024.0 * 1024.0);
-            let text = if total > 0 {
-                format!("Скачиваю обновление… {step}% ({:.1} из {:.1} МБ)", mb(done), mb(total))
-            } else {
-                format!("Скачиваю обновление… {:.1} МБ", mb(done))
-            };
-            let frac = (total > 0).then(|| done as f32 / total as f32);
-            let weak = weak.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(ui) = weak.upgrade() {
-                    ui.set_update_text(SharedString::from(text));
-                    if let Some(f) = frac {
-                        ui.set_update_progress(f);
-                    }
-                }
-            });
-        })
-        .and_then(|b| updater::swap_in(&exe, &b));
-        let _ = slint::invoke_from_event_loop(move || {
-            UPDATE_BUSY.store(false, Ordering::Relaxed);
-            let Some(ui) = weak.upgrade() else { return };
-            match r {
-                Ok(()) => {
-                    // новая копия стартует (UAC покажет сама), эта уходит целиком
-                    ui.set_update_state(0);
-                    ui.set_update_status(SharedString::from(""));
-                    ui.set_update_message(SharedString::from(""));
-                    // Хвост обновления (запуск новой копии + выход) уходит в ФОН:
-                    // жалоба 18.12 — старая копия зависала намертво на пути к
-                    // выходу (поток застрял в драйвере, TerminateProcess не брал).
-                    // UI-поток возвращается в цикл событий сразу; предохранитель
-                    // в exit_app добивает процесс, если что-то на пути зависло.
-                    let weak_bg = weak.clone();
-                    std::thread::spawn(move || {
-                        // Способ рестарта: повышенный процесс спавнит наследником —
-                        // токен и сессия сохраняются (задача с HighestAvailable
-                        // обычному юзеру повышения не даёт, и exe с
-                        // requireAdministrator в его сессии не стартует).
-                        // Неповышенный апдейтер — через задачу планировщика, с
-                        // ПРОВЕРКОЙ кода выхода (spawn ловил только старт schtasks,
-                        // а не результат — программа умирала «в никуда»).
-                        let launched = if is_elevated() {
-                            std::process::Command::new(&exe)
-                                .args(["--minimized", "--after-update"])
-                                .spawn()
-                                .map(|_| ())
-                                .map_err(|e| e.to_string())
-                        } else {
-                            use std::os::windows::process::CommandExt;
-                            std::process::Command::new("schtasks")
-                                .args(["/Run", "/TN", "RustyThrottle"])
-                                .creation_flags(0x08000000) // CREATE_NO_WINDOW
-                                .output()
-                                .map_err(|e| e.to_string())
-                                .and_then(|o| {
-                                    if o.status.success() {
-                                        Ok(())
-                                    } else {
-                                        Err(format!(
-                                            "schtasks /Run вернул код {} — задача может быть выключена или недоступна",
-                                            o.status.code().unwrap_or(-1)
-                                        ))
-                                    }
-                                })
-                        };
-                        match launched {
-                            Ok(_) => {
-                                autostart::diag_log(&format!(
-                                    "update: новая копия поднята ({})",
-                                    if is_elevated() { "прямой спавн" } else { "задача \\RustyThrottle" }
-                                ));
-                                // мьютекс отпускаем ТОЛЬКО после подтверждённого
-                                // запуска — при неудаче остаёмся живым экземпляром
-                                release_instance_mutex();
-                                exit_app();
-                            }
-                            Err(e) => {
-                                autostart::diag_log(&format!(
-                                    "update: рестарт не удался, остаюсь в старой копии: {e}"
-                                ));
-                                let _ = slint::invoke_from_event_loop(move || {
-                                    let Some(ui) = weak_bg.upgrade() else { return };
-                                    ui.set_update_state(3);
-                                    let msg = format!("Не удалось запустить обновлённую версию: {e}");
-                                    ui.set_update_text(msg.clone().into());
-                                    ui.set_update_status(SharedString::from("error"));
-                                    ui.set_update_message(SharedString::from(msg));
-                                });
-                            }
-                        }
-                    });
-                }
-                Err(e) => {
-                    ui.set_update_state(3);
-                    ui.set_update_text(SharedString::from(format!("Не обновилось: {e}")));
-                    ui.set_update_status(SharedString::from("error"));
-                    ui.set_update_message(SharedString::from(format!("Не обновилось: {e}")));
-                }
-            }
-        });
     });
 }
 
@@ -1115,7 +1034,7 @@ fn wire_update(ui: &MainWindow) {
         let weak = ui.as_weak();
         ui.on_about_check_updates(move || {
             if let Some(ui) = weak.upgrade() {
-                update_check(&ui, true);
+                if ui.get_update_status()=="available" { update_install(&ui); } else { update_check(&ui,true); }
             }
         });
     }
@@ -1925,19 +1844,33 @@ fn start_monitoring(
     let over_active: Cell<bool> = Cell::new(false);
     // Предупреждение о троттлинге (0x19C) — только при смене состояния
     let throttle_active: Cell<bool> = Cell::new(false);
+    let total = nl + mr.row_count();
+    let (ask, requests) = std::sync::mpsc::sync_channel::<(bool, bool)>(1);
+    let (send, results) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        while let Ok((details, amd)) = requests.recv() {
+            let base = *st.base_mhz.lock().unwrap();
+            let freqs = msr::current_freqs_mhz(base);
+            let Ok(guard) = st.driver.try_lock() else { continue };
+            let Some(d) = guard.as_ref() else { continue };
+            let Some(b) = st.backend.get() else { continue };
+            let tjmax = *st.tjmax.lock().unwrap();
+            let temps = details.then(|| b.core_temps(d, total, tjmax));
+            let (pkg, watts) = b.read_telemetry(d, &st);
+            let therm = if amd { 0 } else {
+                msr::on_cpu(0, || d.read_msr(msr::MSR_IA32_THERM_STATUS)).unwrap_or(0)
+            };
+            drop(guard);
+            if send.send((freqs, temps, pkg, watts, therm)).is_err() { break }
+        }
+    });
+    let _ = ask.try_send((false, ui.get_is_amd()));
     timer.start(slint::TimerMode::Repeated, Duration::from_millis(1500), move || {
-        let guard = st.driver.lock().unwrap();
-        let Some(d) = guard.as_ref() else { return };
         let Some(ui) = weak.upgrade() else { return };
-        let backend = st.backend.get();
-        let tjmax = *st.tjmax.lock().unwrap();
-        let total = nl + mr.row_count();
-
         let details = !ui.get_is_amd() && ui.get_advanced() && ui.window().is_visible();
-        let base_mhz = *st.base_mhz.lock().unwrap();
-        let freqs = msr::current_freqs_mhz(base_mhz);
-        if details {
-            let temps = backend.map(|b| b.core_temps(d, total, tjmax)).unwrap_or_default();
+        let _ = ask.try_send((details, ui.get_is_amd()));
+        let Ok((freqs, temps, pkg, watts, therm)) = results.try_recv() else { return };
+        if let Some(temps) = temps.filter(|_| details) {
             for i in 0..total {
                 let (model, row) = if i < nl { (&ml, i) } else { (&mr, i - nl) };
                 model.set_row_data(row, CoreInfo {
@@ -1948,15 +1881,12 @@ fn start_monitoring(
             }
         }
 
-        // Пакетная температура и потребление — через бэкенд вендора
-        let (pkg, watts) = backend.map(|b| b.read_telemetry(d, &st)).unwrap_or((None, None));
         let pkg_c = pkg.unwrap_or(0.0).round() as i32;
         let watts = watts.unwrap_or(-1.0);
         // Троттлинг прямо сейчас (IA32_THERM_STATUS 0x19C, SDM табл. 2-47):
         // бит 0 — Thermal Status (перегрев), бит 2 — PROCHOT/FORCEPR#
         // (внешний зажим — те самые «китайские» 80 % частоты)
         if !ui.get_is_amd() {
-            let therm = msr::on_cpu(0, || d.read_msr(msr::MSR_IA32_THERM_STATUS)).unwrap_or(0);
             let hot = therm & 1 != 0;
             let prochot = therm & (1 << 2) != 0;
             if (hot || prochot) && !throttle_active.get() {
@@ -1974,7 +1904,6 @@ fn start_monitoring(
                 throttle_active.set(false);
             }
         }
-        drop(guard);
         {
             ui.set_temperature(pkg_c);
             // Цвет трея: тревога (драйвер/перегрев) → цвет активного профиля
@@ -2356,7 +2285,10 @@ mod profile_tests {
     #[ignore = "запрос GitHub Releases по сети"]
     fn latest_release() {
         let r = updater::latest().unwrap().unwrap();
-        assert!(r.exe_url.unwrap().ends_with("/RustyThrottle.exe"));
+        let url=r.exe_url.unwrap();
+        assert!(url.ends_with("/RustyThrottle.exe"));
+        let bytes=updater::https_get(&url, |_,_|{}).unwrap();
+        updater::verify(&bytes,&r.digest.unwrap()).unwrap();
         println!("GitHub v{}", r.version);
     }
 
