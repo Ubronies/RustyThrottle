@@ -845,6 +845,14 @@ static TRAY_HANDLE: OnceLock<tray::TrayHandle> = OnceLock::new();
 /// Полный выход: снять power-кап, убрать иконку трея, убить процесс.
 /// quit_event_loop не гарантирует смерть процесса — даёт дубли в трее.
 fn exit_app() {
+    // Предохранитель: жалоба 18.12 — старая копия зависла намертво на пути к
+    // выходу (поток застрял в драйвере, даже TerminateProcess не взял).
+    // Через 8 с процесс умирает принудительно, что бы ни зависло: восстановление
+    // питания и трей занимают доли секунды, зомби-окна больше не остаются.
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_secs(8));
+        std::process::exit(1);
+    });
     power::reset_on_exit();
     if let Some(h) = TRAY_HANDLE.get() {
         h.quit();
@@ -969,59 +977,70 @@ fn update_install(ui: &MainWindow) {
                     ui.set_update_state(0);
                     ui.set_update_status(SharedString::from(""));
                     ui.set_update_message(SharedString::from(""));
-                    // Способ рестарта: повышенный процесс спавнит наследником —
-                    // токен и сессия сохраняются (задача с HighestAvailable
-                    // обычному юзеру повышения не даёт, и exe с
-                    // requireAdministrator в его сессии не стартует).
-                    // Неповышенный апдейтер — через задачу планировщика, с
-                    // ПРОВЕРКОЙ кода выхода (spawn ловил только старт schtasks,
-                    // а не результат — программа умирала «в никуда»).
-                    let launched = if is_elevated() {
-                        std::process::Command::new(&exe)
-                            .args(["--minimized", "--after-update"])
-                            .spawn()
-                            .map(|_| ())
-                            .map_err(|e| e.to_string())
-                    } else {
-                        use std::os::windows::process::CommandExt;
-                        std::process::Command::new("schtasks")
-                            .args(["/Run", "/TN", "RustyThrottle"])
-                            .creation_flags(0x08000000) // CREATE_NO_WINDOW
-                            .output()
-                            .map_err(|e| e.to_string())
-                            .and_then(|o| {
-                                if o.status.success() {
-                                    Ok(())
-                                } else {
-                                    Err(format!(
-                                        "schtasks /Run вернул код {} — задача может быть выключена или недоступна",
-                                        o.status.code().unwrap_or(-1)
-                                    ))
-                                }
-                            })
-                    };
-                    match launched {
-                        Ok(_) => {
-                            autostart::diag_log(&format!(
-                                "update: новая копия поднята ({})",
-                                if is_elevated() { "прямой спавн" } else { "задача \\RustyThrottle" }
-                            ));
-                            // мьютекс отпускаем ТОЛЬКО после подтверждённого
-                            // запуска — при неудаче остаёмся живым экземпляром
-                            release_instance_mutex();
-                            exit_app();
+                    // Хвост обновления (запуск новой копии + выход) уходит в ФОН:
+                    // жалоба 18.12 — старая копия зависала намертво на пути к
+                    // выходу (поток застрял в драйвере, TerminateProcess не брал).
+                    // UI-поток возвращается в цикл событий сразу; предохранитель
+                    // в exit_app добивает процесс, если что-то на пути зависло.
+                    let weak_bg = weak.clone();
+                    std::thread::spawn(move || {
+                        // Способ рестарта: повышенный процесс спавнит наследником —
+                        // токен и сессия сохраняются (задача с HighestAvailable
+                        // обычному юзеру повышения не даёт, и exe с
+                        // requireAdministrator в его сессии не стартует).
+                        // Неповышенный апдейтер — через задачу планировщика, с
+                        // ПРОВЕРКОЙ кода выхода (spawn ловил только старт schtasks,
+                        // а не результат — программа умирала «в никуда»).
+                        let launched = if is_elevated() {
+                            std::process::Command::new(&exe)
+                                .args(["--minimized", "--after-update"])
+                                .spawn()
+                                .map(|_| ())
+                                .map_err(|e| e.to_string())
+                        } else {
+                            use std::os::windows::process::CommandExt;
+                            std::process::Command::new("schtasks")
+                                .args(["/Run", "/TN", "RustyThrottle"])
+                                .creation_flags(0x08000000) // CREATE_NO_WINDOW
+                                .output()
+                                .map_err(|e| e.to_string())
+                                .and_then(|o| {
+                                    if o.status.success() {
+                                        Ok(())
+                                    } else {
+                                        Err(format!(
+                                            "schtasks /Run вернул код {} — задача может быть выключена или недоступна",
+                                            o.status.code().unwrap_or(-1)
+                                        ))
+                                    }
+                                })
+                        };
+                        match launched {
+                            Ok(_) => {
+                                autostart::diag_log(&format!(
+                                    "update: новая копия поднята ({})",
+                                    if is_elevated() { "прямой спавн" } else { "задача \\RustyThrottle" }
+                                ));
+                                // мьютекс отпускаем ТОЛЬКО после подтверждённого
+                                // запуска — при неудаче остаёмся живым экземпляром
+                                release_instance_mutex();
+                                exit_app();
+                            }
+                            Err(e) => {
+                                autostart::diag_log(&format!(
+                                    "update: рестарт не удался, остаюсь в старой копии: {e}"
+                                ));
+                                let _ = slint::invoke_from_event_loop(move || {
+                                    let Some(ui) = weak_bg.upgrade() else { return };
+                                    ui.set_update_state(3);
+                                    let msg = format!("Не удалось запустить обновлённую версию: {e}");
+                                    ui.set_update_text(msg.clone().into());
+                                    ui.set_update_status(SharedString::from("error"));
+                                    ui.set_update_message(SharedString::from(msg));
+                                });
+                            }
                         }
-                        Err(e) => {
-                            autostart::diag_log(&format!("update: рестарт не удался, остаюсь в старой копии: {e}"));
-                            ui.set_update_state(3);
-                            let msg = format!("Не удалось запустить обновлённую версию: {e}");
-                            ui.set_update_text(msg.clone().into());
-                            ui.set_update_status(SharedString::from("error"));
-                            ui.set_update_message(SharedString::from(msg));
-                            UPDATE_BUSY.store(false, Ordering::Relaxed);
-                            return;
-                        }
-                    }
+                    });
                 }
                 Err(e) => {
                     ui.set_update_state(3);
