@@ -410,16 +410,16 @@ impl Engine {
             i.hwp = hwp.is_some();
             i.epp_current = hwp.map(msr::hwp_epp).unwrap_or(0);
             *st.hwp_stock.lock().unwrap() = hwp;
-            if let Ok(cur) = msr::on_cpu(0, || {
-                let cur = msr::oc_read_offset(d, msr::OC_DOMAIN_CORE)?;
-                msr::oc_write_offset(d, msr::OC_DOMAIN_CORE, cur)?;
+            if let Ok(cur) = msr::on_cpu(0, || -> Result<i32, String> {
+                let cur = msr::oc_read_offset(&d, msr::OC_DOMAIN_CORE)?;
+                msr::oc_write_offset(&d, msr::OC_DOMAIN_CORE, cur)?;
                 Ok(cur)
             }) {
                 i.fivr = true;
                 i.voltage_current = cur;
                 st.fivr_unlocked.store(true, Ordering::Relaxed);
             }
-            if msr::on_cpu(0, || {
+            if msr::on_cpu(0, || -> Result<bool, String> {
                 let cur = d.read_msr(msr::MSR_POWER_CTL)?;
                 d.write_msr(msr::MSR_POWER_CTL, cur)?;
                 Ok(d.read_msr(msr::MSR_POWER_CTL)? == cur)
