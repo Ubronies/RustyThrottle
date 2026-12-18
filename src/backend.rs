@@ -50,10 +50,7 @@ pub trait CpuBackend: Send + Sync {
     fn apply(&self, d: &Driver, s: &Settings, st: &AppState, log: &mut dyn FnMut(String));
     /// Строки диагностики для selftest (только чтение).
     fn selftest_info(&self, d: &Driver) -> Vec<String>;
-    /// AMD-специфика (STAPM-лимит и пр.), None на Intel.
-    fn as_amd(&self) -> Option<&AmdBackend> {
-        None
-    }
+
 }
 
 // --- IntelBackend -------------------------------------------------------------
@@ -500,9 +497,7 @@ impl CpuBackend for AmdBackend {
         self.read_pm(d)
     }
 
-    fn as_amd(&self) -> Option<&AmdBackend> {
-        Some(self)
-    }
+
 
     fn core_temps(&self, _: &Driver, _: usize, _: u32) -> Vec<u32> {
         Vec::new()

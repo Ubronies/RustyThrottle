@@ -7,7 +7,7 @@ use std::path::PathBuf;
 fn main() {
     slint_build::compile("ui/app.slint").unwrap();
 
-    // UAC: requireAdministrator — драйвер MSR требует прав администратора
+    // Интерфейс работает в профиле пользователя. Повышение только для установки службы.
     let manifest = manifest_dir().join("app.manifest");
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
 
@@ -38,7 +38,7 @@ fn main() {
         ),
     )
     .unwrap();
-    // Манифест обязателен (без него exe стартует без UAC и не получит права на MSR)
+    // Манифест обязателен для предсказуемого режима запуска.
     embed_resource::compile(&rc, embed_resource::NONE).manifest_required().unwrap();
 
     // Цветные варианты для трея: подложку убираем, акценты перекрашиваем

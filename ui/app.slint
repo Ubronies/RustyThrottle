@@ -865,13 +865,15 @@ component AboutDialogView inherits Rectangle {
                     border-color: #38BDF8;
 
                     upd-touch := TouchArea {
-                        enabled: root.update-status != "checking";
+                        enabled: root.update-status != "checking" && root.update-status != "downloading";
                         clicked => { root.check-updates(); }
                         mouse-cursor: pointer;
                     }
 
                     Text {
-                        text: root.update-status == "checking" ? "Проверка GitHub..." : "Проверить обновления";
+                        text: root.update-status == "available" ? "Обновить"
+                            : root.update-status == "downloading" ? "Обновление…"
+                            : root.update-status == "checking" ? "Проверка GitHub…" : "Проверить обновления";
                         color: upd-touch.has-hover ? #0F172A : #F8FAFC;
                         font-size: 12.5px;
                         font-weight: 700;
@@ -1443,7 +1445,7 @@ export component MainWindow inherits Window {
                 HorizontalLayout {
                     alignment: space-between;
                     Text {
-                        text: "Запускать вместе с Windows (с правами админа)";
+                        text: "Запускать при входе в Windows";
                         color: Theme.fg-mid;
                         font-size: 12px;
                     }

@@ -28,6 +28,14 @@ static AMD_BOOST_OFF: AtomicBool = AtomicBool::new(false);
 static ORIG_FREQ: std::sync::Mutex<Option<(u32, u32)>> = std::sync::Mutex::new(None);
 static ORIG_BOOST: std::sync::Mutex<Option<(u32, u32)>> = std::sync::Mutex::new(None);
 
+/// После завершения клиентской сессии служба продолжает обслуживать входы.
+pub fn reset_session() {
+    reset_on_exit();
+    USED.store(false, Ordering::Relaxed);
+    EXITING.store(false, Ordering::Relaxed);
+    force_next();
+}
+
 pub fn reset_on_exit() {
     let _guard = POLICY_LOCK.lock().unwrap();
     EXITING.store(true, Ordering::Relaxed);

@@ -5,7 +5,7 @@
 //! разрешает MSR по белым спискам (см. PawnIO.Modules/IntelMSR.p).
 //!
 //! Установка: официальный подписанный PawnIO_setup.exe вшит в exe и при первом
-//! запуске извлекается в %ProgramData%\RustyThrottle\PawnIO\ и стартует тихо
+//! запуске извлекается в %ProgramFiles%\RustyThrottle Service\ и стартует тихо
 //! (`-install -silent`). Ставится один раз на систему, повторные запуски
 //! переиспользуют установленный драйвер; выгрузки при выходе нет (драйвер общий).
 
@@ -82,6 +82,17 @@ fn install_lock() -> InstallGuard {
 unsafe impl Send for Driver {}
 
 impl Driver {
+    /// Рабочий режим службы никогда не запускает инсталляторы.
+    pub fn open_existing(vendor: Vendor) -> Result<Self, String> {
+        let driver = Self { handle: open_device()? };
+        let module = match vendor {
+            Vendor::Intel => MODULE_BYTES_INTEL,
+            Vendor::Amd => MODULE_BYTES_AMD,
+        };
+        load_module(driver.handle, module, vendor)?;
+        Ok(driver)
+    }
+
     pub fn open(vendor: Vendor) -> Result<Driver, String> {
         // Ретраи: служба/devnode поднимаются дольше 3 с на медленных машинах
         // (Defender сканирует свежий установщик). Гонку первой установки двух
@@ -97,6 +108,7 @@ impl Driver {
                 }
                 Err(e) => {
                     if attempt == 0 {
+                        if std::env::args().nth(1).as_deref() != Some("--setup-service") { return Err(e); }
                         first_err = e;
                         let _install_guard = install_lock();
                         install_pawnio()?;
@@ -253,16 +265,11 @@ fn install_pawnio() -> Result<(), String> {
     Ok(())
 }
 
-/// Установщик кладём в %ProgramData%\RustyThrottle\PawnIO: exe может запускаться
-/// с NAS/UNC, а установщику нужен локальный путь. Перезаписываем при смене размера.
+/// Инсталлятор только из вшитых байтов в защищённом каталоге Program Files.
+/// Старая папка ProgramData доступна на запись обычным пользователям.
 fn ensure_setup_file() -> Result<PathBuf, String> {
-    let base = std::env::var("ProgramData").unwrap_or_else(|_| ".".into());
-    let dir = PathBuf::from(base).join("RustyThrottle").join("PawnIO");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("создание {}: {e}", dir.display()))?;
+    let dir = super::service::protected_dir()?;
     let p = dir.join("PawnIO_setup.exe");
-    let needs_write = std::fs::metadata(&p).map(|m| m.len() != SETUP_BYTES.len() as u64).unwrap_or(true);
-    if needs_write {
-        std::fs::write(&p, SETUP_BYTES).map_err(|e| format!("запись {}: {e}", p.display()))?;
-    }
+    std::fs::write(&p, SETUP_BYTES).map_err(|e| e.to_string())?;
     Ok(p)
 }
