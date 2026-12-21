@@ -388,6 +388,12 @@ fn curve_arg(steps: i16) -> u32 {
     }
 }
 
+/// `force` — новый профиль, сон или смена питания; между ними повторяем только то, что сорвалось:
+/// иначе после «процессор занят» в нём осталась бы прежняя кривая.
+fn curve_due(force: bool, last: Option<&str>) -> bool {
+    force || last.is_some_and(|e| e != REFUSED)
+}
+
 pub const REFUSED: &str = "этот процессор не принимает Curve Optimizer";
 
 impl Hardware for Amd {
@@ -414,8 +420,7 @@ impl Hardware for Amd {
 
     fn write(&mut self, l: &Limits, force: bool) -> Vec<String> {
         let mut errors = self.write_limits(l, force);
-        // force — новый профиль, сон или смена питания; между ними повторять нечего
-        if force {
+        if curve_due(force, self.curve_error.as_deref()) {
             self.curve_error = self.write_curve(l.curve.unwrap_or(0), true).err();
         }
         errors.extend(self.curve_error.iter().map(|e| format!("Curve Optimizer: {e}")));
@@ -453,6 +458,15 @@ impl Hardware for Amd {
 
     fn undervolted(&self) -> bool {
         self.curve.is_some()
+    }
+
+    /// Просим самый маленький шаг и сразу возвращаем заводское.
+    fn refuses_curve(&mut self) -> bool {
+        if self.write_curve(-1, true) == Err(REFUSED.into()) {
+            return true;
+        }
+        self.curve_error = self.write_curve(0, true).err();
+        false
     }
 
     fn details(&mut self) -> Vec<String> {
@@ -706,6 +720,13 @@ mod tests {
         assert_eq!(why(34.6, 36.0, 70.0), (Reason::Long, Some(35.0)));
         assert_eq!(why(30.0, 44.5, 70.0), (Reason::Peak, Some(45.0)));
         assert_eq!(why(34.6, 44.5, 84.0), (Reason::Temp, Some(85.0)));
+    }
+
+    #[test]
+    fn failed_curve_is_written_again_but_refused_is_not() {
+        assert!(curve_due(true, None) && !curve_due(false, None));
+        assert!(curve_due(false, Some("процессор занят, попробую ещё")));
+        assert!(!curve_due(false, Some(REFUSED)));
     }
 
     #[test]

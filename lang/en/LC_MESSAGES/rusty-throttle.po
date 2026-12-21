@@ -118,9 +118,6 @@ msgstr "Autostart did not change: {}"
 msgid "Автоматическая смена профиля"
 msgstr "Automatic profile switching"
 
-msgid "Автопрофили"
-msgstr "Auto profiles"
-
 msgid "Баланс"
 msgstr "Balanced"
 
@@ -232,8 +229,8 @@ msgstr "Program and measurement logs"
 msgid "Загрузка"
 msgstr "Load"
 
-msgid "Загрузка и частота каждого ядра, графики, тест скорости"
-msgstr "Load and frequency of every core, charts, speed test"
+msgid "Загрузка и частота каждого ядра, что сдерживает процессор"
+msgstr "Load and frequency of every core, what holds the CPU back"
 
 msgid "Закройте игры и тяжёлые программы, а ноутбук подключите к зарядке. Вентилятор будет шуметь, это нормально."
 msgstr "Close games and heavy programs, and plug in the laptop. The fan will be loud, that is normal."
@@ -330,6 +327,9 @@ msgstr "Motherboard"
 
 msgid "Меньше напряжения при той же частоте: меньше нагрева"
 msgstr "Less voltage at the same frequency means less heat"
+
+msgid "Минута нагрузки: какой профиль быстрее и какой холоднее"
+msgstr "A minute of load: which profile is faster and which is cooler"
 
 msgid "Мощность"
 msgstr "Power"
@@ -517,9 +517,6 @@ msgstr "Task Scheduler answered with code {}"
 msgid "Подбирать мощность под температуру"
 msgstr "Adjust power to hold a temperature"
 
-msgid "Подбор"
-msgstr "Tuning"
-
 msgid "Подбор остановлен, профили прежние."
 msgstr "Tuning stopped, the profiles have not changed."
 
@@ -691,9 +688,6 @@ msgstr "Minimize to tray"
 msgid "Сворачивать в трей при закрытии окна"
 msgstr "Minimize to tray when the window is closed"
 
-msgid "Сейчас"
-msgstr "Now"
-
 msgid "Сейчас действует заводской лимит кратковременного пика."
 msgstr "The factory short peak limit is in effect."
 
@@ -808,11 +802,14 @@ msgstr "Temperature"
 msgid "Температура вместо значка в трее"
 msgstr "Temperature instead of the tray icon"
 
-msgid "Тест"
-msgstr "Test"
+msgid "Температура, мощность и частота за 10 минут, запись для Excel"
+msgstr "Temperature, power and frequency for 10 minutes, recording for Excel"
 
 msgid "Тест на минуту загружает все ядра и записывает скорость, температуру и мощность. Запустите его на одном профиле, потом на другом и сравните."
 msgstr "The test loads all cores for a minute and records speed, temperature and power. Run it with one profile, then with another, and compare."
+
+msgid "Тест скорости"
+msgstr "Speed test"
 
 msgid "Тихий"
 msgstr "Quiet"
@@ -835,8 +832,8 @@ msgstr "The PawnIO installer did not start: {}"
 msgid "Файл настроек был испорчен. Профили созданы заново, прежний файл лежит рядом."
 msgstr "The settings file was damaged. Profiles were created again, the old file is next to it."
 
-msgid "Функция новая и проверена не на всех Ryzen. AMD открыла Curve Optimizer только на части моделей, на остальных процессор откажется или значение ничего не изменит."
-msgstr "This feature is new and has not been tested on every Ryzen. AMD opened Curve Optimizer only on some models. On the others the CPU will refuse, or the value will change nothing."
+msgid "Функция новая и проверена не на всех Ryzen. Бывает, что процессор принимает значение, а нагрев под тестом не меняется: значит, на этой модели оно не действует."
+msgstr "This feature is new and has not been tested on every Ryzen. Sometimes the CPU accepts the value but the heat under the test does not change: then it does nothing on this model."
 
 msgid "Характер работы"
 msgstr "Responsiveness"
@@ -856,11 +853,14 @@ msgstr "Step {} of {}: trying {} W. No more than {}:{} left."
 msgid "Это несколько секунд, потом можно выйти."
 msgstr "This takes a few seconds, then you can quit."
 
+msgid "Этот процессор его не принимает"
+msgstr "This CPU does not accept it"
+
 msgid "Этот процессор не принимает Curve Optimizer: AMD закрыла его на вашей модели. Напряжение осталось заводским."
 msgstr "This CPU does not accept Curve Optimizer: AMD locked it on your model. The voltage stays factory."
 
-msgid "Ядра и графики"
-msgstr "Cores and charts"
+msgid "Ядра"
+msgstr "Cores"
 
 msgid "Ядро"
 msgstr "Core"

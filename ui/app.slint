@@ -210,20 +210,19 @@ component MainPage inherits PageLayout {
         spacing: 12px;
         HalfOption { text: @tr("Запускать с Windows"); on: App.autostart; toggled => { App.toggle("autostart"); } }
         HalfOption { text: @tr("Сворачивать в трей"); on: App.close-to-tray; toggled => { App.toggle("close-to-tray"); } }
-    }
-    HorizontalLayout {
-        spacing: 12px;
-        Button { text: @tr("Ядра и графики"); bold: false; horizontal-stretch: 1; preferred-width: 0; clicked => { App.open(Page.cores); } }
-        Button { text: @tr("Автопрофили"); bold: false; horizontal-stretch: 1; preferred-width: 0; clicked => { App.open(Page.rules); } }
-        if App.has-voltage: Button { text: @tr("Напряжение"); bold: false; horizontal-stretch: 1; preferred-width: 0; enabled: App.holds; clicked => { App.open(Page.voltage); } }
-        Button {
-            text: App.update-state == 3 ? @tr("Обновить") : @tr("Настройки");
-            bold: App.update-state == 3;
+        // вышла новая версия — шестерёнка синяя и ведёт сразу к обновлению
+        settings := Button {
+            label: self.primary ? @tr("Обновить") : @tr("Настройки");
             primary: App.update-state == 3;
             fill: Theme.blue;
-            horizontal-stretch: 1;
-            preferred-width: 0;
-            clicked => { App.open(Page.program); }
+            width: 44px;
+            height: 44px;
+            border-radius: 12px;
+            clicked => {
+                if self.primary { App.part = 2; }
+                App.open(Page.program);
+            }
+            Gear { width: 20px; height: 20px; ink: settings.primary ? Theme.bg : settings.hovered ? Theme.fg : Theme.mid; }
         }
     }
 }
@@ -255,7 +254,7 @@ component ProfilePage inherits PageLayout {
         go-back => { App.open(Page.main); }
     }
     Card {
-        height: 64px;
+        height: 56px;
         HorizontalLayout {
             padding-left: 20px;
             padding-right: 20px;
@@ -368,7 +367,7 @@ component ProfilePage inherits PageLayout {
         }
     }
     Card {
-        height: 108px;
+        height: 100px;
         VerticalLayout {
             padding-left: 20px;
             padding-right: 20px;
@@ -403,13 +402,14 @@ component ProfilePage inherits PageLayout {
 // Напряжение: у Intel в милливольтах, у Ryzen в шагах Curve Optimizer
 component VoltagePage inherits PageLayout {
     private property <int> now: App.amd ? App.curve : App.voltage;
+    private property <bool> locked: App.amd && App.curve-refused;
     function put(v: int) {
         if App.amd { App.curve-edit(v); } else { App.voltage-edit(v); }
     }
     Header {
         title: App.amd ? @tr("Curve Optimizer (альфа)") : @tr("Напряжение");
         sub: @tr("Для профиля «{}»", App.live.name);
-        go-back => { App.open(App.home); }
+        go-back => { App.open(Page.program); }
     }
     Card {
         VerticalLayout {
@@ -422,19 +422,21 @@ component VoltagePage inherits PageLayout {
                 value-text: root.now == 0 ? @tr("заводское") : App.amd ? "−" + root.now : @tr("−{} мВ", root.now);
                 value: root.now;
                 maximum: App.amd ? App.curve-max : 150;
+                enabled: !root.locked;
                 ink: Theme.accent(App.accent);
                 moved(v) => { root.put(v); }
             }
         }
     }
-    Note {
+    if root.locked: Note { text: @tr("Этот процессор не принимает Curve Optimizer: AMD закрыла его на вашей модели. Напряжение осталось заводским."); color: Theme.warn; }
+    if !root.locked: Note {
         text: App.amd ? @tr("Опускайте по 5 шагов и каждый раз запускайте тест. Компьютер может зависнуть, поэтому сначала сохраните документы. Если это случится, программа при следующем запуске сама вернёт заводское.")
             : @tr("Снижайте по 10 мВ и каждый раз запускайте тест: при слишком низком напряжении компьютер зависает. Если это случится, программа при следующем запуске сама вернёт заводское.");
     }
-    if App.amd: Note { text: @tr("Функция новая и проверена не на всех Ryzen. AMD открыла Curve Optimizer только на части моделей, на остальных процессор откажется или значение ничего не изменит."); }
-    TestProgress { }
+    if App.amd && !root.locked: Note { text: @tr("Функция новая и проверена не на всех Ryzen. Бывает, что процессор принимает значение, а нагрев под тестом не меняется: значит, на этой модели оно не действует."); }
+    if !root.locked: TestProgress { }
     Rectangle { vertical-stretch: 1; }
-    HorizontalLayout {
+    if !root.locked: HorizontalLayout {
         spacing: 12px;
         Button { text: @tr("Сбросить"); horizontal-stretch: 1; preferred-width: 0; enabled: root.now != 0; clicked => { root.put(0); } }
         Button {
@@ -451,7 +453,7 @@ component VoltagePage inherits PageLayout {
 component RulesPage inherits PageLayout {
     Header {
         title: @tr("Автоматическая смена профиля");
-        go-back => { App.open(App.home); }
+        go-back => { App.open(Page.program); }
     }
     Card {
         VerticalLayout {
@@ -689,10 +691,28 @@ component Tools inherits VerticalLayout {
             }
             Line { }
             ToolRow {
-                text: @tr("Ядра и графики");
-                hint: @tr("Загрузка и частота каждого ядра, графики, тест скорости");
+                text: @tr("Тест скорости");
+                hint: @tr("Минута нагрузки: какой профиль быстрее и какой холоднее");
+                clicked => {
+                    App.tab = 2;
+                    App.open(Page.cores);
+                }
+            }
+            Line { }
+            ToolRow {
+                text: @tr("Ядра");
+                hint: @tr("Загрузка и частота каждого ядра, что сдерживает процессор");
                 clicked => {
                     App.tab = 0;
+                    App.open(Page.cores);
+                }
+            }
+            Line { }
+            ToolRow {
+                text: @tr("Графики");
+                hint: @tr("Температура, мощность и частота за 10 минут, запись для Excel");
+                clicked => {
+                    App.tab = 1;
                     App.open(Page.cores);
                 }
             }
@@ -701,7 +721,7 @@ component Tools inherits VerticalLayout {
             if App.has-voltage || App.curve-max > 0: Line { }
             if App.has-voltage || App.curve-max > 0: ToolRow {
                 text: App.amd ? @tr("Curve Optimizer (альфа)") : @tr("Напряжение");
-                hint: App.holds ? @tr("Меньше напряжения при той же частоте: меньше нагрева") : @tr("Сначала выберите профиль на главной странице");
+                hint: App.amd && App.curve-refused ? @tr("Этот процессор его не принимает") : App.holds ? @tr("Меньше напряжения при той же частоте: меньше нагрева") : @tr("Сначала выберите профиль на главной странице");
                 help: App.amd ? App.curve-help : App.voltage-help;
                 enabled: App.holds;
                 clicked => { App.open(Page.voltage); }
@@ -892,7 +912,7 @@ export component MainWindow inherits Window {
         height: App.height;
         key-pressed(e) => {
             if e.text == Key.Escape && App.page != Page.main && App.page != Page.update {
-                App.open(App.page == Page.apps ? Page.rules : App.page == Page.program ? Page.main : App.home);
+                App.open(App.page == Page.apps ? Page.rules : App.page == Page.program || App.page == Page.profile ? Page.main : Page.program);
                 return accept;
             }
             reject

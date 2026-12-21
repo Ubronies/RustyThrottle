@@ -319,19 +319,22 @@ export component Slider inherits Rectangle {
     in property <int> minimum;
     in property <int> maximum: 100;
     in property <color> ink: Theme.ok;
+    in property <bool> enabled: true;
     callback moved(int);
+    private property <color> paint: root.enabled ? root.ink : Theme.muted;
     private property <int> span: max(1, root.maximum - root.minimum);
     pure function at(v: float) -> length {
         track.width * clamp((v - root.minimum) / root.span, 0, 1)
     }
     function set(v: int) {
-        if v != root.value && v >= root.minimum && v <= root.maximum {
+        if root.enabled && v != root.value && v >= root.minimum && v <= root.maximum {
             root.moved(v);
         }
     }
     height: 76px;
     accessible-role: slider;
     accessible-label: root.text;
+    accessible-enabled: root.enabled;
     accessible-description: root.hint;
     accessible-value: root.value;
     accessible-value-minimum: root.minimum;
@@ -355,7 +358,7 @@ export component Slider inherits Rectangle {
         text: root.value-text;
         font-size: 15px;
         font-weight: 600;
-        color: root.ink;
+        color: root.paint;
     }
     track := Rectangle {
         y: 57px;
@@ -366,7 +369,7 @@ export component Slider inherits Rectangle {
             x: 0;
             width: root.at(root.value);
             border-radius: 2px;
-            background: root.ink;
+            background: root.paint;
         }
     }
     Rectangle {
@@ -376,8 +379,8 @@ export component Slider inherits Rectangle {
         height: 18px;
         border-radius: 9px;
         border-width: t.pressed ? 5px : 4px;
-        border-color: Theme.fg;
-        background: root.ink;
+        border-color: root.enabled ? Theme.fg : Theme.track;
+        background: root.paint;
         if f.has-focus: Rectangle {
             x: -4px;
             y: -4px;
@@ -389,6 +392,7 @@ export component Slider inherits Rectangle {
         }
     }
     f := FocusScope {
+        enabled: root.enabled;
         focus-on-click: false;
         key-pressed(e) => {
             if e.text == Key.LeftArrow || e.text == Key.DownArrow {
@@ -403,11 +407,12 @@ export component Slider inherits Rectangle {
         }
     }
     t := TouchArea {
+        enabled: root.enabled;
         x: -9px;
         y: 46px;
         width: parent.width + 18px;
         height: 28px;
-        mouse-cursor: pointer;
+        mouse-cursor: root.enabled ? pointer : default;
         function follow() {
             root.set(clamp(round(root.minimum + (self.mouse-x - 9px) / track.width * root.span), root.minimum, root.maximum));
         }

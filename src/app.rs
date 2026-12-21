@@ -26,7 +26,7 @@ use crate::tune::{self, Choice, Progress, Tune};
 use crate::{amd, classic, popup, presets, report, setup, win};
 
 /// Высота окна из макета.
-const HEIGHT: f32 = 776.0;
+const HEIGHT: f32 = 720.0;
 
 pub struct App {
     /// Расширенный интерфейс.
@@ -86,6 +86,8 @@ pub struct State {
     pub before: Option<Outcome>,
     pub after: Option<Outcome>,
     pub test_note: String,
+    /// Процессор отказался от Curve Optimizer.
+    no_curve: bool,
     pub tune: Option<Tune>,
     pub tuned: Option<[Choice; 3]>,
     tune_note: String,
@@ -129,6 +131,7 @@ impl State {
             before: None,
             after: None,
             test_note: String::new(),
+            no_curve: false,
             tune: None,
             tuned: None,
             tune_note: String::new(),
@@ -550,9 +553,6 @@ impl App {
     fn open(&self, page: Page) {
         self.flush();
         let g = self.window.global::<Ui>();
-        if matches!(page, Page::Main | Page::Program) {
-            g.set_home(page);
-        }
         match page {
             Page::Profile => {
                 let s = self.state.borrow();
@@ -560,6 +560,12 @@ impl App {
                 if let Some(p) = s.cfg.presets.get(i) {
                     g.set_editing(i as i32);
                     g.set_draft(draft(p, &s.info));
+                }
+            }
+            Page::Voltage => {
+                let s = self.state.borrow();
+                if s.info.curve > 0 && !s.no_curve {
+                    self.engine.send(engine::Cmd::TryCurve);
                 }
             }
             Page::Rules => self.show_rules(),
@@ -984,12 +990,13 @@ impl App {
                 list.retain(|e| !e.ends_with(amd::REFUSED));
                 if list.len() < count {
                     self.change(|p, _| p.curve = None);
-                    self.state.borrow_mut().test_note = "Этот процессор не принимает Curve Optimizer: AMD закрыла его на вашей модели. Напряжение осталось заводским.".into();
+                    self.state.borrow_mut().no_curve = true;
                 }
                 let list: Vec<String> = list.iter().map(|e| t(e)).collect();
                 self.state.borrow_mut().notice =
                     (!list.is_empty()).then(|| (list.join(". "), true));
             }
+            Event::NoCurve => self.state.borrow_mut().no_curve = true,
             Event::Sample(x) => self.on_sample(x),
         }
         self.refresh_tray();
@@ -1112,6 +1119,10 @@ impl App {
             };
         }
         self.after_switch();
+        // новые ватты видны на карточках профилей
+        if yes {
+            self.open(Page::Main);
+        }
     }
 
     // --- Отчёт об ошибке ---
@@ -1680,6 +1691,7 @@ pub fn fill(g: &Ui, s: &State) {
     g.set_has_temp(i.temp);
     g.set_has_voltage(i.voltage);
     g.set_curve_max(i.curve.into());
+    g.set_curve_refused(s.no_curve);
     g.set_has_core_temps(i.core_temps);
     g.set_pl_min(i.pl_min as i32);
     g.set_pl_max(i.pl_max as i32);
@@ -2177,6 +2189,10 @@ pub mod tests {
             fill(&g, &s);
             shot(name);
         }
+        s.no_curve = true;
+        g.set_page(Page::Voltage);
+        fill(&g, &s);
+        shot("curve-refused");
         s.tuned = None;
         s.tune_note = "Шаг 3 из 6: пробую 33 Вт. Осталось не больше 1:47.".into();
         g.set_tab(3);

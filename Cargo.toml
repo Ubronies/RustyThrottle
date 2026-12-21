@@ -1,6 +1,6 @@
 [package]
 name = "rusty-throttle"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 description = "Русский аналог ThrottleStop: лимиты мощности, температуры и частоты для Intel и AMD Ryzen"
 license = "MIT"

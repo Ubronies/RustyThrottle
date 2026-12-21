@@ -21,11 +21,9 @@ export enum Page { main, profile, cores, voltage, rules, apps, program, update }
 
 export global App {
     in-out property <Page> page: main;
-    // куда ведёт «Назад» со страниц, которые открываются и с главной, и из настроек
-    in property <Page> home: main;
     // вкладка настроек
     in-out property <int> part;
-    in property <length> height: 776px;
+    in property <length> height: 720px;
     in property <string> cpu;
     in property <string> status;
     // 0 спокойно, 1 работает лимит, 2 нагрев, 3 беда, 4 ничего не выбрано
@@ -47,6 +45,8 @@ export global App {
     in property <bool> has-voltage;
     // Curve Optimizer Ryzen: наибольшее число шагов, 0 — его нет
     in property <int> curve-max;
+    // процессор от него отказался
+    in property <bool> curve-refused;
     in property <bool> has-core-temps;
     in property <int> pl-min: 5;
     in property <int> pl-max: 65;
@@ -82,6 +82,7 @@ export global App {
     in property <bool> digits;
     in property <bool> logging;
 
+    // что показывает страница cores: 0 ядра, 1 графики, 2 тест, 3 подбор
     in-out property <int> tab;
     in property <[CoreRow]> cores;
     in property <string> reason;

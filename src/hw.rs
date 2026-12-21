@@ -116,6 +116,10 @@ pub trait Hardware: Send {
     fn undervolted(&self) -> bool {
         false
     }
+    /// Процессор отказался от Curve Optimizer. false — принимает или ответа пока нет.
+    fn refuses_curve(&mut self) -> bool {
+        false
+    }
     /// Для --selftest: подробности словами.
     fn details(&mut self) -> Vec<String>;
 }

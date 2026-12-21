@@ -1,4 +1,4 @@
-import { Ask, Bar, Button, Card, Header, Label, Line, Link, Note, Option, PageLayout, Segments, Theme } from "parts.slint";
+import { Ask, Bar, Button, Card, Header, Label, Line, Link, Note, Option, PageLayout, Theme } from "parts.slint";
 import { App, Page } from "state.slint";
 
 component Cell inherits Label {
@@ -212,16 +212,8 @@ component Tune inherits VerticalLayout {
 
 export component CoresPage inherits PageLayout {
     Header {
-        title: @tr("Ядра и графики");
-        go-back => { App.open(App.home); }
-    }
-    Segments {
-        options: [@tr("Сейчас"), @tr("Графики"), @tr("Тест"), @tr("Подбор")];
-        current: App.tab;
-        picked(i) => {
-            App.tab = i;
-            App.open(Page.cores);
-        }
+        title: App.tab == 0 ? @tr("Ядра") : App.tab == 1 ? @tr("Графики") : App.tab == 2 ? @tr("Тест скорости") : @tr("Подбор профилей под этот компьютер");
+        go-back => { App.open(Page.program); }
     }
     if App.tab == 0: Now { vertical-stretch: 1; }
     if App.tab == 1: Charts { vertical-stretch: 1; }

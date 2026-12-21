@@ -51,7 +51,7 @@ pub fn short(r: Reason, l: &Limit) -> String {
     }
 }
 
-/// Полная фраза для страницы «Ядра и графики».
+/// Полная фраза для страницы «Ядра».
 pub fn full(r: Reason, l: &Limit) -> String {
     let mut text = t(&now(r, l));
     if l.refused {

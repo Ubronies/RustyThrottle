@@ -20,6 +20,8 @@ pub enum Cmd {
     /// Возвращать значения, если их сбросили.
     Keep(bool),
     Watch(Watch),
+    /// Узнать, принимает ли процессор Curve Optimizer. Отказался — придёт `NoCurve`.
+    TryCurve,
     /// Закончить. `restore` — вернуть заводские лимиты; о готовности сообщить в канал.
     Stop {
         restore: bool,
@@ -47,6 +49,8 @@ pub enum Event {
     Sample(Sample),
     /// Что не удалось поставить; пусто — всё снова в порядке.
     Errors(Vec<String>),
+    /// Curve Optimizer на этом процессоре закрыт.
+    NoCurve,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -213,6 +217,18 @@ impl<'a> Worker<'a> {
             }
             Cmd::Keep(on) => wish.keep = on,
             Cmd::Watch(w) => wish.watch = w,
+            Cmd::TryCurve => {
+                // уже снижено — значит, принимает; метка нужна и на один шаг
+                let hw = self.hw.as_mut().filter(|hw| !hw.undervolted());
+                if let Some(hw) = hw.filter(|_| voltage::trying()) {
+                    if hw.refuses_curve() {
+                        (self.emit)(Event::NoCurve);
+                    }
+                    if !hw.undervolted() {
+                        voltage::settled();
+                    }
+                }
+            }
             Cmd::Stop { restore, done } => {
                 if restore {
                     // драйвер отвалился, а лимиты в процессоре остались: последняя попытка вернуть
