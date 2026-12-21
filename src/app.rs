@@ -2251,6 +2251,37 @@ pub mod tests {
         assert!(app.told.borrow().is_empty(), "там сообщение видно и так");
     }
 
+    /// Стоячий кружок похож на зависшую программу.
+    #[test]
+    fn update_circle_turns_while_working() {
+        crate::test_ui::init();
+        let mut s = sample_state();
+        let w = MainWindow::new().unwrap();
+        let g = w.global::<Ui>();
+        let file = std::env::temp_dir().join(format!("rt-circle-{}.ppm", std::process::id()));
+        let shot = || {
+            crate::test_ui::save(file.to_str().unwrap(), 600, HEIGHT as u32);
+            std::fs::read(&file).unwrap()
+        };
+        w.show().unwrap();
+        g.set_page(Page::Update);
+        for (update, turns) in [
+            (Update::Installing { share: 0.4, step: 0 }, true),
+            (Update::Installing { share: 1.0, step: 2 }, true),
+            (Update::Failed("нет связи".into()), false),
+        ] {
+            s.update = update;
+            fill(&g, &s);
+            shot();
+            // полоска доезжает до места, дальше меняется только кружок
+            std::thread::sleep(Duration::from_millis(400));
+            let first = shot();
+            std::thread::sleep(Duration::from_millis(150));
+            assert_eq!(first != shot(), turns);
+        }
+        std::fs::remove_file(file).unwrap();
+    }
+
     #[test]
     fn tuning_stops_without_the_driver() {
         let app = app(true);

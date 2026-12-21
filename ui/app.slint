@@ -788,6 +788,29 @@ component ProgramPage inherits PageLayout {
     if App.part == 2: Program { vertical-stretch: 1; }
 }
 
+// Три четверти круга, оборот за секунду
+component Spinner inherits Rectangle {
+    private property <angle> turn: mod(animation-tick(), 1s) / 1s * 360deg;
+    width: 18px;
+    height: 18px;
+    Path {
+        viewbox-width: 18;
+        viewbox-height: 18;
+        stroke: Theme.blue;
+        stroke-width: 2.4px;
+        stroke-line-cap: round;
+        MoveTo { x: 9 + 7 * cos(root.turn); y: 9 + 7 * sin(root.turn); }
+        ArcTo {
+            x: 9 + 7 * cos(root.turn + 270deg);
+            y: 9 + 7 * sin(root.turn + 270deg);
+            radius-x: 7;
+            radius-y: 7;
+            large-arc: true;
+            sweep: true;
+        }
+    }
+}
+
 component UpdatePage inherits PageLayout {
     Header {
         back: false;
@@ -805,7 +828,8 @@ component UpdatePage inherits PageLayout {
                     spacing: 14px;
                     VerticalLayout {
                         alignment: center;
-                        Path {
+                        if s.state == 1: Spinner { }
+                        if s.state != 1: Path {
                             width: 18px;
                             height: 18px;
                             viewbox-width: 18;
@@ -813,9 +837,8 @@ component UpdatePage inherits PageLayout {
                             stroke-width: 2.4px;
                             stroke-line-cap: round;
                             stroke-line-join: round;
-                            stroke: s.state == 2 ? Theme.ok : s.state == 1 ? Theme.blue : s.state == 3 ? Theme.bad : Theme.track;
-                            commands: s.state == 2 ? "M3 9.5l4 4 8-9" : s.state == 1 ? "M9 2a7 7 0 1 1-7 7"
-                                : s.state == 3 ? "M4 4l10 10M14 4L4 14" : "M9 2a7 7 0 1 1 0 14a7 7 0 1 1 0-14";
+                            stroke: s.state == 2 ? Theme.ok : s.state == 3 ? Theme.bad : Theme.track;
+                            commands: s.state == 2 ? "M3 9.5l4 4 8-9" : s.state == 3 ? "M4 4l10 10M14 4L4 14" : "M9 2a7 7 0 1 1 0 14a7 7 0 1 1 0-14";
                         }
                     }
                     Label {
@@ -828,7 +851,7 @@ component UpdatePage inherits PageLayout {
             }
         }
     }
-    if App.update-state == 4: Bar { share: App.update-share; ink: Theme.blue; }
+    if App.update-state == 4: Bar { share: App.update-share; ink: Theme.blue; animate share { duration: 250ms; } }
     Note {
         text: App.update-state == 5 ? App.update-text
             : @tr("Если новая версия не запустится, вернётся {}. Лимиты процессора всё это время остаются на месте.", App.version);
