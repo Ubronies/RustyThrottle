@@ -106,7 +106,7 @@ pub fn run() {
         return;
     }
     if ordinary && installed && !args.replace {
-        match wake_running() {
+        match wake_running(!args.minimized) {
             Running::Woken => return,
             Running::Hung => args.replace = true,
             Running::No => {}
@@ -245,7 +245,10 @@ pub fn claim(args: &Args) -> Option<Owned> {
         ));
         while WaitForSingleObject(m.0, 200) == WAIT_TIMEOUT {
             // при обновлении прежняя копия ещё выходит — будить её незачем
-            if !args.after_update && !args.replace && wake_running() == Running::Woken {
+            if !args.after_update
+                && !args.replace
+                && wake_running(!args.minimized) == Running::Woken
+            {
                 return None;
             }
             if setup::other_copies()

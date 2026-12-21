@@ -69,8 +69,9 @@ impl PowerPlan {
     }
 }
 
-/// Версии до 0.2.15 помнили прежние значения только в памяти: зависла или завершили — и её потолок
-/// частоты с выключенным бустом остались в схеме. Вернуть можно лишь обычные для Windows.
+/// Версии до 0.2.15 помнили прежние значения только в памяти: перезагрузка — и потолок частоты
+/// оставался в схеме, а буст они «возвращали» в 1. Версия 0.2.15 приняла это за исходное и берегла.
+/// Настоящих прежних значений уже не узнать, поэтому ставим те, с которыми Windows выходит с завода.
 pub fn undo_old_version() -> Result<(), String> {
     undo(&mut Windows)
 }
@@ -84,7 +85,7 @@ fn undo(w: &mut impl Store) -> Result<(), String> {
             w.write(scheme, key, (0, 0))?;
         }
     }
-    if w.read(scheme, BOOST) == Some((0, 0)) {
+    if matches!(w.read(scheme, BOOST), Some((0..=1, 0..=1))) {
         w.write(scheme, BOOST, (BOOST_ON, BOOST_ON))?;
     }
     w.activate(scheme)
@@ -375,6 +376,34 @@ mod tests {
         assert_eq!(p.store.values[&(1, BOOST)], (2, 1));
         assert_eq!(p.store.values[&(1, FREQ_MAX[0])], (2000, 2000));
         p.restore().unwrap();
+    }
+
+    #[test]
+    fn leftovers_of_old_versions_become_windows_defaults() {
+        let mut p = plan("undo");
+        p.store.values.insert((1, FREQ_MAX[0]), (4100, 4100));
+        p.store.values.insert((1, BOOST), (1, 1));
+        undo(&mut p.store).unwrap();
+        assert_eq!(p.store.values[&(1, FREQ_MAX[0])], (0, 0));
+        assert_eq!(p.store.values[&(1, BOOST)], (2, 2));
+        // свой режим буста пользователя не трогаем
+        p.store.values.insert((1, BOOST), (4, 3));
+        undo(&mut p.store).unwrap();
+        assert_eq!(p.store.values[&(1, BOOST)], (4, 3));
+    }
+
+    /// Прежнее значение не записалось на диск — схему не трогаем: вернуть было бы нечего.
+    #[test]
+    fn nothing_changes_without_a_saved_original() {
+        let mut p = plan("nosave");
+        p.file = std::env::temp_dir().join("rt:нельзя").join("plan.json");
+        let w = Wanted {
+            freq_mhz: Some(3000),
+            ..Default::default()
+        };
+        assert!(p.apply(&w).is_err());
+        assert!(p.apply(&w).is_err(), "и со второго раза тоже");
+        assert_eq!(p.store.values[&(1, FREQ_MAX[0])], (0, 0));
     }
 
     #[test]

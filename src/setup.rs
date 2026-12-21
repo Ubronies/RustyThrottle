@@ -200,6 +200,11 @@ pub fn install() -> Result<bool, String> {
     let had_autostart = move_from_old();
     let fresh = win::reg_string(UNINSTALL_KEY, "DisplayVersion").is_none();
     remove_old();
+    if had_autostart.is_some() {
+        if let Err(e) = crate::power::undo_old_version() {
+            log(&format!("схема питания после старой версии: {e}"));
+        }
+    }
     // программа уже на месте: без ярлыка она работает, а новая копия попробует ещё раз
     if let Err(e) = register() {
         log(&format!(
@@ -382,12 +387,6 @@ fn move_from_old() -> Option<bool> {
     let auto = startup || autostart::enabled();
     // старая версия успела изменить регистры: заводские значения узнаем после перезагрузки
     crate::hw::factory_unknown_until_reboot();
-    // служба 0.2.15 вернёт схему питания сама, версии без службы могли не успеть
-    if !service_exists() {
-        if let Err(e) = crate::power::undo_old_version() {
-            log(&format!("схема питания после старой версии: {e}"));
-        }
-    }
     import_config();
     log(&format!("переезд со старой версии, автозапуск: {auto}"));
     Some(auto)

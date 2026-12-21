@@ -226,8 +226,8 @@ pub enum Running {
     Hung,
 }
 
-/// Показать окно уже работающей копии этого сеанса.
-pub fn wake_running() -> Running {
+/// Есть ли в этом сеансе работающая копия; `show` — пусть покажет окно (автозапуску этого не надо).
+pub fn wake_running(show: bool) -> Running {
     // SAFETY: чужое окно может исчезнуть в любой момент — вызовы вернут ошибку
     unsafe {
         let h = FindWindowW(wide(CLASS).as_ptr(), null());
@@ -239,8 +239,10 @@ pub fn wake_running() -> Running {
         if ok == 0 || answer != 1 {
             return Running::Hung;
         }
-        AllowSetForegroundWindow(ASFW_ANY);
-        PostMessageW(h, WM_SHOW, 0, 0);
+        if show {
+            AllowSetForegroundWindow(ASFW_ANY);
+            PostMessageW(h, WM_SHOW, 0, 0);
+        }
         Running::Woken
     }
 }

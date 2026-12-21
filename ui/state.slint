@@ -71,6 +71,10 @@ export global App {
     in property <[AppRow]> apps;
 
     in property <string> version;
+    in property <image> icon;
+    in property <image> small-icon;
+    // шапку и скруглённые углы рисуем сами (Windows 10)
+    in property <bool> own-frame;
     // 0 не проверяли, 1 проверяю, 2 последняя, 3 есть новая, 4 ставится, 5 ошибка
     in property <int> update-state;
     in property <string> update-text;
@@ -101,6 +105,9 @@ export global App {
     callback run-update();
     callback visit(string);
     callback close-notice();
+    callback drag();
+    callback minimize();
+    callback close();
     callback show-main();
     callback quit();
 

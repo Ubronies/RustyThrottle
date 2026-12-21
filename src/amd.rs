@@ -143,26 +143,35 @@ impl Table {
         }
     }
 
-    /// Стоят ли в процессоре нужные пределы.
-    fn holds(&self, want: &Limits) -> bool {
-        let near =
-            |have: f32, want: Option<u32>| want.is_none_or(|w| (have - w as f32).abs() <= 0.6);
-        near(self.stapm.0, want.pl1)
-            && near(self.slow.0, want.pl1)
-            && near(self.fast.0, want.pl2)
-            && near(self.tctl.0, want.temp.map(u32::from))
+    /// Принял ли процессор запись. Выше своего потолка он не пускает: просили 54 Вт и 95°, встало
+    /// 45 и 85. Это тоже «принял», а вот предел выше запрошенного значит, что запись не прошла.
+    fn took(&self, want: &Limits) -> bool {
+        let fits = |have: f32, want: Option<u32>| want.is_none_or(|w| have <= w as f32 + 0.6);
+        fits(self.stapm.0, want.pl1)
+            && fits(self.slow.0, want.pl1)
+            && fits(self.fast.0, want.pl2)
+            && fits(self.tctl.0, want.temp.map(u32::from))
     }
 
-    fn reason(&self) -> Reason {
+    fn same_limits(&self, other: &Self) -> bool {
+        let limits = |t: &Self| [t.stapm.0, t.fast.0, t.slow.0, t.tctl.0];
+        let mut pairs = limits(self).into_iter().zip(limits(other));
+        pairs.all(|(a, b)| (a - b).abs() <= 0.6)
+    }
+
+    /// Во что упёрся процессор и чему этот предел равен.
+    fn reason(&self) -> (Reason, Option<f32>) {
         let full = |(limit, now): (f32, f32)| now >= limit * 0.97;
         if self.tctl.1 >= self.tctl.0 - 1.5 {
-            Reason::Temp
+            (Reason::Temp, Some(self.tctl.0))
         } else if full(self.fast) {
-            Reason::Peak
-        } else if full(self.slow) || full(self.stapm) {
-            Reason::Long
+            (Reason::Peak, Some(self.fast.0))
+        } else if full(self.slow) {
+            (Reason::Long, Some(self.slow.0))
+        } else if full(self.stapm) {
+            (Reason::Long, Some(self.stapm.0))
         } else {
-            Reason::Nothing
+            (Reason::Nothing, None)
         }
     }
 }
@@ -204,8 +213,8 @@ pub struct Amd {
     energy: Option<Energy>,
     factory: Option<Factory>,
     table: Option<Table>,
-    /// Таблица подтверждала записанное: по ней видно, сбросил ли кто-то лимиты.
-    table_tells: bool,
+    /// Что просили и что после этого показала таблица: по ней видно, сбросил ли кто-то лимиты.
+    taken: Option<(Limits, Table)>,
     /// Последняя запись вслепую, когда таблица непонятна.
     blind: Option<(Limits, Instant)>,
 }
@@ -264,7 +273,7 @@ impl Amd {
             tctl_at,
             factory,
             table,
-            table_tells: false,
+            taken: None,
             blind: None,
         })
     }
@@ -310,12 +319,14 @@ impl Hardware for Amd {
             .ok()
             .and_then(decode_tctl);
         let watts = self.energy.as_mut().and_then(Energy::watts);
+        let (reason, cap) = table.map(|t| t.reason()).unwrap_or_default();
         Reading {
             temp: temp.or(table.map(|t| t.tctl.1).filter(|t| (5.0..125.0).contains(t))),
             watts: watts.or(table
                 .map(|t| t.stapm.1)
                 .filter(|w| (0.1..400.0).contains(w))),
-            reason: table.map(|t| t.reason()).unwrap_or_default(),
+            reason,
+            cap,
         }
     }
 
@@ -323,8 +334,8 @@ impl Hardware for Amd {
         // shortcut: вслепую повторяем раз в 10 с; для новой таблицы PM нужно её смещение в tctl_offset
         const BLIND: Duration = Duration::from_secs(10);
         if !force {
-            let still = match self.table {
-                Some(t) if self.table_tells => t.holds(l),
+            let still = match (self.table, self.taken) {
+                (Some(now), Some((was, then))) if was == *l => now.same_limits(&then),
                 _ => self
                     .blind
                     .is_some_and(|(was, at)| was == *l && at.elapsed() < BLIND),
@@ -337,7 +348,7 @@ impl Hardware for Amd {
         self.blind = Some((*l, Instant::now()));
         if errors.is_empty() {
             std::thread::sleep(Duration::from_millis(30));
-            self.table_tells = self.refresh().is_some_and(|t| t.holds(l));
+            self.taken = self.refresh().filter(|t| t.took(l)).map(|t| (*l, t));
         }
         errors
     }
@@ -427,7 +438,12 @@ fn first_table(d: &Driver) -> Result<(u32, Option<usize>, Option<Table>), String
 
 fn read_table(d: &Driver, tctl_at: usize) -> Result<Option<Table>, String> {
     pci(|| {
-        d.call("ioctl_update_pm_table", &[], &mut [])?;
+        // вторую просьбу за одну миллисекунду процессор отклоняет, даже если первая была чужая
+        let update = || d.call("ioctl_update_pm_table", &[], &mut []);
+        update().or_else(|_| {
+            std::thread::sleep(Duration::from_millis(3));
+            update()
+        })?;
         let mut cells = [0u64; 16];
         let n = d.call_some("ioctl_read_pm_table", &[], &mut cells)?;
         Ok(Table::parse(&cells[..n.min(16)], tctl_at))
@@ -586,33 +602,34 @@ mod tests {
         assert!(Table::parse(&[], 0x40).is_none());
     }
 
+    /// Живой 8745HS: просили 54 Вт, 65 Вт и 95°, встало 45, 65 и 85°.
     #[test]
-    fn reasons() {
-        assert_eq!(table(20.0, 22.0, 60.0).reason(), Reason::Nothing);
-        assert_eq!(table(34.6, 36.0, 70.0).reason(), Reason::Long);
-        assert_eq!(table(30.0, 44.5, 70.0).reason(), Reason::Peak);
-        assert_eq!(table(34.6, 44.5, 84.0).reason(), Reason::Temp);
+    fn a_lower_limit_still_counts_as_taken() {
+        let ask = |pl1, pl2, temp| Limits {
+            pl1: Some(pl1),
+            pl2: Some(pl2),
+            temp: Some(temp),
+            ..Default::default()
+        };
+        let t = table(20.0, 22.0, 60.0);
+        assert!(t.took(&ask(54, 65, 95)) && t.took(&ask(35, 45, 85)));
+        assert!(!t.took(&ask(20, 25, 75)), "запись не прошла");
+        assert!(t.took(&Limits::default()), "ничего не просили");
+        assert!(t.same_limits(&table(30.0, 40.0, 80.0)));
+        let reset = Table {
+            slow: (45.0, 20.0),
+            ..t
+        };
+        assert!(!t.same_limits(&reset), "лимиты кто-то сбросил");
     }
 
     #[test]
-    fn drift_is_noticed() {
-        let t = table(20.0, 22.0, 60.0);
-        let want = Limits {
-            pl1: Some(35),
-            pl2: Some(45),
-            temp: Some(85),
-            ..Default::default()
-        };
-        assert!(t.holds(&want));
-        assert!(!t.holds(&Limits {
-            pl1: Some(20),
-            ..want
-        }));
-        assert!(!t.holds(&Limits {
-            temp: Some(75),
-            ..want
-        }));
-        assert!(t.holds(&Limits::default()));
+    fn reasons() {
+        let why = |slow, fast, temp| table(slow, fast, temp).reason();
+        assert_eq!(why(20.0, 22.0, 60.0), (Reason::Nothing, None));
+        assert_eq!(why(34.6, 36.0, 70.0), (Reason::Long, Some(35.0)));
+        assert_eq!(why(30.0, 44.5, 70.0), (Reason::Peak, Some(45.0)));
+        assert_eq!(why(34.6, 44.5, 84.0), (Reason::Temp, Some(85.0)));
     }
 
     #[test]

@@ -23,13 +23,16 @@ pub fn init() {
     let _ = slint::platform::set_platform(Box::new(Headless));
 }
 
-/// Последнее созданное окно — в картинку PPM.
+/// Последнее созданное окно размером `w`×`h` логических точек — в картинку PPM двойного размера.
 pub fn save(path: &str, w: u32, h: u32) {
+    let (w, h) = (w * 2, h * 2);
     slint::platform::update_timers_and_animations();
     let mut buf = vec![PremultipliedRgbaColor::default(); (w * h) as usize];
     LAST.with(|l| {
         let l = l.borrow();
         let win = l.as_ref().expect("окно не создано");
+        win.dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged { scale_factor: 2.0 });
+        win.set_size(slint::PhysicalSize::new(w, h));
         win.request_redraw();
         win.draw_if_needed(|r| {
             r.render(&mut buf, w as usize);

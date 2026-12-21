@@ -54,6 +54,22 @@ fn attributes(a: WindowAttributes) -> WindowAttributes {
         .with_taskbar_icon(Icon::from_resource(1, Some(PhysicalSize::new(48, 48))).ok())
 }
 
+/// Windows 10 углы окнам не скругляет: шапку и рамку там рисуем сами. Windows 11 справляется без нас.
+pub fn own_frame() -> bool {
+    win::reg_string(
+        r"SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+        "CurrentBuildNumber",
+    )
+    .and_then(|b| b.parse::<u32>().ok())
+    .is_some_and(|b| b < 22000)
+}
+
+/// Тащить окно за нарисованную шапку, как за обычную.
+pub fn drag(w: &slint::Window) {
+    use slint::winit_030::WinitWindowAccessor;
+    let _ = w.with_winit_window(|w| w.drag_window());
+}
+
 fn hwnd(w: &slint::Window) -> isize {
     use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use slint::winit_030::WinitWindowAccessor;

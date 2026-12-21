@@ -10,6 +10,24 @@ pub struct Limit {
     pub pl2: Option<u32>,
     pub temp: Option<u8>,
     pub freq_mhz: Option<u32>,
+    /// Процессор принял меньше, чем просит профиль.
+    pub refused: bool,
+}
+
+impl Limit {
+    /// Назвать настоящий предел `cap` той причины, что действует сейчас.
+    pub fn correct(&mut self, r: Reason, cap: Option<f32>) {
+        let Some(cap) = cap.map(|c| c.round() as u32) else {
+            return;
+        };
+        let asked = match r {
+            Reason::Long => self.pl1.replace(cap),
+            Reason::Peak => self.pl2.replace(cap),
+            Reason::Temp => self.temp.replace(cap as u8).map(u32::from),
+            _ => None,
+        };
+        self.refused = asked.is_some_and(|a| cap < a);
+    }
 }
 
 /// Для плашки наверху окна, до ~20 букв.
@@ -34,6 +52,14 @@ pub fn short(r: Reason, l: &Limit) -> String {
 
 /// Полная фраза для страницы «Ядра и пределы».
 pub fn full(r: Reason, l: &Limit) -> String {
+    let mut text = now(r, l);
+    if l.refused {
+        text += " Выше процессор не пускает.";
+    }
+    text
+}
+
+fn now(r: Reason, l: &Limit) -> String {
     match (r, l) {
         (Reason::Nothing, _) => "Сейчас процессор ничем не ограничен.".into(),
         (Reason::Long, Limit { pl1: Some(w), .. }) => {
@@ -79,12 +105,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn names_the_limit_the_cpu_really_took() {
+        let mut l = Limit {
+            pl1: Some(54),
+            temp: Some(95),
+            ..Default::default()
+        };
+        l.correct(Reason::Temp, Some(85.001));
+        assert_eq!(short(Reason::Temp, &l), "Упёрся в 85 °C");
+        assert!(full(Reason::Temp, &l).contains("не пускает"));
+        l.correct(Reason::Long, Some(54.000004));
+        assert_eq!((l.pl1, l.refused), (Some(54), false));
+    }
+
+    #[test]
     fn phrases_are_complete() {
         let l = Limit {
             pl1: Some(35),
             pl2: Some(45),
             temp: Some(85),
             freq_mhz: Some(3800),
+            refused: false,
         };
         assert_eq!(short(Reason::Long, &l), "Упёрся в 35 Вт");
         assert_eq!(short(Reason::Freq, &l), "Держу 3,8 ГГц");

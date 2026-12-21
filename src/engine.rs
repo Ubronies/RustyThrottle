@@ -121,6 +121,8 @@ struct Worker<'a> {
     failures: u32,
     /// Подряд измерений без единого показания.
     silent: u32,
+    /// Предел, в который процессор упёрся, с его собственных слов.
+    cap: Option<f32>,
     last_tick: Instant,
     on_battery: Option<bool>,
     errors: Vec<String>,
@@ -152,6 +154,7 @@ impl<'a> Worker<'a> {
             retry_at: Instant::now(),
             failures: 0,
             silent: 0,
+            cap: None,
             last_tick: Instant::now(),
             on_battery: crate::rules::on_battery(),
             errors: Vec::new(),
@@ -253,7 +256,8 @@ impl<'a> Worker<'a> {
         }
         let sample = self.measure(wish);
         self.hold_limits(wish, &sample);
-        let limit = self.limit(wish);
+        let mut limit = self.limit(wish);
+        limit.correct(sample.reason, self.cap);
         let reason = with_frequency(sample.reason, sample.mhz, sample.load, limit.freq_mhz);
         (self.emit)(Event::Sample(Sample {
             limit,
@@ -304,9 +308,11 @@ impl<'a> Worker<'a> {
 
     fn measure(&mut self, wish: &Wish) -> Sample {
         let mut s = Sample::default();
+        self.cap = None;
         if let Some(hw) = &mut self.hw {
             let r = hw.read();
             (s.temp, s.watts, s.reason) = (r.temp, r.watts, r.reason);
+            self.cap = r.cap;
             // первое измерение мощности всегда пустое, поэтому судим по температуре
             self.silent = if r.temp.is_none() && r.watts.is_none() {
                 self.silent + 1
@@ -403,6 +409,7 @@ impl<'a> Worker<'a> {
             pl2: l.pl2.filter(|_| online),
             temp: l.temp.filter(|_| online),
             freq_mhz: l.freq_mhz,
+            refused: false,
         }
     }
 }

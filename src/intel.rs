@@ -109,6 +109,12 @@ impl Intel {
         } else {
             tdp
         };
+        // N100 и родня бывают от 6 до 15 Вт: другое число значит, что BIOS назвал не то
+        let tdp = if model() == 0xBE && !(1..=15).contains(&tdp) {
+            6
+        } else {
+            tdp
+        };
         let locked = power.is_none_or(|v| parse_pkg_power_limit(v, unit).2);
         // бит 30: отступ от предельной температуры можно менять (у старых процессоров нельзя)
         let temp = platform >> 30 & 1 == 1 && target.is_some_and(|v| !tcc_locked(v));
@@ -265,6 +271,7 @@ impl Hardware for Intel {
             temp: temp.map(|t| t as f32),
             watts: self.watts(),
             reason: self.reason(),
+            cap: None,
         }
     }
 

@@ -168,6 +168,7 @@ pub fn run(args: Args) {
             return;
         }
     };
+    window.global::<Ui>().set_own_frame(popup::own_frame());
     // остальное — уже внутри цикла окна: он завёлся, значит, новая версия жива и прежнюю можно отпускать
     Timer::single_shot(Duration::ZERO, move || begin(window, args));
     if let Err(e) = slint::run_event_loop_until_quit() {
@@ -365,9 +366,10 @@ impl App {
         let (_, work, scale) = popup::anchor();
         // заголовок окна занимает ещё около 40 точек
         let room = (work.bottom - work.top) as f32 / scale - 40.0;
-        self.window
-            .global::<Ui>()
-            .set_height(HEIGHT.min(room.max(320.0)));
+        let g = self.window.global::<Ui>();
+        g.set_height(HEIGHT.min(room.max(320.0)));
+        g.set_icon(icon(64.0, scale));
+        g.set_small_icon(icon(16.0, scale));
         let first = !self.visible.replace(true);
         self.redraw();
         if let Err(e) = self.window.show() {
@@ -377,6 +379,15 @@ impl App {
         popup::to_front(self.window.window());
         if first {
             self.watch();
+        }
+    }
+
+    /// Крестик: спрятаться в трей или выйти, как выбрано в настройках.
+    fn close(&self) {
+        if self.state.borrow().cfg.close_to_tray {
+            self.hide();
+        } else {
+            self.leave();
         }
     }
 
@@ -531,14 +542,11 @@ impl App {
                 a.redraw();
             });
         });
+        g.on_drag(|| act(|a| popup::drag(a.window.window())));
+        g.on_minimize(|| act(|a| a.window.window().set_minimized(true)));
+        g.on_close(|| act(App::close));
         self.window.window().on_close_requested(|| {
-            with(|a| {
-                if a.state.borrow().cfg.close_to_tray {
-                    a.hide();
-                } else {
-                    a.leave();
-                }
-            });
+            with(App::close);
             slint::CloseRequestResponse::KeepWindowShown
         });
     }
@@ -969,6 +977,31 @@ pub fn connect_common(g: &Ui) {
     });
     g.on_show_main(|| act(App::show));
     g.on_quit(|| act(App::leave));
+}
+
+/// Значок стороной 16 или 64 точки без растягивания: точка в точку при обычных масштабах экрана.
+fn icon(side: f32, scale: f32) -> slint::Image {
+    macro_rules! dots {
+        ($size:literal) => {
+            (
+                $size,
+                include_bytes!(concat!(env!("OUT_DIR"), "/icon-", $size, ".rgba")).as_slice(),
+            )
+        };
+    }
+    let all: [(u32, &[u8]); 8] = [
+        dots!(16),
+        dots!(20),
+        dots!(24),
+        dots!(32),
+        dots!(64),
+        dots!(80),
+        dots!(96),
+        dots!(128),
+    ];
+    let need = (side * scale).round() as u32;
+    let (size, dots) = all.into_iter().find(|(s, _)| *s >= need).unwrap_or(all[7]);
+    slint::Image::from_rgba8(slint::SharedPixelBuffer::clone_from_slice(dots, size, size))
 }
 
 fn append(path: &std::path::Path, line: &str) -> std::io::Result<()> {
@@ -1552,6 +1585,7 @@ mod tests {
                 pl2: Some(45),
                 temp: Some(85),
                 freq_mhz: None,
+                refused: false,
             },
             cores: vec![
                 core(61.0, 4120),
@@ -1572,8 +1606,8 @@ mod tests {
             mhz,
             errors: 0,
         };
-        s.before = Some(out("Тихий", 101.2, 64.0, 20.0, 2900.0));
-        s.after = Some(out("Баланс", 128.7, 78.0, 35.0, 3700.0));
+        s.before = Some(out("Тихий", 485.2, 64.0, 30.0, 3700.0));
+        s.after = Some(out("Турбо", 562.9, 85.0, 48.0, 4200.0));
         s
     }
 
@@ -1670,6 +1704,8 @@ mod tests {
         let w = MainWindow::new().unwrap();
         let g = w.global::<Ui>();
         g.set_version("0.3.0".into());
+        g.set_icon(icon(64.0, 2.0));
+        g.set_small_icon(icon(16.0, 2.0));
         let rows = rule_rows(&s, true).into_iter().map(|r| r.1);
         g.set_rules(ModelRc::new(VecModel::from_iter(rows)));
         let apps = [
@@ -1685,7 +1721,6 @@ mod tests {
         g.set_draft(draft(s.active().unwrap(), &s.info));
         let height = HEIGHT as u32;
         w.show().unwrap();
-        w.window().set_size(slint::PhysicalSize::new(600, height));
         let shot = |name: &str| crate::test_ui::save(&format!("{dir}/{name}.ppm"), 600, height);
         for (name, page, tab) in [
             ("main", Page::Main, 0),
@@ -1701,6 +1736,26 @@ mod tests {
             g.set_tab(tab);
             g.set_page(page);
             fill(&g, &s);
+            shot(name);
+        }
+        // три профиля для страницы GitHub: показания сняты с живого Ryzen 7 8745HS под нагрузкой
+        let live = |i: usize, temp: f32, watts: f32, mhz, reason| {
+            let mut s = sample_state();
+            (s.cfg.presets[0].pl1, s.cfg.presets[0].pl2) = (30, 35);
+            s.cfg.active = Some(i);
+            s.last.limit.pl1 = Some(s.cfg.presets[i].pl1);
+            (s.last.temp, s.last.watts) = (Some(temp), Some(watts));
+            (s.last.mhz, s.last.reason) = (mhz, reason);
+            s
+        };
+        let quiet = live(0, 64.0, 30.0, 3700, Reason::Long);
+        for (name, s) in [
+            ("main-quiet", &quiet),
+            ("main-balance", &live(1, 69.0, 35.0, 3900, Reason::Long)),
+            ("main-turbo", &live(2, 85.0, 48.0, 4200, Reason::Temp)),
+        ] {
+            g.set_page(Page::Main);
+            fill(&g, s);
             shot(name);
         }
         s.release = Some(Release {
@@ -1736,12 +1791,9 @@ mod tests {
         (s.info.watts, s.info.temp) = (false, false);
         fill(&g, &s);
         shot("offline");
-        let mut s = sample_state();
-        s.cfg.active = Some(0);
         let p = crate::ui::Popup::new().unwrap();
-        fill(&p.global::<Ui>(), &s);
+        fill(&p.global::<Ui>(), &quiet);
         p.show().unwrap();
-        p.window().set_size(slint::PhysicalSize::new(320, 310));
         crate::test_ui::save(&format!("{dir}/popup.ppm"), 320, 310);
     }
 }

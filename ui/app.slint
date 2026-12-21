@@ -490,7 +490,7 @@ component About inherits Card {
         VerticalLayout {
             alignment: center;
             Image {
-                source: @image-url("../assets/icon.svg");
+                source: App.icon;
                 width: 64px;
                 height: 64px;
                 accessible-role: none;
@@ -624,19 +624,74 @@ component UpdatePage inherits PageLayout {
     }
 }
 
+// Кнопка шапки: рисунок во всю высоту, как у окон Windows
+component CaptionButton inherits Press {
+    in property <string> commands;
+    in property <color> glow: Theme.line;
+    width: 46px;
+    ring: 6px;
+    background: self.hovered ? root.glow : transparent;
+    Path {
+        width: 10px;
+        height: 10px;
+        viewbox-width: 10;
+        viewbox-height: 10;
+        stroke: Theme.fg;
+        stroke-width: 1px;
+        commands: root.commands;
+    }
+}
+
+component Caption inherits Rectangle {
+    TouchArea {
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                App.drag();
+            }
+        }
+    }
+    HorizontalLayout {
+        padding-left: 12px;
+        spacing: 8px;
+        VerticalLayout {
+            alignment: center;
+            Image { source: App.small-icon; width: 16px; height: 16px; }
+        }
+        Label { text: "RustyThrottle"; font-size: 12px; color: Theme.mid; horizontal-stretch: 1; }
+        CaptionButton { label: "Свернуть"; commands: "M0 5.5L10 5.5"; clicked => { App.minimize(); } }
+        CaptionButton {
+            label: "Закрыть";
+            commands: "M0 0L10 10M10 0L0 10";
+            glow: #E81123;
+            border-top-right-radius: 11px;
+            clicked => { App.close(); }
+        }
+    }
+}
+
 export component MainWindow inherits Window {
+    property <length> top: App.own-frame ? 32px : 0px;
     title: "RustyThrottle";
-    background: Theme.bg;
+    no-frame: App.own-frame;
+    background: App.own-frame ? transparent : Theme.bg;
     default-font-family: Theme.font;
     default-font-size: 14px;
     width: 600px;
-    height: App.height;
+    height: App.height + root.top;
     forward-focus: keys;
     public function scroll-top() {
         flick.content-y = 0;
         keys.focus();
     }
+    if App.own-frame: Rectangle {
+        background: Theme.bg;
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: Theme.line;
+    }
     keys := FocusScope {
+        y: root.top;
+        height: App.height;
         key-pressed(e) => {
             if e.text == Key.Escape && App.page != Page.main && App.page != Page.update {
                 App.open(App.page == Page.apps ? Page.rules : Page.main);
@@ -700,19 +755,33 @@ export component MainWindow inherits Window {
             }
         }
     }
+    // после страницы, чтобы Tab сначала шёл по ней
+    if App.own-frame: Caption {
+        x: 1px;
+        y: 1px;
+        width: parent.width - 2px;
+        height: root.top - 1px;
+    }
 }
 
 export component Popup inherits Window {
     title: "RustyThrottle, профили";
     no-frame: true;
     always-on-top: true;
-    background: Theme.bg;
+    // углы скругляем сами: у окна без рамки этого не делает и Windows 11
+    background: transparent;
     default-font-family: Theme.font;
     default-font-size: 14px;
     width: 320px;
     height: 310px;
     forward-focus: keys;
     callback dismiss();
+    Rectangle {
+        background: Theme.bg;
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: Theme.line;
+    }
     keys := FocusScope {
         key-pressed(e) => {
             if e.text == Key.Escape {
@@ -754,9 +823,5 @@ export component Popup inherits Window {
                 Link { text: "Выйти"; underline: false; ink: Theme.muted; clicked => { App.quit(); } }
             }
         }
-    }
-    Rectangle {
-        border-width: 1px;
-        border-color: Theme.line;
     }
 }
