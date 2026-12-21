@@ -192,6 +192,21 @@
 - В сеть ходит только на GitHub, за обновлениями. Скачанный файл сверяет с контрольной суммой выпуска.
 - Сверить файл самому можно по `RustyThrottle.User.exe.sha256` из [выпуска](https://github.com/Ubronies/RustyThrottle/releases/latest).
 
+## Code signing policy
+
+Сейчас выпуски не подписаны, мы готовим заявку на бесплатную подпись для открытых проектов. Правила ниже начнут действовать, когда её одобрят.
+
+Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+
+- Committers and reviewers: [Ubronies](https://github.com/Ubronies)
+- Approvers: [Ubronies](https://github.com/Ubronies)
+- Only files built from this repository by [GitHub Actions](.github/workflows/build.yml) are signed. Every release is approved by hand.
+- The PawnIO driver inside the program is already signed by [its own project](https://pawnio.eu) and is included unchanged.
+
+### Privacy policy
+
+RustyThrottle does not collect personal data and has no telemetry. It connects only to GitHub, to check for a new version and to download it. GitHub sees your IP address, as with any web request: [GitHub privacy statement](https://docs.github.com/site-policy/privacy-policies/github-general-privacy-statement). Settings and logs stay on your computer.
+
 ## Если что-то не так
 
 Журнал и настройки лежат в `C:\Program Files\RustyThrottle\Data`, открыть папку можно из «Настроек». Для [сообщения об ошибке](https://github.com/Ubronies/RustyThrottle/issues) выполните от администратора
