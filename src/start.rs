@@ -18,10 +18,12 @@ pub struct Args {
     /// Нас запустила прежняя версия после обновления; её номер процесса, если назвала.
     pub after_update: bool,
     pub old_pid: Option<u32>,
-    /// Нас запустил установщик, закончив переезд; дождаться его и убрать последнее.
+    /// Нас запустил установщик, закончив переезд со старой версии: убрать за ней последнее.
     pub moved: bool,
     /// Прежняя копия не отвечает: завершить её.
     pub replace: bool,
+    /// Права администратора уже спрашивали.
+    pub elevated: bool,
     pub uninstall: bool,
     pub selftest: bool,
     pub dev: bool,
@@ -36,6 +38,7 @@ impl Args {
                 "--after-update" => a.after_update = true,
                 "--moved" => a.moved = true,
                 "--replace" => a.replace = true,
+                "--elevated" => a.elevated = true,
                 "--uninstall" => a.uninstall = true,
                 "--selftest" => a.selftest = true,
                 "--dev" => a.dev = true,
@@ -52,6 +55,7 @@ impl Args {
             (self.after_update, "--after-update"),
             (self.moved, "--moved"),
             (self.replace, "--replace"),
+            (self.elevated, "--elevated"),
             (self.uninstall, "--uninstall"),
             (self.selftest, "--selftest"),
             (self.dev, "--dev"),
@@ -83,9 +87,16 @@ pub fn run() {
     let ordinary = !args.after_update && !args.uninstall && !args.selftest && !args.moved;
 
     if args.after_update && !installed {
-        // версия 0.2.15 ждёт этот знак не дольше 6 секунд, иначе вернёт себя на место
-        updater::tell_ready();
-        part_with(args.old_pid.take());
+        let old = match args.old_pid.take() {
+            // версия 0.2.15 ждёт этот знак не дольше 6 секунд, иначе вернёт себя на место
+            Some(pid) => {
+                updater::tell_ready(pid);
+                vec![pid]
+            }
+            // 0.2.14 и раньше себя не называли; при выходе они сами возвращают схему питания
+            None => setup::other_copies(),
+        };
+        part_with(&old);
         args.after_update = false;
     }
     if !installed && !args.uninstall && !args.selftest && !newer_than_installed() {
@@ -102,9 +113,18 @@ pub fn run() {
         }
     }
     if !win::is_elevated() {
-        elevate(&args);
+        if args.elevated {
+            // UAC выключен, а учётная запись обычная: спрашивать по кругу бесполезно
+            win::message(
+                "Windows не дала программе права администратора.\n\nВойдите под администратором или включите контроль учётных записей.",
+                MB_ICONERROR,
+            );
+        } else {
+            elevate(&args);
+        }
         return;
     }
+    win::ignore_foreign_links();
     if args.uninstall {
         return setup::uninstall();
     }
@@ -118,10 +138,10 @@ pub fn run() {
     }
     if !installed {
         match setup::install() {
-            Ok(()) => {
+            Ok(moved) => {
                 let next = Args {
                     minimized: args.minimized,
-                    moved: true,
+                    moved,
                     old_pid: Some(std::process::id()),
                     ..Args::default()
                 };
@@ -147,10 +167,11 @@ fn newer_than_installed() -> bool {
     there.is_none_or(|v| updater::is_newer(env!("CARGO_PKG_VERSION"), &v))
 }
 
-/// Подождать, пока выйдет прежняя версия; зависшую — завершить.
-pub fn part_with(old: Option<u32>) {
-    if let Some(pid) = old {
-        if !setup::wait_exit(pid, Duration::from_secs(12)) {
+/// Подождать, пока выйдут прежние копии; зависшие — завершить.
+pub fn part_with(old: &[u32]) {
+    let until = Instant::now() + Duration::from_secs(12);
+    for &pid in old {
+        if !setup::wait_exit(pid, until.saturating_duration_since(Instant::now())) {
             setup::finish(pid);
         }
     }
@@ -179,6 +200,10 @@ fn elevate(args: &Args) {
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     let Ok(me) = std::env::current_exe() else {
         return;
+    };
+    let args = Args {
+        elevated: true,
+        ..args.clone()
     };
     let (verb, file, line) = (
         wide("runas"),

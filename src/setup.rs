@@ -173,10 +173,10 @@ pub fn close_others(restore: bool) {
 
 // --- Установка ---
 
-/// Поставить себя в Program Files.
-pub fn install() -> Result<(), String> {
+/// Поставить себя в Program Files. true — переехали со старой версии.
+pub fn install() -> Result<bool, String> {
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
-    // держим свой файл открытым только на чтение, чтобы его не подменили между проверкой UAC и копированием
+    // пока читаем, писать в файл нельзя никому: на место программы не встанет чужая половина
     let bytes = {
         use std::io::Read;
         use std::os::windows::fs::OpenOptionsExt;
@@ -200,14 +200,19 @@ pub fn install() -> Result<(), String> {
     let had_autostart = move_from_old();
     let fresh = win::reg_string(UNINSTALL_KEY, "DisplayVersion").is_none();
     remove_old();
-    register()?;
-    // первая установка включает автозапуск, повторная — не трогает выбор пользователя
-    if had_autostart.unwrap_or(fresh) {
-        if let Err(e) = autostart::set(true) {
-            log(&format!("автозапуск не включился: {e}"));
+    // программа уже на месте: без ярлыка она работает, а новая копия попробует ещё раз
+    if let Err(e) = register() {
+        log(&format!(
+            "ярлык или запись в «Приложениях» не создались: {e}"
+        ));
+    }
+    // первая установка включает автозапуск, переезд сохраняет прежний выбор, повторная его не трогает
+    if let Some(on) = had_autostart.or(fresh.then_some(true)) {
+        if let Err(e) = autostart::set(on) {
+            log(&format!("автозапуск не переключился: {e}"));
         }
     }
-    Ok(())
+    Ok(had_autostart.is_some())
 }
 
 /// Новый exe на место: занятый файл Windows перезаписать не даст, а переименовать — даст.
@@ -258,7 +263,7 @@ pub fn sweep() {
             || name == "rustythrottle.new"
             || name.starts_with("ready-")
         {
-            let _ = std::fs::remove_file(e.path());
+            let _ = retry(|| std::fs::remove_file(e.path()));
         }
     }
 }
@@ -319,6 +324,7 @@ pub fn uninstall() {
     remove_shortcut(&win::common_programs().join(MENU));
     win::reg_delete(UNINSTALL_KEY);
     let _ = std::fs::remove_dir_all(data_dir());
+    win::message("RustyThrottle удалён.", MB_ICONINFORMATION);
     use std::os::windows::process::CommandExt;
     // свой exe удалит cmd, когда мы выйдем
     let _ = system_tool("cmd.exe")
@@ -327,7 +333,6 @@ pub fn uninstall() {
             install_dir().display()
         ))
         .spawn();
-    win::message("RustyThrottle удалён.", MB_ICONINFORMATION);
 }
 
 // --- Старые версии ---
@@ -343,11 +348,24 @@ fn user_homes() -> Vec<PathBuf> {
         .collect()
 }
 
+/// Путь внутри папки, куда пишет обычный пользователь. None — по дороге ссылка: она может вести
+/// к чужим файлам, а мы удаляем с правами администратора.
+fn inside(root: &Path, rel: &str) -> Option<PathBuf> {
+    use std::os::windows::fs::MetadataExt;
+    const REPARSE_POINT: u32 = 0x400;
+    let path = root.join(rel);
+    let link = path.ancestors().take_while(|p| *p != root).any(|p| {
+        p.symlink_metadata()
+            .is_ok_and(|m| m.file_attributes() & REPARSE_POINT != 0)
+    });
+    (!link).then_some(path)
+}
+
 fn old_dirs() -> Vec<PathBuf> {
-    let mut v = vec![win::program_data().join(NAME)];
+    let mut v = Vec::from_iter(inside(&win::program_data(), NAME));
     for h in user_homes() {
-        v.push(h.join(r"AppData\Local\Programs").join(NAME));
-        v.push(h.join(r"AppData\Local").join(NAME));
+        v.extend(inside(&h, r"AppData\Local\Programs\RustyThrottle"));
+        v.extend(inside(&h, r"AppData\Local\RustyThrottle"));
     }
     v
 }
@@ -362,8 +380,14 @@ fn move_from_old() -> Option<bool> {
         .iter()
         .any(|h| h.join(STARTUP).join("RustyThrottle.lnk").exists());
     let auto = startup || autostart::enabled();
-    // старая служба успела изменить регистры: заводские значения узнаем после перезагрузки
+    // старая версия успела изменить регистры: заводские значения узнаем после перезагрузки
     crate::hw::factory_unknown_until_reboot();
+    // служба 0.2.15 вернёт схему питания сама, версии без службы могли не успеть
+    if !service_exists() {
+        if let Err(e) = crate::power::undo_old_version() {
+            log(&format!("схема питания после старой версии: {e}"));
+        }
+    }
     import_config();
     log(&format!("переезд со старой версии, автозапуск: {auto}"));
     Some(auto)
@@ -372,26 +396,39 @@ fn move_from_old() -> Option<bool> {
 const PROGRAMS: &str = r"AppData\Roaming\Microsoft\Windows\Start Menu\Programs";
 const STARTUP: &str = r"AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup";
 
+/// Копия прежних настроек, если перенести их не получилось.
+pub fn kept_config() -> PathBuf {
+    data_dir().join("config.old.json")
+}
+
 /// Настройки берём из самого свежего старого файла.
 fn import_config() {
     let path = crate::config::path();
     if path.exists() {
         return;
     }
-    let files = user_homes()
-        .into_iter()
-        .map(|h| h.join(r"AppData\Roaming\RustyThrottle\config.json"));
-    let newest = files
+    let homes = user_homes();
+    let newest = homes
+        .iter()
+        .filter_map(|h| inside(h, r"AppData\Roaming\RustyThrottle\config.json"))
         .filter(|f| f.exists())
         .max_by_key(|f| f.metadata().and_then(|m| m.modified()).ok());
     let Some(file) = newest else { return };
-    let cfg = std::fs::read(&file)
-        .ok()
-        .and_then(|b| crate::config::import_old(&b));
-    match cfg.map(|c| crate::config::save(&path, &c)) {
-        Some(Ok(())) => log("профили перенесены из прежней версии"),
-        Some(Err(e)) => log(&format!("профили не перенеслись: {e}")),
-        None => log("прежние профили не прочитались"),
+    let bytes = match retry(|| std::fs::read(&file)) {
+        Ok(b) => b,
+        Err(e) => return log(&format!("прежние профили не прочитались: {e}")),
+    };
+    let moved = crate::config::import_old(&bytes)
+        .ok_or("непонятный файл".to_string())
+        .and_then(|c| crate::config::save(&path, &c));
+    match moved {
+        Ok(()) => log("профили перенесены из прежней версии"),
+        Err(e) => {
+            log(&format!("профили не перенеслись: {e}"));
+            if let Err(e) = win::write_atomic(&kept_config(), &bytes) {
+                log(&e);
+            }
+        }
     }
 }
 
@@ -417,14 +454,22 @@ pub fn remove_old() {
         }
         let _ = std::fs::remove_dir(&dir);
     }
+    // не прочитались и копии нет — прежние настройки остаются, где лежали
+    let saved = crate::config::path().exists() || kept_config().exists();
     for h in user_homes() {
-        remove_shortcut(&h.join(PROGRAMS).join(MENU));
-        let _ = std::fs::remove_file(h.join(STARTUP).join("RustyThrottle.lnk"));
-        let old = h.join(r"AppData\Roaming\RustyThrottle");
-        for name in ["config.json", "config.json.tmp", "config.json.bak-corrupt"] {
-            let _ = std::fs::remove_file(old.join(name));
+        if let Some(menu) = inside(&h, &format!(r"{PROGRAMS}\{MENU}")) {
+            remove_shortcut(&menu);
         }
-        let _ = std::fs::remove_dir(old);
+        if let Some(startup) = inside(&h, STARTUP) {
+            let _ = std::fs::remove_file(startup.join("RustyThrottle.lnk"));
+        }
+        let old = inside(&h, r"AppData\Roaming\RustyThrottle");
+        if let Some(old) = old.filter(|_| saved) {
+            for name in ["config.json", "config.json.tmp", "config.json.bak-corrupt"] {
+                let _ = std::fs::remove_file(old.join(name));
+            }
+            let _ = std::fs::remove_dir(old);
+        }
     }
     let _ = std::fs::remove_file(
         win::common_programs()
@@ -650,6 +695,27 @@ mod tests {
         assert!(is_ours(
             &win::program_data().join(r"RustyThrottle\RustyThrottle.exe")
         ));
+    }
+
+    #[test]
+    fn links_are_not_followed() {
+        let root = std::env::temp_dir().join(format!("rt-links-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("real")).unwrap();
+        let link = root.join("link");
+        let made = system_tool("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .args([&link, &root.join("real")])
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+        assert!(inside(&root, r"real\file").is_some());
+        assert!(inside(&root, r"link\file").is_none());
+        assert!(
+            inside(&link, "file").is_some(),
+            "сама папка профиля может быть ссылкой"
+        );
+        std::fs::remove_dir(&link).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

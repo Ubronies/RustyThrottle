@@ -403,9 +403,10 @@ fn copy(to: &mut [u16], text: &str) {
 
 /// Привести трей к тому, что лежит в `WANT`.
 fn refresh(h: HWND) {
-    let (look, tip, note, hotkeys) = {
-        let mut w = WANT.lock().unwrap_or_else(|e| e.into_inner());
-        (w.look, w.tip.clone(), w.note.take(), w.hotkeys)
+    let want = || WANT.lock().unwrap_or_else(|e| e.into_inner());
+    let (look, tip, hotkeys) = {
+        let w = want();
+        (w.look, w.tip.clone(), w.hotkeys)
     };
     let busy = LOCAL.with(|l| {
         let mut l = l.borrow_mut();
@@ -442,12 +443,16 @@ fn refresh(h: HWND) {
                     (l.icon, l.look) = (fresh, Some(look));
                 }
             }
+            // сразу после входа в Windows значка ещё нет: уведомление ждёт его
+            let note = if l.shown { want().note.take() } else { None };
             if let Some((title, text)) = note {
                 let mut d = data(h);
                 d.uFlags = NIF_INFO | NIF_SHOWTIP;
                 copy(&mut d.szInfoTitle, &title);
                 copy(&mut d.szInfo, &text);
-                Shell_NotifyIconW(NIM_MODIFY, &d);
+                if Shell_NotifyIconW(NIM_MODIFY, &d) == 0 {
+                    want().note.get_or_insert((title, text));
+                }
             }
             if hotkeys == l.hotkeys {
                 return false;

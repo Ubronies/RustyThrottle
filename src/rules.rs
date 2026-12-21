@@ -12,7 +12,7 @@ pub struct Auto {
     /// Что правила хотели в прошлый раз (None — ничего).
     last: Option<usize>,
     /// Что вернуть после временного правила: прежний профиль и то, чего тогда хотело правило питания.
-    back: Option<(usize, Option<usize>)>,
+    back: Option<(Option<usize>, Option<usize>)>,
     hot_since: Option<Instant>,
     cool_since: Option<Instant>,
     hot: bool,
@@ -29,8 +29,8 @@ pub struct Now<'a> {
 }
 
 impl Auto {
-    /// Какой профиль включить сейчас; None — оставить как есть.
-    pub fn step(&mut self, r: &Rules, active: Option<usize>, now: &Now) -> Option<usize> {
+    /// Что включить сейчас; None — оставить как есть, Some(None) — вернуться к работе без профиля.
+    pub fn step(&mut self, r: &Rules, active: Option<usize>, now: &Now) -> Option<Option<usize>> {
         self.track_heat(r, now);
         let app = r.apps.iter().find(|a| a.on && now.running.contains(&a.exe));
         let power = match now.on_battery {
@@ -47,23 +47,28 @@ impl Auto {
             return None;
         }
         let target = if temporary.is_some() {
-            self.back = self.back.or(active.map(|a| (a, power)));
-            temporary
+            self.back = self.back.or(Some((active, power)));
+            Some(temporary)
         } else {
             // питание за это время переключили — решает оно, иначе возвращаем прежний профиль
             match self.back.take() {
                 Some((was, p)) if p == power => Some(was),
-                _ => power,
+                _ => power.map(Some),
             }
         };
         self.last = want;
-        target.filter(|t| Some(*t) != active)
+        target.filter(|t| *t != active)
+    }
+
+    /// Какой профиль записать в настройки: временный после перезапуска остался бы навсегда.
+    pub fn lasting(&self, active: Option<usize>) -> Option<usize> {
+        self.back.map_or(active, |(was, _)| was)
     }
 
     /// Профиль выбрали руками: после временного правила остаётся он.
     pub fn chosen_by_hand(&mut self, preset: usize) {
         if let Some(back) = &mut self.back {
-            back.0 = preset;
+            back.0 = Some(preset);
         }
     }
 
@@ -219,10 +224,10 @@ mod tests {
                 running: &self.running,
             };
             let r = self.auto.step(&self.rules, self.active, &now);
-            if r.is_some() {
-                self.active = r;
+            if let Some(to) = r {
+                self.active = to;
             }
-            r
+            r.flatten()
         }
     }
 
@@ -273,8 +278,10 @@ mod tests {
         w.running = vec!["blender.exe".into()];
         assert_eq!(w.step(), Some(2));
         assert_eq!(w.step(), None);
+        assert_eq!(w.auto.lasting(w.active), Some(0), "в настройки — прежний");
         w.running.clear();
         assert_eq!(w.step(), Some(0));
+        assert_eq!(w.auto.lasting(w.active), Some(0));
         // выбрали руками во время правила — после него ничего не возвращаем
         w.running = vec!["blender.exe".into()];
         w.step();
@@ -282,6 +289,14 @@ mod tests {
         w.auto.chosen_by_hand(1);
         w.running.clear();
         assert_eq!(w.step(), None);
+        // до правила профиля не было — и после него не остаётся
+        w.active = None;
+        w.running = vec!["blender.exe".into()];
+        w.step();
+        assert_eq!(w.active, Some(2));
+        w.running.clear();
+        w.step();
+        assert_eq!(w.active, None);
     }
 
     #[test]

@@ -24,6 +24,11 @@ impl Hold {
         // на 2° ниже потолка: в сам потолок упирается уже процессор, рывками
         let spare = f32::from(target) - 2.0 - t;
         let drawn = drawn.unwrap_or(self.watts);
+        // процессор ещё не дошёл до прошлого лимита (у Intel на это уходит до минуты):
+        // снижать дальше рано, уехали бы вдвое ниже нужного
+        if spare < 0.0 && drawn > self.watts * 1.1 {
+            return self.watts();
+        }
         if spare < 0.0 {
             // лимит выше потребления ничего не держит — начинаем снижать от потребления
             self.watts = self.watts.min(drawn + 1.0) + (spare * 0.6).max(-6.0);
@@ -60,6 +65,22 @@ mod tests {
                 "цель {target}: вышло {temp}° при {watts} Вт"
             );
         }
+    }
+
+    /// Лимит Intel действует через усреднение: мощность приходит к нему за полминуты.
+    #[test]
+    fn slow_limit_does_not_undershoot() {
+        let mut h = Hold::new(65);
+        let (mut temp, mut limit, mut drawn) = (45.0f32, 65u32, 65.0f32);
+        let mut lowest = 65;
+        for _ in 0..300 {
+            drawn += (limit as f32 - drawn) * 0.08;
+            temp += (35.0 + drawn - temp) * 0.22;
+            limit = h.step(temp, Some(drawn), 75, 5, 65);
+            lowest = lowest.min(limit);
+        }
+        assert!((temp - 73.0).abs() < 3.0, "вышло {temp}°");
+        assert!(lowest >= 32, "провалились до {lowest} Вт при нужных 38");
     }
 
     #[test]

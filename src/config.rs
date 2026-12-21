@@ -170,9 +170,12 @@ impl Config {
             }
             self.presets = crate::presets::defaults(info);
         }
-        self.cpu = info.cpu.clone();
-        for p in &mut self.presets {
-            crate::presets::fit(p, info);
+        // свой процессор: значения уже подходили, а если сегодня пределы ниже, подрежет limits()
+        if self.cpu != info.cpu {
+            self.cpu = info.cpu.clone();
+            for p in &mut self.presets {
+                crate::presets::fit(p, info);
+            }
         }
         let ok = |i: usize| if i < 3 { i } else { 0 };
         self.active = self.active.filter(|&i| i < 3);
@@ -373,5 +376,19 @@ mod tests {
         c.rules.on_ac = 9;
         c.fit(&info);
         assert_eq!((c.active, c.rules.on_ac), (None, 0));
+        // в тихом режиме BIOS процессор назвал меньше — сохранённые профили целы
+        let quiet = Info {
+            pl_max: 20,
+            ..info.clone()
+        };
+        assert!(!c.fit(&quiet));
+        assert_eq!(c.presets[2].pl1, 54);
+        // выбор, сделанный без драйвера, переживает появление профилей
+        let mut c = Config {
+            active: Some(0),
+            ..Default::default()
+        };
+        c.fit(&info);
+        assert_eq!(c.active, Some(0));
     }
 }

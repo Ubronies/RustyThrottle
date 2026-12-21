@@ -76,7 +76,7 @@ fn family(code: u32) -> (&'static str, Option<(Mailbox, Commands)>) {
         23 => ("Phoenix", Some((MP1_2, MODERN))),
         24 => ("Phoenix 2", Some((MP1_2, MODERN))),
         25 => ("Mendocino", Some((MP1_2, MODERN))),
-        29 => ("Mero", Some((MP1_2, MODERN))),
+        29 => ("Mero", None),
         30 => ("Hawk Point", Some((MP1_2, MODERN))),
         31 => ("Strix Point", Some((MP1_3, MODERN))),
         32 => ("Strix Halo", Some((MP1_3, MODERN))),
@@ -84,7 +84,7 @@ fn family(code: u32) -> (&'static str, Option<(Mailbox, Commands)>) {
         2 => ("Picasso", Some((MP1_1, ZEN1))),
         6 | 7 => ("Raven Ridge", Some((MP1_1, ZEN1))),
         15 => ("Dali", Some((MP1_1, ZEN1))),
-        19 => ("FireFlight", Some((MP1_1, ZEN1))),
+        19 => ("FireFlight", None),
         28 => ("Dragon Range", Some((MP1_4, DRAGON))),
         _ => ("", None),
     }
@@ -216,22 +216,8 @@ impl Amd {
         let mut out = [0u64; 1];
         pci(|| d.call("ioctl_get_code_name", &[], &mut out))?;
         let code = out[0] as u32;
-        let mut resolved = [0u64; 2];
-        // нет таблицы — не беда: температура есть через SMN, мощность через счётчик энергии
-        let version = pci(|| d.call("ioctl_resolve_pm_table", &[], &mut resolved))
-            .map_or(0, |_| resolved[0] as u32);
         let (name, control) = family(code);
-        let tctl_at = tctl_offset(version);
-        // шина занята — ошибка и повтор позже: иначе «заводские неизвестны» осталось бы до перезагрузки
-        let mut table = None;
-        for _ in 0..10 {
-            let Some(at) = tctl_at else { break };
-            table = read_table(&d, at)?;
-            if table.is_some() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        let (version, tctl_at, table) = first_table(&d)?;
         let factory = crate::hw::factory(table.map(|t| t.factory()));
         let (stapm, fast, tctl) = match factory {
             Some(Factory::Amd {
@@ -239,8 +225,8 @@ impl Amd {
             }) => (Some(stapm), fast, tctl),
             _ => (None, 0.0, 0.0),
         };
-        let tdp = tdp(stapm, control.is_some());
-        let base_mhz = crate::cores::registry_mhz().unwrap_or(0) / 100 * 100;
+        let tdp = tdp(stapm, code, control.is_some());
+        let base_mhz = crate::cores::base_mhz();
         let info = Info {
             amd: true,
             cpu: short_name(&driver::cpu_name()),
@@ -260,11 +246,12 @@ impl Amd {
             temp_max: if tctl >= 99.5 { 100 } else { 95 },
             voltage: false,
             core_temps: false,
-            note: if control.is_none() {
-                "Лимиты мощности этого процессора программа менять не умеет, частота и экономия работают.".into()
-            } else {
-                String::new()
-            },
+            note: match (control.is_some(), table.is_some()) {
+                (false, _) => "Лимиты мощности этого процессора программа менять не умеет, частота и экономия работают.",
+                (true, false) => "Процессор не показывает свои заводские лимиты: они вернутся не при выходе, а после перезагрузки.",
+                _ => "",
+            }
+            .into(),
         };
         Ok(Self {
             energy: Energy::open().ok(),
@@ -398,6 +385,46 @@ impl Hardware for Amd {
     }
 }
 
+/// Версия таблицы PM, место Tctl в ней и сама таблица.
+///
+/// Процессор после загрузки может отказать на первую просьбу, а шину занять другая программа.
+/// Принять такой сбой за «таблицы нет» нельзя: заводские значения остались бы неизвестны до
+/// перезагрузки. Поэтому сперва это ошибка и новая попытка через 5 секунд, и только если три подряд
+/// не помогли, работаем без таблицы: температура есть через SMN, мощность через счётчик энергии.
+fn first_table(d: &Driver) -> Result<(u32, Option<usize>, Option<Table>), String> {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static FAILED: AtomicU32 = AtomicU32::new(0);
+    let mut resolved = [0u64; 2];
+    let mut version = 0;
+    let mut why = String::new();
+    for _ in 0..10 {
+        if version == 0 {
+            match pci(|| d.call("ioctl_resolve_pm_table", &[], &mut resolved)) {
+                Ok(()) => version = resolved[0] as u32,
+                // 50 — модуль не знает такой таблицы у этого процессора
+                Err(e) if e.ends_with("ошибка 50") => return Ok((0, None, None)),
+                Err(e) => why = e,
+            }
+        }
+        if version != 0 {
+            let Some(at) = tctl_offset(version) else {
+                return Ok((version, None, None));
+            };
+            match read_table(d, at) {
+                Ok(Some(t)) => return Ok((version, Some(at), Some(t))),
+                Ok(None) => why = "процессор отдал пустую таблицу датчиков".into(),
+                Err(e) => why = e,
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if FAILED.fetch_add(1, Ordering::Relaxed) < 2 {
+        return Err(why);
+    }
+    crate::win::log(&format!("работаю без таблицы датчиков: {why}"));
+    Ok((version, tctl_offset(version), None))
+}
+
 fn read_table(d: &Driver, tctl_at: usize) -> Result<Option<Table>, String> {
     pci(|| {
         d.call("ioctl_update_pm_table", &[], &mut [])?;
@@ -407,10 +434,12 @@ fn read_table(d: &Driver, tctl_at: usize) -> Result<Option<Table>, String> {
     })
 }
 
-/// Заводская мощность: STAPM из таблицы или 45 Вт для мобильного чипа, который её не показал.
-fn tdp(stapm: Option<f32>, mobile: bool) -> u32 {
+/// Заводская мощность: STAPM из таблицы. Не показал — обычная для семейства: 15 Вт у Van Gogh, Dali
+/// и Mendocino, 45 Вт у остальных мобильных.
+fn tdp(stapm: Option<f32>, code: u32, mobile: bool) -> u32 {
     match stapm.filter(|w| (3.0..=350.0).contains(w)) {
         Some(w) => w.round() as u32,
+        None if matches!(code, 12 | 15 | 25) => 15,
         None if mobile => 45,
         None => 0,
     }
@@ -449,15 +478,16 @@ fn decode_tctl(raw: u32) -> Option<f32> {
 
 /// Выполнить под общим мьютексом Access_PCI: им пользуются HWiNFO, RyzenAdj и другие.
 fn pci<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-    static HANDLE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    // SAFETY: имя с NUL; хэндл живёт до конца процесса
-    let h = *HANDLE.get_or_init(|| unsafe {
-        CreateMutexW(
-            std::ptr::null(),
-            0,
-            crate::win::wide(r"Global\Access_PCI").as_ptr(),
-        ) as usize
-    }) as *mut core::ffi::c_void;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // запоминаем только удачу: в следующий раз блокировка может и открыться
+    static HANDLE: AtomicUsize = AtomicUsize::new(0);
+    if HANDLE.load(Ordering::Relaxed) == 0 {
+        let name = crate::win::wide(r"Global\Access_PCI");
+        // SAFETY: имя с NUL; хэндл живёт до конца процесса, зовёт только рабочий поток
+        let h = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        HANDLE.store(h as usize, Ordering::Relaxed);
+    }
+    let h = HANDLE.load(Ordering::Relaxed) as *mut core::ffi::c_void;
     if h.is_null() {
         return Err("нет доступа к общей блокировке шины".into());
     }
@@ -598,10 +628,15 @@ mod tests {
     #[test]
     fn power_scale() {
         assert_eq!(
-            (tdp(Some(4.5), true), tdp(None, true), tdp(None, false)),
+            (
+                tdp(Some(4.5), 5, true),
+                tdp(None, 5, true),
+                tdp(None, 5, false)
+            ),
             (5, 45, 0)
         );
-        assert_eq!(tdp(Some(f32::NAN), true), 45);
+        assert_eq!(tdp(Some(f32::NAN), 5, true), 45);
+        assert_eq!(tdp(None, 12, true), 15, "Van Gogh");
         // 45 Вт — как раньше; Strix Halo не упирается в 65; Athlon не уезжает в 65
         assert_eq!(
             (pl_max(45, 54.0), pl_max(120, 140.0), pl_max(15, 25.0)),

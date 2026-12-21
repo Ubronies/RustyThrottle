@@ -166,6 +166,12 @@ pub fn ensure_installed() -> Result<(), String> {
         Err(code) if NOT_FOUND.contains(&code) => {}
         _ => return Ok(()),
     }
+    // запретила политика или нужна перезагрузка — повторные запуски установщика не помогут
+    static ONCE: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+    ONCE.get_or_init(install_pawnio).clone()
+}
+
+fn install_pawnio() -> Result<(), String> {
     let setup = crate::setup::install_dir().join("PawnIO_setup.exe");
     crate::win::write_atomic(&setup, SETUP)?;
     let run = crate::win::retry(|| {

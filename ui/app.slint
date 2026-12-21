@@ -481,6 +481,44 @@ component LinkRow inherits HorizontalLayout {
     }
 }
 
+component About inherits Card {
+    HorizontalLayout {
+        padding: 16px;
+        padding-left: 20px;
+        padding-right: 20px;
+        spacing: 16px;
+        VerticalLayout {
+            alignment: center;
+            Image {
+                source: @image-url("../assets/icon.svg");
+                width: 64px;
+                height: 64px;
+                accessible-role: none;
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 4px;
+            HorizontalLayout {
+                height: 22px;
+                alignment: space-between;
+                Label { text: "RustyThrottle " + App.version; font-size: 15px; font-weight: 600; }
+                Link { text: "Страница на GitHub"; clicked => { App.visit("github"); } }
+            }
+            Note { text: "Лимиты мощности, температуры и частоты для Intel и AMD Ryzen через подписанный драйвер PawnIO."; font-size: 13px; }
+            HorizontalLayout {
+                height: 20px;
+                alignment: start;
+                accessible-role: text;
+                accessible-label: "Made by Arronax";
+                Label { text: "Made by "; color: Theme.mid; }
+                Label { text: "Arronax"; color: Theme.author; font-weight: 700; }
+            }
+        }
+    }
+}
+
 component ProgramPage inherits PageLayout {
     Header {
         title: "Программа";
@@ -527,12 +565,10 @@ component ProgramPage inherits PageLayout {
             LinkRow { text: "Правила для питания, программ и нагрева"; link: "Автоматика"; clicked => { App.open(Page.rules); } }
             Line { }
             LinkRow { text: "Журналы программы и измерений"; link: "Открыть папку"; clicked => { App.visit("logs"); } }
-            Line { }
-            LinkRow { text: "Исходный код и выпуски"; link: "Страница на GitHub"; clicked => { App.visit("github"); } }
         }
     }
+    About { }
     Rectangle { vertical-stretch: 1; }
-    Label { text: "Made by Arronax"; color: Theme.muted; horizontal-alignment: center; }
 }
 
 component UpdatePage inherits PageLayout {

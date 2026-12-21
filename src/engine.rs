@@ -11,7 +11,7 @@ use crate::cores::{Core, Counters};
 use crate::explain::Limit;
 use crate::hold::Hold;
 use crate::hw::{Hardware, Info, Reason};
-use crate::power::{PowerPlan, Wanted};
+use crate::power::PowerPlan;
 use crate::{driver, hw, presets, win};
 
 pub enum Cmd {
@@ -124,6 +124,8 @@ struct Worker<'a> {
     last_tick: Instant,
     on_battery: Option<bool>,
     errors: Vec<String>,
+    /// Драйвер в этот запуск уже отвечал, значит, лимиты могли измениться.
+    was_online: bool,
 }
 
 /// Что делать после обработки команд.
@@ -153,6 +155,7 @@ impl<'a> Worker<'a> {
             last_tick: Instant::now(),
             on_battery: crate::rules::on_battery(),
             errors: Vec::new(),
+            was_online: false,
         }
     }
 
@@ -160,8 +163,9 @@ impl<'a> Worker<'a> {
         loop {
             self.tick(wish);
             // после смены профиля показываем результат сразу, не дожидаясь обычного шага
+            let soon = Instant::now() + Duration::from_secs(4);
             let pause = match (self.rewrite, wish.watch) {
-                (Some(_), _) => 500,
+                (Some(at), _) if at < soon => 500,
                 (_, Watch::Hidden) => 2000,
                 _ => 1500,
             };
@@ -199,11 +203,19 @@ impl<'a> Worker<'a> {
                 wish.preset = p;
                 self.hold = None;
                 self.rewrite = Some(Instant::now());
+                // об ошибке нового профиля сказать заново, даже если она та же
+                if !std::mem::take(&mut self.errors).is_empty() {
+                    (self.emit)(Event::Errors(Vec::new()));
+                }
             }
             Cmd::Keep(on) => wish.keep = on,
             Cmd::Watch(w) => wish.watch = w,
             Cmd::Stop { restore, done } => {
                 if restore {
+                    // драйвер отвалился, а лимиты в процессоре остались: последняя попытка вернуть
+                    if self.hw.is_none() && self.was_online {
+                        self.open();
+                    }
                     self.release();
                 }
                 let _ = done.send(());
@@ -215,15 +227,23 @@ impl<'a> Worker<'a> {
 
     /// Вернуть процессору и Windows то, что было до нас.
     fn release(&mut self) {
-        if let Some(hw) = &mut self.hw {
-            if !hw.restore() {
-                win::log("заводские лимиты неизвестны, вернутся после перезагрузки");
+        match &mut self.hw {
+            Some(hw) => {
+                if !hw.restore() {
+                    win::log("заводские лимиты неизвестны, вернутся после перезагрузки");
+                }
+                if !hw.undervolted() {
+                    voltage::settled();
+                }
             }
+            None if self.was_online => {
+                win::log("драйвер не отвечает, заводские лимиты вернутся после перезагрузки")
+            }
+            None => {}
         }
         if let Err(e) = self.plan.restore() {
             win::log(&format!("схема питания не вернулась: {e}"));
         }
-        voltage::settled();
     }
 
     fn tick(&mut self, wish: &Wish) {
@@ -259,6 +279,7 @@ impl<'a> Worker<'a> {
                 win::log(&format!("процессор: {}", h.info().cpu));
                 self.info = h.info().clone();
                 self.hw = Some(h);
+                self.was_online = true;
                 (self.failures, self.silent) = (0, 0);
                 self.rewrite = Some(Instant::now());
                 (self.emit)(Event::Ready {
@@ -310,7 +331,12 @@ impl<'a> Worker<'a> {
 
     fn hold_limits(&mut self, wish: &Wish, s: &Sample) {
         let Some(p) = &wish.preset else {
-            self.rewrite = None;
+            // прошлый запуск оборвался и оставил схему питания изменённой
+            if self.rewrite.take().is_some() {
+                if let Err(e) = self.plan.restore() {
+                    win::log(&format!("схема питания не вернулась: {e}"));
+                }
+            }
             return;
         };
         let rewrite = self.rewrite.is_some_and(|at| Instant::now() >= at);
@@ -338,7 +364,7 @@ impl<'a> Worker<'a> {
             }
             errors.extend(hw.write(&limits, rewrite));
             holds_freq = hw.holds_freq();
-            if limits.voltage_mv.is_none() && rewrite {
+            if limits.voltage_mv.is_none() && rewrite && !hw.undervolted() {
                 voltage::settled();
             }
         }
@@ -349,9 +375,11 @@ impl<'a> Worker<'a> {
             errors.push(format!("Схема питания Windows: {e}"));
         }
         if rewrite {
-            self.rewrite = None;
+            // не получилось, а постоянная проверка выключена: попробуем ещё раз чуть позже
+            let again = !errors.is_empty() && !wish.keep;
+            self.rewrite = again.then(|| Instant::now() + Duration::from_secs(10));
         }
-        if errors != self.errors || rewrite && !errors.is_empty() {
+        if errors != self.errors {
             if !errors.is_empty() {
                 win::log(&errors.join("; "));
             }
@@ -399,10 +427,10 @@ fn open_hardware() -> Result<Box<dyn Hardware>, String> {
 }
 
 /// Что можно без драйвера: частота и экономия через схему питания.
-fn windows_only() -> Info {
+pub fn windows_only() -> Info {
     let amd = driver::is_amd();
     let name = driver::cpu_name();
-    let base_mhz = crate::cores::registry_mhz().unwrap_or(0) / 100 * 100;
+    let base_mhz = crate::cores::base_mhz();
     Info {
         amd,
         // то же имя, что даст драйвер: по нему настройки узнают свой процессор
@@ -443,35 +471,56 @@ pub fn report() -> String {
     out.join("\r\n")
 }
 
-/// Метка «напряжение изменено». Чистый выход и выключение Windows её убирают; если она пережила
-/// перезагрузку, Windows упала, и программа убирает напряжение из профилей.
+/// Метка «напряжение изменено» с номером загрузки. Чистый выход и выключение Windows её убирают;
+/// если она пережила перезагрузку, Windows упала, и программа убирает напряжение из профилей.
 pub mod voltage {
+    use std::io::Write;
     use std::path::PathBuf;
 
     fn file() -> PathBuf {
         crate::setup::data_dir().join("voltage-trial")
     }
 
+    /// «?» — Windows не назвала номер загрузки: тогда любую оставшуюся метку считаем падением.
+    fn boot() -> String {
+        crate::win::boot_id().map_or("?".into(), |b| b.to_string())
+    }
+
+    /// Поставить метку. Пишем прямо в файл и ждём диск: даже пустой файл после синего экрана — уже знак.
     pub fn trying() -> bool {
         file().exists()
-            || crate::win::write_atomic(&file(), crate::win::boot_id().to_string().as_bytes())
+            || std::fs::File::create(file())
+                .and_then(|mut f| {
+                    f.write_all(boot().as_bytes())?;
+                    f.sync_all()
+                })
                 .is_ok()
     }
 
+    /// Напряжение снова заводское. Метку прошлой загрузки не трогаем: о падении ещё не сказали.
     pub fn settled() {
+        if std::fs::read_to_string(file()).is_ok_and(|b| b == boot()) {
+            forget();
+        }
+    }
+
+    /// Профили исправлены и сохранены.
+    pub fn forget() {
         let _ = std::fs::remove_file(file());
     }
 
     pub fn crashed() -> bool {
-        std::fs::read_to_string(file()).is_ok_and(|b| b.trim() != crate::win::boot_id().to_string())
+        std::fs::read_to_string(file()).is_ok_and(|b| is_crash(&b, &boot()))
+    }
+
+    pub(super) fn is_crash(mark: &str, boot: &str) -> bool {
+        boot == "?" || mark.trim() != boot
     }
 }
 
 /// Схему питания вернуть можно и без рабочего потока: после сбоя программы, при удалении.
 pub fn restore_power_plan() -> Result<(), String> {
-    let mut plan = PowerPlan::open();
-    let _ = plan.apply(&Wanted::default());
-    plan.restore()
+    PowerPlan::open().restore()
 }
 
 #[cfg(test)]
@@ -489,6 +538,17 @@ mod tests {
             with_frequency(Reason::Long, 3800, 60.0, Some(3800)),
             Reason::Long
         );
+    }
+
+    #[test]
+    fn mark_from_another_boot_means_a_crash() {
+        assert!(!voltage::is_crash("57", "57"));
+        assert!(voltage::is_crash("57", "58"));
+        assert!(
+            voltage::is_crash("", "58"),
+            "упала, не успев дописать метку"
+        );
+        assert!(voltage::is_crash("?", "?"));
     }
 
     #[test]

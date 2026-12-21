@@ -214,6 +214,11 @@ fn physical_cores() -> Vec<Vec<(u16, u32)>> {
 }
 
 /// Базовая частота по реестру Windows, МГц.
+/// Базовая частота с точностью до 100 МГц: Windows пишет 3793 вместо 3800.
+pub fn base_mhz() -> u32 {
+    (registry_mhz().unwrap_or(0) + 50) / 100 * 100
+}
+
 pub fn registry_mhz() -> Option<u32> {
     crate::win::reg_dword(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0", "~MHz")
         .filter(|v| (400..=8000).contains(v))

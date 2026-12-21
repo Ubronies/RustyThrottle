@@ -111,11 +111,17 @@ pub fn fit(p: &mut Preset, i: &Info) {
     p.voltage_mv = p
         .voltage_mv
         .map(|v| v.clamp(*VOLTAGE.start(), *VOLTAGE.end()))
-        .filter(|v| *v != 0 && i.voltage);
+        .filter(|v| *v != 0);
     p.name = p.name.trim().chars().take(24).collect();
     if p.name.is_empty() {
         p.name = "Профиль".into();
     }
+}
+
+pub fn fitted(p: &Preset, i: &Info) -> Preset {
+    let mut p = p.clone();
+    fit(&mut p, i);
+    p
 }
 
 /// Ниже 1 ГГц Windows еле ворочается: левый край ползунка частоты.
@@ -123,18 +129,22 @@ pub fn freq_min(i: &Info) -> u32 {
     1000.min(i.base_mhz.max(400))
 }
 
+/// Подрезаем перед самой записью: сохранённый профиль остаётся целым, даже если сегодня процессор
+/// назвал пределы ниже обычных (тихий режим BIOS, работа от батареи).
 pub fn limits(p: &Preset, i: &Info) -> Limits {
+    let p = fitted(p, i);
     Limits {
         pl1: i.watts.then_some(p.pl1),
         pl2: i.watts.then_some(p.pl2),
         temp: i.temp.then_some(p.max_temp_c),
         freq_mhz: p.freq_mhz,
-        voltage_mv: p.voltage_mv,
+        voltage_mv: p.voltage_mv.filter(|_| i.voltage),
     }
 }
 
 /// Что из профиля держит схема питания Windows. `cpu_holds_freq` — частоту уже держит сам процессор.
 pub fn windows(p: &Preset, i: &Info, cpu_holds_freq: bool) -> Wanted {
+    let p = fitted(p, i);
     Wanted {
         freq_mhz: p.freq_mhz.filter(|_| !cpu_holds_freq),
         // на AMD потолок не выше базовой частоты Windows держит, только если выключить буст
@@ -145,6 +155,7 @@ pub fn windows(p: &Preset, i: &Info, cpu_holds_freq: bool) -> Wanted {
 
 /// «35 Вт, до 85°» под именем профиля.
 pub fn subtitle(p: &Preset, i: &Info) -> String {
+    let p = fitted(p, i);
     match (i.watts, i.temp, p.hold_temp) {
         (true, true, true) => format!("держит {}°", p.max_temp_c),
         (true, true, false) => format!("{} Вт, до {}°", p.pl1, p.max_temp_c),
@@ -273,6 +284,27 @@ pub mod tests {
         };
         fit(&mut low, &core(65, 3000, 5000));
         assert_eq!((low.freq_mhz, low.voltage_mv), (Some(1000), Some(-150)));
+    }
+
+    #[test]
+    fn limits_are_cut_on_the_way_to_the_cpu() {
+        let p = Preset {
+            pl1: 54,
+            pl2: 65,
+            max_temp_c: 95,
+            freq_mhz: Some(0),
+            voltage_mv: Some(-60),
+            ..Default::default()
+        };
+        let quiet = Info {
+            pl_max: 30,
+            ..ryzen()
+        };
+        let l = limits(&p, &quiet);
+        assert_eq!((l.pl1, l.pl2, l.voltage_mv), (Some(30), Some(30), None));
+        // «0 МГц» из старых настроек в схеме питания значило бы «без потолка»
+        assert_eq!(windows(&p, &quiet, false).freq_mhz, Some(3800));
+        assert_eq!(limits(&p, &core(65, 3000, 5000)).voltage_mv, Some(-60));
     }
 
     #[test]

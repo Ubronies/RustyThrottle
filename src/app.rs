@@ -10,7 +10,7 @@ use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel};
 
 use crate::config::{self, AppRule, Config, Loaded, Preset};
 use crate::engine::{self, Engine, Event, Sample, Watch};
-use crate::explain::{self, Limit};
+use crate::explain;
 use crate::history::{self, History, Point};
 use crate::hw::{Info, Reason};
 use crate::icon::Look;
@@ -32,6 +32,8 @@ pub struct App {
     /// Ползунок двигают: применяем и сохраняем, когда он остановится.
     settle: Timer,
     visible: Cell<bool>,
+    /// Знак «окно живо» и ежедневная проверка обновлений.
+    _timers: [Timer; 2],
 }
 
 thread_local! {
@@ -124,16 +126,33 @@ impl State {
         self.cfg.presets.get(self.cfg.active?)
     }
 
-    fn save(&mut self) {
-        if self.read_only || self.temporary {
-            return;
+    /// true — настройки на диске.
+    fn save(&mut self) -> bool {
+        if self.read_only {
+            return false;
         }
-        if let Err(e) = config::save(&config::path(), &self.cfg) {
-            win::log(&format!("настройки не сохранились: {e}"));
-            self.notice = Some((
-                "Настройки не сохранились: диск переполнен или закрыт для записи.".into(),
-                true,
-            ));
+        let mut c = self.cfg.clone();
+        c.active = self.auto.lasting(c.active);
+        if self.temporary {
+            c.presets.clear();
+        }
+        match config::save(&config::path(), &c) {
+            Ok(()) => true,
+            Err(e) => {
+                win::log(&format!("настройки не сохранились: {e}"));
+                self.notice = Some((
+                    "Настройки не сохранились: диск переполнен или закрыт для записи.".into(),
+                    true,
+                ));
+                false
+            }
+        }
+    }
+
+    /// Профиль сменился — итог проверки был бы ни о чём.
+    fn stop_test(&mut self) {
+        if self.test.take().is_some() {
+            self.test_note = "Профиль изменился, проверка остановлена.".into();
         }
     }
 }
@@ -149,19 +168,35 @@ pub fn run(args: Args) {
             return;
         }
     };
-    if args.after_update {
-        updater::tell_ready();
-        crate::start::part_with(args.old_pid);
+    // остальное — уже внутри цикла окна: он завёлся, значит, новая версия жива и прежнюю можно отпускать
+    Timer::single_shot(Duration::ZERO, move || begin(window, args));
+    if let Err(e) = slint::run_event_loop_until_quit() {
+        win::log(&format!("цикл окна закончился ошибкой: {e}"));
     }
-    let Some(_only) = crate::start::claim(&args) else {
+    if with(|a| a.quit(true)).is_some() {
+        // выход идёт в своём потоке: он и завершит процесс
+        std::thread::sleep(Duration::from_secs(30));
+    }
+}
+
+fn begin(window: MainWindow, args: Args) {
+    if let (true, Some(old)) = (args.after_update, args.old_pid) {
+        updater::tell_ready(old);
+        crate::start::part_with(&[old]);
+    }
+    let Some(only) = crate::start::claim(&args) else {
+        let _ = slint::quit_event_loop();
         return;
     };
+    // блокировка второй копии живёт столько же, сколько процесс
+    std::mem::forget(only);
     win::log(&format!("запуск {}", env!("CARGO_PKG_VERSION")));
-    setup::sweep();
 
     let mut state = State::new(Config::default());
+    state.info = engine::windows_only();
+    let mut first_run = false;
     match config::load(&config::path()) {
-        Loaded::Fresh => {}
+        Loaded::Fresh => first_run = true,
         Loaded::Ok(c) => state.cfg = c,
         Loaded::Broken => {
             state.notice = Some((
@@ -179,10 +214,12 @@ pub fn run(args: Args) {
         }
     }
     if args.moved {
-        state.notice = Some((
-            "Программа переехала в Program Files, профили на месте, старые копии удалены.".into(),
-            false,
-        ));
+        let text = match first_run {
+            false => "Программа переехала в Program Files, профили на месте, старые копии удалены.",
+            true if setup::kept_config().exists() => "Программа переехала в Program Files. Прежние профили не прочитались, поэтому созданы новые; старый файл лежит рядом с журналами.",
+            true => "Программа переехала в Program Files, старые копии удалены.",
+        };
+        state.notice = Some((text.into(), false));
     }
     if engine::voltage::crashed() {
         win::log("Windows упала при сниженном напряжении, возвращаю заводское");
@@ -191,8 +228,9 @@ pub fn run(args: Args) {
             .presets
             .iter_mut()
             .for_each(|p| p.voltage_mv = None);
-        state.save();
-        engine::voltage::settled();
+        if state.save() {
+            engine::voltage::forget();
+        }
         state.notice = Some((
             "Windows упала при сниженном напряжении, поэтому программа вернула заводское.".into(),
             true,
@@ -201,12 +239,18 @@ pub fn run(args: Args) {
 
     let engine = Engine::start(|e| post(move |a| a.on_event(e)));
     engine.send(engine::Cmd::Keep(state.cfg.keep));
+    let (beat, daily) = (Timer::default(), Timer::default());
+    beat.start(TimerMode::Repeated, Duration::from_secs(3), shell::beat);
+    daily.start(TimerMode::Repeated, Duration::from_secs(24 * 3600), || {
+        with(|a| a.check_update(false));
+    });
     let app = std::rc::Rc::new(App {
         window,
         engine: engine.clone(),
         state: RefCell::new(state),
         settle: Timer::default(),
         visible: Cell::new(false),
+        _timers: [beat, daily],
     });
     APP.with(|a| *a.borrow_mut() = Some(app.clone()));
     app.connect();
@@ -227,16 +271,12 @@ pub fn run(args: Args) {
         app.show();
     }
 
-    let beat = Timer::default();
-    beat.start(TimerMode::Repeated, Duration::from_secs(3), shell::beat);
-    let daily = Timer::default();
-    daily.start(TimerMode::Repeated, Duration::from_secs(24 * 3600), || {
-        with(|a| a.check_update(false));
-    });
     app.check_update(false);
     std::thread::spawn(move || {
+        // прежняя копия или установщик: пока они работают, их файлы не удалить
+        crate::start::part_with(args.old_pid.as_slice());
+        setup::sweep();
         if args.moved {
-            crate::start::part_with(args.old_pid);
             setup::remove_old();
         }
         setup::refresh_registration();
@@ -246,12 +286,6 @@ pub fn run(args: Args) {
             a.redraw();
         });
     });
-    if let Err(e) = slint::run_event_loop_until_quit() {
-        win::log(&format!("цикл окна закончился ошибкой: {e}"));
-    }
-    app.quit(true);
-    // выход идёт в своём потоке: он и завершит процесс
-    std::thread::sleep(Duration::from_secs(30));
 }
 
 /// Завершить процесс немедленно. Обычный выход ждал бы поток, застрявший в драйвере, — именно так
@@ -264,6 +298,18 @@ fn end_process() -> ! {
 }
 
 impl App {
+    /// Выйти по просьбе пользователя. Пока новая версия встаёт на место, выход оставил бы нас без exe.
+    fn leave(&self) {
+        if matches!(self.state.borrow().update, Update::Installing { step, .. } if step > 0) {
+            shell::notify(
+                "Ставлю новую версию",
+                "Это несколько секунд, потом можно выйти.",
+            );
+            return;
+        }
+        self.quit(true);
+    }
+
     /// Выйти. `restore` — вернуть заводские лимиты (нет — когда нас сменяет новая версия).
     fn quit(&self, restore: bool) {
         static LEAVING: AtomicBool = AtomicBool::new(false);
@@ -389,8 +435,10 @@ impl App {
             }
             _ => {}
         }
-        g.set_page(page);
-        self.window.invoke_scroll_top();
+        if g.get_page() != page {
+            g.set_page(page);
+            self.window.invoke_scroll_top();
+        }
         self.redraw();
         self.watch();
     }
@@ -488,7 +536,7 @@ impl App {
                 if a.state.borrow().cfg.close_to_tray {
                     a.hide();
                 } else {
-                    a.quit(true);
+                    a.leave();
                 }
             });
             slint::CloseRequestResponse::KeepWindowShown
@@ -499,7 +547,10 @@ impl App {
 
     /// Отдать действующий профиль рабочему потоку.
     fn apply(&self) {
-        let p = self.state.borrow().active().cloned();
+        let s = self.state.borrow();
+        // диск переехал в другой ПК: чужой профиль не пишем, дождёмся своего
+        let ours = s.cfg.cpu.is_empty() || s.cfg.cpu == s.info.cpu;
+        let p = s.active().filter(|_| ours).cloned();
         self.engine.send(engine::Cmd::Apply(p));
     }
 
@@ -513,6 +564,7 @@ impl App {
             }
             s.cfg.active = Some(i);
             s.auto.chosen_by_hand(i);
+            s.stop_test();
             s.save();
         }
         self.after_switch();
@@ -536,6 +588,7 @@ impl App {
                 return;
             };
             f(p, &info);
+            s.stop_test();
         }
         self.settle
             .start(TimerMode::SingleShot, Duration::from_millis(250), || {
@@ -586,6 +639,7 @@ impl App {
             };
             read_draft(p, &d, &info);
             presets::fit(p, &info);
+            s.stop_test();
             s.save();
         }
         self.after_switch();
@@ -674,14 +728,17 @@ impl App {
                 &format!("{t:.0} °C. Проверьте вентилятор или включите профиль потише."),
             );
         }
-        let Some(i) = s.auto.step(r, s.cfg.active, &now) else {
+        // смена профиля посреди проверки напряжения её бы испортила
+        if s.voltage_test && s.test.is_some() {
+            return;
+        }
+        let Some(to) = s.auto.step(r, s.cfg.active, &now) else {
             return;
         };
-        win::log(&format!(
-            "правило включило профиль «{}»",
-            s.cfg.presets[i].name
-        ));
-        s.cfg.active = Some(i);
+        s.cfg.active = to;
+        let name = s.active().map_or("заводские лимиты", |p| &p.name);
+        win::log(&format!("правило включило: {name}"));
+        s.stop_test();
         s.save();
         self.engine.send(engine::Cmd::Apply(s.active().cloned()));
     }
@@ -695,8 +752,9 @@ impl App {
                 (s.info, s.online) = (info, online);
                 if online {
                     s.offline.clear();
-                    if s.temporary {
-                        (s.temporary, s.cfg.presets, s.cfg.active) = (false, Vec::new(), None);
+                    // настоящие профили вместо временных; выбранный номер остаётся
+                    if std::mem::take(&mut s.temporary) {
+                        s.cfg.presets.clear();
                     }
                     let info = s.info.clone();
                     if s.cfg.fit(&info) {
@@ -712,6 +770,8 @@ impl App {
                 if s.cfg.presets.is_empty() {
                     s.cfg.presets = presets::defaults(&s.info);
                     s.temporary = true;
+                    drop(s);
+                    self.apply();
                 }
             }
             Event::Errors(list) => {
@@ -806,15 +866,17 @@ impl App {
 
     // --- Обновление ---
 
+    /// Проверка сама по себе (`by_hand` = false) на экране не видна и ручной не мешает.
     fn check_update(&self, by_hand: bool) {
-        if matches!(
-            self.state.borrow().update,
-            Update::Checking | Update::Installing { .. }
-        ) {
-            return;
+        match self.state.borrow().update {
+            Update::Installing { .. } => return,
+            Update::Checking if by_hand => return,
+            _ => {}
         }
-        self.state.borrow_mut().update = Update::Checking;
-        self.redraw();
+        if by_hand {
+            self.state.borrow_mut().update = Update::Checking;
+            self.redraw();
+        }
         std::thread::spawn(move || {
             let mut r = updater::latest();
             // сразу после входа в Windows сети ещё нет
@@ -832,6 +894,9 @@ impl App {
     fn on_release(&self, r: Result<Option<Release>, String>, by_hand: bool) {
         {
             let mut s = self.state.borrow_mut();
+            if matches!(s.update, Update::Installing { .. }) {
+                return;
+            }
             s.update = match r {
                 Ok(Some(r)) if updater::is_newer(&r.version, env!("CARGO_PKG_VERSION")) => {
                     if s.cfg.told_version != r.version {
@@ -849,7 +914,7 @@ impl App {
                 Err(e) if by_hand => Update::Failed(e),
                 Err(e) => {
                     win::log(&format!("обновления не проверились: {e}"));
-                    Update::Unknown
+                    return;
                 }
             };
         }
@@ -903,7 +968,7 @@ pub fn connect_common(g: &Ui) {
         with(|a| a.choose(i as usize));
     });
     g.on_show_main(|| act(App::show));
-    g.on_quit(|| act(|a| a.quit(true)));
+    g.on_quit(|| act(App::leave));
 }
 
 fn append(path: &std::path::Path, line: &str) -> std::io::Result<()> {
@@ -962,6 +1027,7 @@ fn freq_max(i: &Info) -> u32 {
 }
 
 fn draft(p: &Preset, i: &Info) -> ui::Draft {
+    let p = presets::fitted(p, i);
     ui::Draft {
         name: p.name.as_str().into(),
         accent: p.accent.into(),
@@ -1405,7 +1471,7 @@ fn fill_update(g: &Ui, s: &State) {
     if state == 4 {
         let names = [
             "Скачиваю",
-            "Проверяю подпись файла и ставлю на место",
+            "Проверяю контрольную сумму и ставлю на место",
             "Запускаю новую версию",
         ];
         let rows = names.iter().enumerate().map(|(i, n)| ui::StepRow {
@@ -1425,19 +1491,6 @@ fn fill_update(g: &Ui, s: &State) {
                 r.state = 3;
                 m.set_row_data(i, r);
             }
-        }
-    }
-}
-
-/// Пределы профиля для подсказок, пока измерений ещё не было.
-impl From<(&Preset, &Info)> for Limit {
-    fn from((p, i): (&Preset, &Info)) -> Self {
-        let l = presets::limits(p, i);
-        Self {
-            pl1: l.pl1,
-            pl2: l.pl2,
-            temp: l.temp,
-            freq_mhz: l.freq_mhz,
         }
     }
 }
@@ -1494,7 +1547,12 @@ mod tests {
             mhz: 3480,
             load: 42.0,
             reason: Reason::Long,
-            limit: Limit::from((s.active().unwrap(), &s.info)),
+            limit: explain::Limit {
+                pl1: Some(35),
+                pl2: Some(45),
+                temp: Some(85),
+                freq_mhz: None,
+            },
             cores: vec![
                 core(61.0, 4120),
                 core(16.0, 2710),
@@ -1510,7 +1568,6 @@ mod tests {
             preset: preset.into(),
             speed,
             temp,
-            top_temp: temp,
             watts,
             mhz,
             errors: 0,
@@ -1597,6 +1654,9 @@ mod tests {
         assert!(s.finish_test(bad));
         assert!(!s.finish_test(Outcome::default()));
         assert!(s.test_note.contains("без ошибок"));
+        s.test = Some(Test::start("Баланс".into(), Duration::from_secs(60)));
+        s.stop_test();
+        assert!(s.test.is_none() && s.test_note.contains("изменился"));
     }
 
     /// Все страницы программным рендером без окон: `cargo test screens -- --ignored` → target/screens/*.ppm.

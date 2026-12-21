@@ -94,7 +94,13 @@ pub fn https_get(url: &str, mut progress: impl FnMut(u64, u64)) -> Result<Vec<u8
             }
         }
     }
-    let err = |what: &str| format!("{what}: ошибка {}", std::io::Error::last_os_error());
+    let err = |what: &str| match std::io::Error::last_os_error() {
+        // у кодов WinHTTP нет описаний в Windows, а смысл у них один
+        e if matches!(e.raw_os_error(), Some(12000..=12200)) => {
+            format!("Нет связи с GitHub (код {})", e.raw_os_error().unwrap_or(0))
+        }
+        e => format!("{what}: {e}"),
+    };
     // SAFETY: строки с NUL живут до конца функции, хэндлы закрывает H
     unsafe {
         let s = H(WinHttpOpen(
@@ -242,6 +248,8 @@ pub fn launch_new(minimized: bool) -> Result<(), String> {
         Ok(()) => Err(format!("{e} Прежняя версия на месте.")),
         Err(x) => Err(format!("{e} Вернуть прежнюю не удалось: {x}")),
     };
+    let ready = ready_file(std::process::id());
+    let _ = std::fs::remove_file(&ready);
     let mut cmd = std::process::Command::new(crate::setup::exe());
     cmd.current_dir(crate::win::system32())
         .args(["--after-update", &std::process::id().to_string()]);
@@ -253,7 +261,6 @@ pub fn launch_new(minimized: bool) -> Result<(), String> {
         Ok(c) => c,
         Err(e) => return undo(format!("Новая версия не запустилась: {e}.")),
     };
-    let ready = ready_file(child.id());
     for _ in 0..300 {
         if ready.exists() {
             return Ok(());
@@ -268,14 +275,15 @@ pub fn launch_new(minimized: bool) -> Result<(), String> {
     undo("Новая версия не ответила за 30 секунд.".into())
 }
 
-fn ready_file(pid: u32) -> std::path::PathBuf {
+/// Файл назван номером прежней копии: так его ждут и версия 0.2.15, и все следующие.
+fn ready_file(old: u32) -> std::path::PathBuf {
     let me = std::env::current_exe().unwrap_or_default();
-    me.with_file_name(format!("ready-{pid}"))
+    me.with_file_name(format!("ready-{old}"))
 }
 
 /// Новая копия — старой: «я работаю, можешь выходить». Старая ждёт файл рядом с exe.
-pub fn tell_ready() {
-    if let Err(e) = std::fs::write(ready_file(std::process::id()), b"") {
+pub fn tell_ready(old: u32) {
+    if let Err(e) = std::fs::write(ready_file(old), b"") {
         crate::win::log(&format!("не сказал прежней копии, что запустился: {e}"));
     }
 }
@@ -283,6 +291,17 @@ pub fn tell_ready() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Версия 0.2.15 ждёт рядом с exe файл со СВОИМ номером процесса; не дождалась — откатится.
+    #[test]
+    fn ready_file_is_named_by_the_old_copy() {
+        tell_ready(4242);
+        let file = std::env::current_exe()
+            .unwrap()
+            .with_file_name("ready-4242");
+        assert!(file.exists());
+        std::fs::remove_file(file).unwrap();
+    }
 
     #[test]
     fn rejects_admin_build() {

@@ -69,6 +69,8 @@ pub enum Factory {
         temp: Option<u64>,
         ratios: Option<u64>,
         voltage_mv: Option<i32>,
+        /// Напряжение кэша: BIOS мог задать своё.
+        cache_mv: Option<i32>,
     },
     /// Ватты и °C из таблицы SMU: STAPM, короткий пик, долгий пик, температура.
     Amd {
@@ -93,6 +95,10 @@ pub trait Hardware: Send {
     }
     /// Вернуть заводские значения. false — они неизвестны до перезагрузки.
     fn restore(&mut self) -> bool;
+    /// Напряжение сейчас не заводское (или вернуть его не удалось).
+    fn undervolted(&self) -> bool {
+        false
+    }
     /// Для --selftest: подробности словами.
     fn details(&mut self) -> Vec<String>;
 }
@@ -111,8 +117,10 @@ fn snapshot_file() -> std::path::PathBuf {
 
 /// `now` — то, что стоит в регистрах сейчас.
 pub fn factory(now: Option<Factory>) -> Option<Factory> {
-    let boot = crate::win::boot_id();
-    let saved = std::fs::read(snapshot_file())
+    let Some(boot) = crate::win::boot_id() else {
+        return now;
+    };
+    let saved = crate::win::retry(|| std::fs::read(snapshot_file()))
         .ok()
         .and_then(|b| serde_json::from_slice::<Snapshot>(&b).ok());
     match saved {
@@ -126,7 +134,9 @@ pub fn factory(now: Option<Factory>) -> Option<Factory> {
 
 /// Перед нами в этой загрузке работала старая версия: заводские значения узнаем после перезагрузки.
 pub fn factory_unknown_until_reboot() {
-    remember_factory(crate::win::boot_id(), None);
+    if let Some(boot) = crate::win::boot_id() {
+        remember_factory(boot, None);
+    }
 }
 
 fn remember_factory(boot: u32, factory: Option<Factory>) {

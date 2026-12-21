@@ -69,12 +69,38 @@ impl PowerPlan {
     }
 }
 
+/// Версии до 0.2.15 помнили прежние значения только в памяти: зависла или завершили — и её потолок
+/// частоты с выключенным бустом остались в схеме. Вернуть можно лишь обычные для Windows.
+pub fn undo_old_version() -> Result<(), String> {
+    undo(&mut Windows)
+}
+
+fn undo(w: &mut impl Store) -> Result<(), String> {
+    /// «Агрессивный» — так буст настроен в Windows с завода.
+    const BOOST_ON: u32 = 2;
+    let scheme = w.active()?;
+    for key in FREQ_MAX {
+        if w.read(scheme, key).is_some_and(|v| v != (0, 0)) {
+            w.write(scheme, key, (0, 0))?;
+        }
+    }
+    if w.read(scheme, BOOST) == Some((0, 0)) {
+        w.write(scheme, BOOST, (BOOST_ON, BOOST_ON))?;
+    }
+    w.activate(scheme)
+}
+
 impl<S: Store> Plan<S> {
     fn open(store: S, file: PathBuf) -> Self {
-        let saved = std::fs::read(&file)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+        let saved = match crate::win::retry(|| std::fs::read(&file)) {
+            Ok(b) => serde_json::from_slice(&b).unwrap_or_default(),
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    crate::win::log(&format!("прежняя схема питания не прочиталась: {e}"));
+                }
+                Saved::default()
+            }
+        };
         Self { store, saved, file }
     }
 
@@ -113,7 +139,13 @@ impl<S: Store> Plan<S> {
                     .entry(hex(scheme))
                     .or_default()
                     .insert(hex(key), now);
-                self.save()?;
+                if let Err(e) = self.save() {
+                    // без записи на диске не трогаем: после сбоя вернуть было бы нечего
+                    if let Some(m) = self.saved.get_mut(&hex(scheme)) {
+                        m.remove(&hex(key));
+                    }
+                    return Err(e);
+                }
             }
             self.store.write(scheme, key, target)?;
             changed = true;

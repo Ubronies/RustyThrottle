@@ -114,10 +114,11 @@ fn show(app: &App) -> Result<(), slint::PlatformError> {
         (SIZE.1 * scale).round() as i32,
     );
     let (x, y) = shell::place(icon, work, size);
+    // место нужно до создания: иначе окно родилось бы как главное
+    PLACE.with(|p| p.set(Some((x, y, size.0 as u32, size.1 as u32))));
     let w = Popup::new()?;
     app::connect_common(&w.global::<Ui>());
     w.on_dismiss(close);
-    PLACE.with(|p| p.set(Some((x, y, size.0 as u32, size.1 as u32))));
     WINDOW.with(|c| *c.borrow_mut() = Some(w.clone_strong()));
     app.redraw();
     app.watch();
@@ -125,6 +126,8 @@ fn show(app: &App) -> Result<(), slint::PlatformError> {
         close();
         return Err(e);
     }
+    // не понадобилось — не оставляем следующему окну
+    PLACE.with(|p| p.set(None));
     w.window().set_position(slint::PhysicalPosition::new(x, y));
     to_front(w.window());
     // о потере фокуса Slint не сообщает — смотрим сами

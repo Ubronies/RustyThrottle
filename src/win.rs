@@ -74,12 +74,11 @@ pub fn system_tool(name: &str) -> std::process::Command {
 }
 
 /// Номер загрузки Windows: по нему видно, что регистры с прошлого запуска не сбрасывались.
-pub fn boot_id() -> u32 {
+pub fn boot_id() -> Option<u32> {
     reg_dword(
         r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters",
         "BootId",
     )
-    .unwrap_or(0)
 }
 
 pub fn reg_dword(key: &str, value: &str) -> Option<u32> {
@@ -239,6 +238,23 @@ pub fn light_taskbar() -> bool {
     r == 0 && v == 1
 }
 
+/// Не ходить по ссылкам на папки, которые создал обычный пользователь: мы пишем и удаляем
+/// с правами администратора, и такая ссылка увела бы нас в чужое место.
+pub fn ignore_foreign_links() {
+    use windows_sys::Win32::System::Threading::{
+        ProcessRedirectionTrustPolicy, SetProcessMitigationPolicy,
+    };
+    let enforce = 1u32;
+    // SAFETY: буфер на 4 байта. Старая Windows этой защиты не знает и просто вернёт ошибку
+    unsafe {
+        SetProcessMitigationPolicy(
+            ProcessRedirectionTrustPolicy,
+            (&enforce as *const u32).cast(),
+            4,
+        )
+    };
+}
+
 pub fn is_elevated() -> bool {
     use windows_sys::Win32::Security::{
         GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
@@ -277,7 +293,25 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .and_then(|_| f.sync_all())
         .map_err(fail)?;
     drop(f);
-    retry(|| std::fs::rename(&tmp, path)).map_err(fail)
+    retry(|| rename_now(&tmp, path)).map_err(fail)
+}
+
+/// Переименовать и дождаться, пока это окажется на диске: обычное переименование Windows
+/// откладывает, и синий экран вернул бы прежний файл.
+fn rename_now(from: &Path, to: &Path) -> std::io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+    let (from, to) = (
+        wide(&from.display().to_string()),
+        wide(&to.display().to_string()),
+    );
+    let flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
+    // SAFETY: строки с NUL живут до конца вызова
+    match unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), flags) } {
+        0 => Err(std::io::Error::last_os_error()),
+        _ => Ok(()),
+    }
 }
 
 /// Антивирус держит только что созданный файл доли секунды: повторяем «доступ запрещён» и «файл занят».
@@ -359,7 +393,7 @@ mod tests {
             Path::new(r"C:\Program Files\A.exe"),
             Path::new(r"c:\PROGRAM files\a.EXE")
         ));
-        assert_ne!(boot_id(), 0);
+        assert!(boot_id().is_some());
         assert!(system32().with_file_name("explorer.exe").exists());
         assert!(session_user().is_some_and(|u| u.contains('\\')));
     }

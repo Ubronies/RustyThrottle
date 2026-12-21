@@ -11,7 +11,6 @@ pub struct Outcome {
     /// Миллионов блоков расчёта в секунду — «скорость», сравнима только на этом же ПК.
     pub speed: f32,
     pub temp: f32,
-    pub top_temp: f32,
     pub watts: f32,
     pub mhz: f32,
     /// Расчёт разошёлся с эталоном: процессор ошибается, напряжение слишком низкое.
@@ -31,7 +30,6 @@ pub struct Test {
     length: Duration,
     tail: Option<(Instant, u64)>,
     seen: Vec<(f32, f32, f32)>,
-    top: f32,
 }
 
 impl Test {
@@ -53,13 +51,11 @@ impl Test {
             length,
             tail: None,
             seen: Vec::new(),
-            top: 0.0,
         }
     }
 
     /// Очередное измерение. Some — проверка закончена.
     pub fn sample(&mut self, temp: Option<f32>, watts: Option<f32>, mhz: u32) -> Option<Outcome> {
-        self.top = self.top.max(temp.unwrap_or(0.0));
         let past = self.started.elapsed();
         let done = self.shared.blocks.load(Ordering::Relaxed);
         if past >= self.length * 2 / 3 {
@@ -80,7 +76,6 @@ impl Test {
             preset: self.preset.clone(),
             speed: ((done - from) as f64 / at.elapsed().as_secs_f64().max(0.001) / 1000.0) as f32,
             temp: mean(|s| s.0),
-            top_temp: self.top,
             watts: mean(|s| s.1),
             mhz: mean(|s| s.2),
             errors: self.errors(),
@@ -173,10 +168,7 @@ mod tests {
             }
         };
         assert!(r.speed > 0.0 && r.errors == 0, "{r:?}");
-        assert_eq!(
-            (r.temp, r.watts, r.mhz, r.top_temp),
-            (60.0, 30.0, 4000.0, 60.0)
-        );
+        assert_eq!((r.temp, r.watts, r.mhz), (60.0, 30.0, 4000.0));
         assert_eq!(t.progress(), 1.0);
     }
 }
