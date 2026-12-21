@@ -40,6 +40,8 @@ pub struct App {
     visible: Cell<bool>,
     /// Какой профиль открыт на странице «Профиль».
     editing: Cell<usize>,
+    /// О какой ошибке уже сказали у часов.
+    told: RefCell<String>,
     /// Знак «окно живо» и ежедневная проверка обновлений.
     _timers: [Timer; 2],
 }
@@ -192,6 +194,12 @@ impl State {
             self.tune_note = "Подбор остановлен, профили прежние.".into();
         }
     }
+
+    /// Правила больше не работают: временное не закончилось бы никогда, поэтому возвращаем профиль до него.
+    fn leave_rules(&mut self) {
+        self.cfg.active = self.auto.lasting(self.cfg.active);
+        self.auto = Auto::default();
+    }
 }
 
 // --- Запуск и выход ---
@@ -303,6 +311,7 @@ fn begin((window, classic): (MainWindow, ClassicWindow), args: Args) {
         settle: Timer::default(),
         visible: Cell::new(false),
         editing: Cell::new(0),
+        told: RefCell::default(),
         _timers: [beat, daily],
     });
     APP.with(|a| *a.borrow_mut() = Some(app.clone()));
@@ -475,6 +484,9 @@ impl App {
             // проверки и запись измерений в простом окне не видны и не остановить
             s.stop_test();
             s.log = None;
+            if !s.cfg.extended {
+                s.leave_rules();
+            }
             s.save();
             lang::set(s.cfg.language());
             lang::select_ui();
@@ -540,6 +552,7 @@ impl App {
     /// Перерисовать всё, что сейчас на экране.
     pub fn redraw(&self) {
         let s = self.state.borrow();
+        self.tell_trouble(&s);
         if self.visible.get() && !self.on_screen(|w| w.is_minimized()) {
             if s.cfg.extended {
                 fill(&self.window.global::<Ui>(), &s);
@@ -548,6 +561,17 @@ impl App {
             }
         }
         popup::fill_with(|g| fill(g, &s), |w| classic::fill_popup(w, &s));
+    }
+
+    /// В простом окне ошибка написана только внизу «Дополнительно», поэтому говорим о ней ещё и у часов.
+    /// Один раз: рабочий поток повторяет её после каждого движения ползунка.
+    fn tell_trouble(&self, s: &State) {
+        let bad = s.notice.as_ref().filter(|n| n.1 && !s.cfg.extended);
+        let text = bad.map_or("", |n| &n.0);
+        if !text.is_empty() && *self.told.borrow() != text {
+            shell::notify("RustyThrottle", text);
+            self.told.replace(text.into());
+        }
     }
 
     fn open(&self, page: Page) {
@@ -726,6 +750,11 @@ impl App {
                 return false;
             }
             s.cfg.active = Some(i);
+            if !s.cfg.extended {
+                // закрыть сообщение в простом окне нечем; новый профиль не записался — скажем заново
+                s.notice = None;
+                self.told.take();
+            }
             s.auto.chosen_by_hand(i);
             s.stop_test();
             s.save();
@@ -738,6 +767,7 @@ impl App {
     pub fn update(&self, f: impl FnOnce(&mut State)) {
         {
             let mut s = self.state.borrow_mut();
+            s.notice = None;
             f(&mut s);
             s.save();
             self.engine.send(engine::Cmd::Keep(s.cfg.keep));
@@ -844,41 +874,19 @@ impl App {
                 s.dust = Dust::default();
                 Dust::forget();
             }
+            "autostart" => {
+                s.autostart = !s.autostart;
+                switch_task(false, s.autostart);
+            }
             "before-login" => {
                 s.before_login = !s.before_login;
-                let on = s.before_login;
-                std::thread::spawn(move || {
-                    let r = setup::autostart::BOOT.set(on);
-                    let now = setup::autostart::BOOT.enabled();
-                    post(move |a| {
-                        a.state.borrow_mut().before_login = now;
-                        match r {
-                            Err(e) => a.say(&format!("Запуск до входа не переключился: {e}"), true),
-                            Ok(()) => a.redraw(),
-                        }
-                    });
-                });
+                switch_task(true, s.before_login);
             }
             "close-to-tray" => c.close_to_tray = !c.close_to_tray,
             "digits" => c.tray_digits = !c.tray_digits,
             "keep" => {
                 c.keep = !c.keep;
                 self.engine.send(engine::Cmd::Keep(c.keep));
-            }
-            "autostart" => {
-                s.autostart = !s.autostart;
-                let on = s.autostart;
-                std::thread::spawn(move || {
-                    let r = setup::autostart::LOGON.set(on);
-                    let now = setup::autostart::LOGON.enabled();
-                    post(move |a| {
-                        a.state.borrow_mut().autostart = now;
-                        match r {
-                            Err(e) => a.say(&format!("Автозапуск не переключился: {e}"), true),
-                            Ok(()) => a.redraw(),
-                        }
-                    });
-                });
             }
             "logging" => {
                 s.log = match s.log.take() {
@@ -1024,6 +1032,11 @@ impl App {
                     );
                 }
             }
+            let trouble = s.tune.as_ref().and_then(|_| tune::trouble(s.online, rules::on_battery()));
+            if let Some(why) = trouble {
+                (s.tune, next) = (None, true);
+                s.tune_note = why.into();
+            }
             if let Some(tune) = &mut s.tune {
                 match tune.sample(x.temp, x.watts, x.mhz) {
                     Progress::Going => {}
@@ -1031,7 +1044,10 @@ impl App {
                     Progress::Done(r) => {
                         (s.tune, next) = (None, true);
                         match r {
-                            Ok(c) => s.tuned = Some(c),
+                            Ok(c) => {
+                                s.tuned = Some(c);
+                                s.tune_note = tune::capped(&s.cfg.presets);
+                            }
                             Err(e) => s.tune_note = e.into(),
                         }
                     }
@@ -1348,6 +1364,31 @@ impl State {
         self.after = Some(r);
         false
     }
+}
+
+/// Включить или убрать задачу планировщика: при входе или до него (`early`). Отвечает он не сразу,
+/// поэтому в стороне, а потом показываем, что вышло на самом деле.
+fn switch_task(early: bool, on: bool) {
+    std::thread::spawn(move || {
+        let (task, failed) = if early {
+            (setup::autostart::BOOT, "Запуск до входа не переключился")
+        } else {
+            (setup::autostart::LOGON, "Автозапуск не переключился")
+        };
+        let r = task.set(on);
+        let now = task.enabled();
+        post(move |a| {
+            {
+                let mut s = a.state.borrow_mut();
+                let shown = if early { &mut s.before_login } else { &mut s.autostart };
+                *shown = now;
+            }
+            match r {
+                Err(e) => a.say(&format!("{failed}: {e}"), true),
+                Ok(()) => a.redraw(),
+            }
+        });
+    });
 }
 
 // --- Правка профиля ---
@@ -2125,6 +2166,112 @@ pub mod tests {
         assert!(s.test.is_none() && s.test_note.contains("изменился"));
     }
 
+    /// Приложение без Windows: окна в памяти, рабочего потока нет, настройки на диск не пишутся.
+    fn app(extended: bool) -> std::rc::Rc<App> {
+        crate::test_ui::init();
+        let mut state = sample_state();
+        (state.cfg.extended, state.read_only) = (extended, true);
+        let app = std::rc::Rc::new(App {
+            window: MainWindow::new().unwrap(),
+            classic: ClassicWindow::new().unwrap(),
+            engine: Engine::idle(),
+            state: RefCell::new(state),
+            settle: Timer::default(),
+            visible: Cell::new(true),
+            editing: Cell::new(0),
+            told: RefCell::default(),
+            _timers: Default::default(),
+        });
+        APP.with(|a| *a.borrow_mut() = Some(app.clone()));
+        app.connect();
+        app.redraw();
+        app
+    }
+
+    #[test]
+    fn temporary_rule_ends_with_the_extended_look() {
+        let app = app(true);
+        let running = ["blender.exe".to_string()];
+        {
+            let mut s = app.state.borrow_mut();
+            let s = &mut *s;
+            s.cfg.rules.apps = vec![crate::config::AppRule {
+                exe: running[0].clone(),
+                title: "Blender".into(),
+                preset: 2,
+                on: true,
+            }];
+            let now = rules::Now {
+                at: Instant::now(),
+                temp: None,
+                on_battery: None,
+                running: &running,
+            };
+            s.cfg.active = s.auto.step(&s.cfg.rules, s.cfg.active, &now).unwrap();
+            assert_eq!(s.cfg.active, Some(2));
+        }
+        app.switch_look();
+        let s = app.state.borrow();
+        assert_eq!(s.cfg.active, Some(1), "вернулся профиль до правила");
+        // ползунки двигают уже без правил: после перезапуска останется то, что выбрали
+        assert_eq!(s.auto.lasting(None), None);
+    }
+
+    #[test]
+    fn simple_window_shows_what_is_really_held() {
+        let app = app(false);
+        for _ in 0..2 {
+            app.classic.set_pl2_watts(20.0);
+            app.classic.invoke_apply_settings();
+            let held = app.state.borrow().active().unwrap().pl2;
+            assert_eq!((held, app.classic.get_pl2_watts()), (35, 35.0));
+        }
+    }
+
+    #[test]
+    fn simple_window_tells_about_trouble_once() {
+        let app = app(false);
+        app.on_event(Event::Errors(vec!["лимит не записался".into()]));
+        assert_eq!(*app.told.borrow(), "лимит не записался");
+        app.choose(0);
+        assert!(app.state.borrow().notice.is_none() && app.told.borrow().is_empty());
+        let app = self::app(true);
+        app.on_event(Event::Errors(vec!["лимит не записался".into()]));
+        assert!(app.told.borrow().is_empty(), "там сообщение видно и так");
+    }
+
+    #[test]
+    fn tuning_stops_without_the_driver() {
+        let app = app(true);
+        {
+            let mut s = app.state.borrow_mut();
+            s.tune = Some(Tune::start(&s.info));
+        }
+        app.on_event(Event::Offline("драйвер пропал".into()));
+        app.on_event(Event::Sample(Sample::default()));
+        let s = app.state.borrow();
+        assert!(s.tune.is_none() && s.tuned.is_none());
+        assert!(s.tune_note.contains("драйвер"), "{}", s.tune_note);
+    }
+
+    #[test]
+    fn saved_tuning_opens_the_main_page() {
+        let app = app(true);
+        let g = app.window.global::<Ui>();
+        for (yes, page) in [(false, Page::Cores), (true, Page::Main)] {
+            let choice = |watts| Choice {
+                watts,
+                temp: 60.0,
+                speed: 0.9,
+            };
+            app.open(Page::Cores);
+            app.state.borrow_mut().tuned = Some([choice(21), choice(31), choice(41)]);
+            g.invoke_end_tune(yes);
+            assert_eq!(g.get_page(), page);
+        }
+        assert_eq!(app.state.borrow().cfg.presets[0].pl1, 21);
+    }
+
     /// Все страницы программным рендером без окон: `cargo test screens -- --ignored` → target/screens/*.ppm.
     #[test]
     #[ignore]
@@ -2147,6 +2294,7 @@ pub mod tests {
             choice(32, 71.0, 0.91),
             choice(45, 84.0, 1.0),
         ]);
+        s.tune_note = tune::capped(&s.cfg.presets);
         let w = MainWindow::new().unwrap();
         lang::select_ui();
         let g = w.global::<Ui>();

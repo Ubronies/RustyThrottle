@@ -109,6 +109,7 @@ impl<S: Store> Plan<S> {
     fn apply(&mut self, w: &Wanted) -> Result<(), String> {
         let scheme = self.store.active()?;
         let mut changed = false;
+        let mut returned = Vec::new();
         let freq = w.freq_mhz.unwrap_or(0);
         let values = [
             (FREQ_MAX[0], w.freq_mhz.map(|_| freq)),
@@ -129,7 +130,10 @@ impl<S: Store> Plan<S> {
                 .copied();
             let target = match (want, was) {
                 (Some(v), _) => (v, v),
-                (None, Some(was)) => was,
+                (None, Some(was)) => {
+                    returned.push(hex(key));
+                    was
+                }
                 (None, None) => continue,
             };
             if now == target {
@@ -153,6 +157,18 @@ impl<S: Store> Plan<S> {
         }
         if changed {
             self.store.activate(scheme)?;
+        }
+        if !returned.is_empty() {
+            // вернули — забываем: дальше это настройка пользователя, и менять её может только он
+            let before = self.saved.clone();
+            if let Some(m) = self.saved.get_mut(&hex(scheme)) {
+                m.retain(|k, _| !returned.contains(k));
+            }
+            self.saved.retain(|_, m| !m.is_empty());
+            if let Err(e) = self.save() {
+                self.saved = before;
+                return Err(e);
+            }
         }
         Ok(())
     }
@@ -376,6 +392,27 @@ mod tests {
         assert_eq!(p.store.values[&(1, BOOST)], (2, 1));
         assert_eq!(p.store.values[&(1, FREQ_MAX[0])], (2000, 2000));
         p.restore().unwrap();
+    }
+
+    #[test]
+    fn returned_setting_belongs_to_the_user_again() {
+        let mut p = plan("user");
+        let quiet = Wanted {
+            no_boost: true,
+            ..Default::default()
+        };
+        p.apply(&quiet).unwrap();
+        p.apply(&Wanted::default()).unwrap();
+        assert_eq!(p.store.values[&(1, BOOST)], (2, 1));
+        // человек поменял буст сам
+        p.store.values.insert((1, BOOST), (4, 4));
+        p.apply(&Wanted::default()).unwrap();
+        assert_eq!(p.store.values[&(1, BOOST)], (4, 4));
+        // следующий раз исходным считается уже его значение, даже после перезапуска
+        p.apply(&quiet).unwrap();
+        let mut q = Plan::open(std::mem::take(&mut p.store), p.file.clone());
+        q.restore().unwrap();
+        assert_eq!(q.store.values[&(1, BOOST)], (4, 4));
     }
 
     #[test]

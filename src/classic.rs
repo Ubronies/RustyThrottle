@@ -99,6 +99,22 @@ fn stock(i: &Info) -> Preset {
     p
 }
 
+/// Три профиля: свойства у окна и у меню одинаковые, а типы разные.
+macro_rules! show_cards {
+    ($w:expr, $s:expr) => {
+        let [a, b, c] = cards($s);
+        $w.set_preset_name_0(a.0);
+        $w.set_preset_sub_0(a.1);
+        $w.set_preset_accent_c_0(a.2);
+        $w.set_preset_name_1(b.0);
+        $w.set_preset_sub_1(b.1);
+        $w.set_preset_accent_c_1(b.2);
+        $w.set_preset_name_2(c.0);
+        $w.set_preset_sub_2(c.1);
+        $w.set_preset_accent_c_2(c.2);
+    };
+}
+
 pub fn fill(w: &ClassicWindow, s: &State) {
     let (x, i) = (&s.last, &s.info);
     w.set_temperature(x.temp.map_or(0, |t| t.round() as i32));
@@ -175,11 +191,9 @@ fn fill_settings(w: &ClassicWindow, s: &State) -> Values {
     w.set_limits_supported(i.watts && s.online);
     w.set_turbo_supported(i.base_mhz > 0);
     w.set_freq_cap_supported(i.base_mhz > 0);
-    w.set_co_supported(false);
     w.set_fivr_unlocked(i.voltage);
     w.set_tcc_locked(!i.amd && !i.temp);
     w.set_tj_max_c(i.temp_max.into());
-    w.set_base_mhz(i.base_mhz as i32);
     w.set_base_ghz(i.base_mhz as f32 / 1000.0);
     w.set_base_freq_label(format!("база {:.1} ГГц", i.base_mhz as f32 / 1000.0).into());
     w.set_base_ratio(base);
@@ -217,16 +231,7 @@ fn fill_settings(w: &ClassicWindow, s: &State) -> Values {
     w.set_active_preset(active(s));
     w.set_batch_applying(false);
 
-    let [a, b, c] = cards(s);
-    w.set_preset_name_0(a.0);
-    w.set_preset_sub_0(a.1);
-    w.set_preset_accent_c_0(a.2);
-    w.set_preset_name_1(b.0);
-    w.set_preset_sub_1(b.1);
-    w.set_preset_accent_c_1(b.2);
-    w.set_preset_name_2(c.0);
-    w.set_preset_sub_2(c.1);
-    w.set_preset_accent_c_2(c.2);
+    show_cards!(w, s);
     read(w)
 }
 
@@ -237,16 +242,7 @@ pub fn fill_popup(w: &ClassicPopup, s: &State) {
     w.set_current_freq(frequency(x.mhz));
     w.set_driver_ok(s.online);
     w.set_active_preset(active(s));
-    let [a, b, c] = cards(s);
-    w.set_preset_name_0(a.0);
-    w.set_preset_sub_0(a.1);
-    w.set_preset_accent_c_0(a.2);
-    w.set_preset_name_1(b.0);
-    w.set_preset_sub_1(b.1);
-    w.set_preset_accent_c_1(b.2);
-    w.set_preset_name_2(c.0);
-    w.set_preset_sub_2(c.1);
-    w.set_preset_accent_c_2(c.2);
+    show_cards!(w, s);
 }
 
 fn active(s: &State) -> i32 {
@@ -302,18 +298,17 @@ fn status(s: &State) -> (String, i32) {
             why => (format!("Драйвер: {why}"), 3),
         };
     }
-    if let Some((text, bad)) = &s.notice {
-        return (text.clone(), if *bad { 3 } else { 0 });
-    }
     let choked = |why: &str| (format!("● Процессор зажат троттлингом: {why}."), 2);
-    match (s.last.reason, s.active()) {
-        (Reason::Temp, _) => choked("перегрев"),
-        (Reason::Board, _) => choked("внешний сигнал (PROCHOT)"),
-        (_, Some(p)) if s.cfg.active.is_some() => {
+    match (&s.notice, s.last.reason, s.active()) {
+        (Some((text, true)), ..) => (text.clone(), 3),
+        (_, Reason::Temp, _) => choked("перегрев"),
+        (_, Reason::Board, _) => choked("внешний сигнал (PROCHOT)"),
+        (Some((text, false)), ..) => (text.clone(), 0),
+        (_, _, Some(p)) if s.cfg.active.is_some() => {
             (format!("Профиль «{}» применён", p.name), 1)
         }
-        (_, Some(_)) => ("Настройки применены".into(), 1),
-        (_, None) => ("Драйвер подключён".into(), 0),
+        (_, _, Some(_)) => ("Настройки применены".into(), 1),
+        (_, _, None) => ("Драйвер подключён".into(), 0),
     }
 }
 
@@ -402,6 +397,8 @@ fn apply(a: &App) {
         tray: true,
         ..v
     };
+    // программа могла поправить сдвинутое (пик не бывает ниже долгой мощности): показать всё заново
+    SHOWN.set(None);
     a.update(|s| {
         (s.cfg.keep, s.cfg.close_to_tray) = (now.keep, now.tray);
         if limits(now) != limits(was) {
@@ -560,6 +557,17 @@ mod tests {
                 assert_eq!(p, q);
             }
         }
+    }
+
+    #[test]
+    fn overheating_is_not_hidden_by_old_news() {
+        let mut s = state(ryzen());
+        s.notice = Some(("Программа переехала".into(), false));
+        assert_eq!(status(&s).0, "Программа переехала");
+        s.last.reason = Reason::Temp;
+        assert!(status(&s).0.contains("перегрев"));
+        s.notice = Some(("Лимит не записался".into(), true));
+        assert_eq!(status(&s), ("Лимит не записался".into(), 3));
     }
 
     #[test]

@@ -72,6 +72,9 @@ impl Engine {
     pub fn start(emit: impl Fn(Event) + Send + 'static) -> Self {
         let (tx, rx) = channel();
         std::thread::spawn(move || {
+            // копия «до входа в Windows» увидит нас и выйдет. Пока она здесь, прежняя схема питания
+            // может быть ещё не на диске, а лимиты писали бы сразу двое
+            crate::start::part_with(&crate::setup::early_copies());
             let mut wish = Wish::default();
             // сбой в работе с железом не должен оставить окно без показаний
             while catch_unwind(AssertUnwindSafe(|| Worker::new(&emit).run(&rx, &mut wish))).is_err()
@@ -249,7 +252,7 @@ impl<'a> Worker<'a> {
         match &mut self.hw {
             Some(hw) => {
                 if !hw.restore() {
-                    win::log("заводские лимиты неизвестны, вернутся после перезагрузки");
+                    win::log("не все заводские лимиты вернулись, остальные вернёт перезагрузка");
                 }
                 if !hw.undervolted() {
                     voltage::settled();
@@ -365,16 +368,7 @@ impl<'a> Worker<'a> {
         if self.rewrite.is_some() && !rewrite || !rewrite && !wish.keep && !p.hold_temp {
             return;
         }
-        let mut limits = presets::limits(p, &self.info);
-        if let (true, Some(start), Some(target)) = (p.hold_temp, limits.pl1, limits.temp) {
-            let top = p.pl2.max(p.pl1);
-            let hold = self.hold.get_or_insert_with(|| Hold::new(start));
-            let w = s
-                .temp
-                .map(|t| hold.step(t, s.watts, target, self.info.pl_min, top));
-            limits.pl1 = w.or(limits.pl1);
-            limits.pl2 = Some(top);
-        }
+        let mut limits = limits_now(p, &self.info, &mut self.hold, s);
         let mut errors = Vec::new();
         let mut holds_freq = false;
         if let Some(hw) = &mut self.hw {
@@ -440,8 +434,24 @@ fn with_frequency(r: Reason, mhz: u32, load: f32, cap: Option<u32>) -> Reason {
     }
 }
 
+/// Лимиты профиля. «Держать температуру» двигает долгую мощность, но не выше пика,
+/// уже подрезанного под сегодняшний предел процессора.
+fn limits_now(p: &Preset, i: &Info, hold: &mut Option<Hold>, s: &Sample) -> hw::Limits {
+    let mut l = presets::limits(p, i);
+    if let (true, Some(start), Some(top), Some(target)) = (p.hold_temp, l.pl1, l.pl2, l.temp) {
+        let hold = hold.get_or_insert_with(|| Hold::new(start));
+        let w = s.temp.map(|t| hold.step(t, s.watts, target, i.pl_min, top));
+        l.pl1 = w.or(l.pl1);
+    }
+    l
+}
+
 fn open_hardware() -> Result<Box<dyn Hardware>, String> {
     driver::ensure_installed()?;
+    connect()
+}
+
+fn connect() -> Result<Box<dyn Hardware>, String> {
     Ok(if driver::is_amd() {
         Box::new(crate::amd::Amd::open()?)
     } else {
@@ -547,14 +557,37 @@ pub mod voltage {
     }
 }
 
-/// Схему питания вернуть можно и без рабочего потока: после сбоя программы, при удалении.
+/// Схему питания вернуть можно и без рабочего потока.
 pub fn restore_power_plan() -> Result<(), String> {
     PowerPlan::open().restore()
+}
+
+/// При удалении: копия «до входа» уходит, оставляя лимиты, а зависшую просто завершают.
+/// Драйвер ради этого не ставим: нет его — нет и наших лимитов.
+pub fn restore_all() {
+    match connect() {
+        Ok(mut hw) => {
+            if !hw.restore() {
+                win::log("не все заводские лимиты вернулись, остальные вернёт перезагрузка");
+            }
+        }
+        Err(e) => win::log(&format!("лимиты не вернулись: {e}")),
+    }
+    if let Err(e) = restore_power_plan() {
+        win::log(&format!("схема питания не вернулась: {e}"));
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Engine {
+        /// Для проверок окна: команды никто не выполняет.
+        pub fn idle() -> Self {
+            Self(channel().0)
+        }
+    }
 
     #[test]
     fn frequency_cap_is_a_reason_only_under_load() {
@@ -567,6 +600,32 @@ mod tests {
             with_frequency(Reason::Long, 3800, 60.0, Some(3800)),
             Reason::Long
         );
+    }
+
+    #[test]
+    fn held_temperature_stays_under_todays_ceiling() {
+        // профиль настраивали, когда процессор разрешал 65 Вт, а сегодня только 30
+        let i = Info {
+            pl_max: 30,
+            ..crate::presets::tests::ryzen()
+        };
+        let p = Preset {
+            pl1: 54,
+            pl2: 65,
+            max_temp_c: 95,
+            hold_temp: true,
+            ..Default::default()
+        };
+        let cold = Sample {
+            temp: Some(60.0),
+            watts: Some(65.0),
+            ..Default::default()
+        };
+        let mut hold = None;
+        for _ in 0..40 {
+            let l = limits_now(&p, &i, &mut hold, &cold);
+            assert!(l.pl1 <= Some(30) && l.pl2 == Some(30), "{l:?}");
+        }
     }
 
     #[test]

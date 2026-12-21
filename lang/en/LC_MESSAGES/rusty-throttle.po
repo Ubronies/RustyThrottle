@@ -112,8 +112,8 @@ msgstr "{}: register {} is blocked by the driver module"
 msgid "«Простой» показывает, какую часть времени ядро спало. Чем больше, тем меньше оно греется и тратит. «Частота» считается только за то время, что ядро работало."
 msgstr "“Idle” shows how much of the time the core was asleep. The more it sleeps, the less it heats up and consumes. “Frequency” only counts the time the core was working."
 
-msgid "Автозапуск не переключился: {}"
-msgstr "Autostart did not change: {}"
+msgid "Автозапуск не переключился"
+msgstr "Autostart did not change"
 
 msgid "Автоматическая смена профиля"
 msgstr "Automatic profile switching"
@@ -250,8 +250,8 @@ msgstr "Write measurements to a file for Excel"
 msgid "Запоминаю обычный нагрев: {} из {} дней"
 msgstr "Learning the usual heat: day {} of {}"
 
-msgid "Запуск до входа не переключился: {}"
-msgstr "Starting before sign-in did not change: {}"
+msgid "Запуск до входа не переключился"
+msgstr "Starting before sign-in did not change"
 
 msgid "Запускать при входе в Windows"
 msgstr "Start when I sign in to Windows"
@@ -519,6 +519,12 @@ msgstr "Adjust power to hold a temperature"
 
 msgid "Подбор остановлен, профили прежние."
 msgstr "Tuning stopped, the profiles have not changed."
+
+msgid "Подбор остановлен: драйвер не отвечает. Профили прежние."
+msgstr "Tuning stopped: the driver is not responding. The profiles have not changed."
+
+msgid "Подбор остановлен: отключили зарядку. Профили прежние."
+msgstr "Tuning stopped: the charger was unplugged. The profiles have not changed."
 
 msgid "Подбор профилей под этот компьютер"
 msgstr "Tune the profiles for this computer"
@@ -840,6 +846,9 @@ msgstr "Responsiveness"
 
 msgid "Частота"
 msgstr "Frequency"
+
+msgid "Частота ограничена в профилях: {}. Их скорость может быть ниже, чем в таблице."
+msgstr "Frequency is capped in these profiles: {}. They may be slower than the table says."
 
 msgid "Что нового"
 msgstr "What’s new"

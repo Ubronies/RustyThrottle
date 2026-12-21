@@ -107,15 +107,23 @@ pub fn process_path(pid: u32) -> Option<PathBuf> {
     ok.then(|| PathBuf::from(String::from_utf16_lossy(&buf[..n as usize])))
 }
 
-pub fn same_session(pid: u32) -> bool {
+fn session(pid: u32) -> u32 {
     use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
-    let session = |pid| {
-        let mut s = u32::MAX;
-        // SAFETY: выходной параметр
-        unsafe { ProcessIdToSessionId(pid, &mut s) };
-        s
-    };
+    let mut s = u32::MAX;
+    // SAFETY: выходной параметр
+    unsafe { ProcessIdToSessionId(pid, &mut s) };
+    s
+}
+
+pub fn same_session(pid: u32) -> bool {
     session(pid) == session(std::process::id())
+}
+
+/// Копия, которую планировщик запустил до входа в Windows: в нулевом сеансе людей не бывает.
+pub fn early_copies() -> Vec<u32> {
+    let mut list = other_copies();
+    list.retain(|&p| session(p) == 0);
+    list
 }
 
 /// Подождать завершения процесса; true — его больше нет.
@@ -327,7 +335,7 @@ pub fn uninstall() {
         return;
     }
     close_others(true);
-    let _ = crate::engine::restore_power_plan();
+    crate::engine::restore_all();
     for task in [autostart::LOGON, autostart::BOOT] {
         let _ = task.set(false);
     }

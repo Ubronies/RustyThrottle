@@ -335,16 +335,20 @@ impl Hardware for Intel {
         else {
             return false;
         };
+        let mut ok = true;
         for (reg, value, open) in [
             (MSR_PKG_POWER_LIMIT, power, self.info.watts),
             (MSR_TEMPERATURE_TARGET, temp, self.info.temp),
             (MSR_TURBO_RATIO_LIMIT, ratios, self.ratios.is_some()),
         ] {
             if let (Some(v), true) = (value, open) {
-                let _ = self.d.write_msr(reg, v);
+                if let Err(e) = self.d.write_msr(reg, v) {
+                    crate::win::log(&format!("заводское значение не вернулось: {e}"));
+                    ok = false;
+                }
             }
         }
-        true
+        ok
     }
 
     fn undervolted(&self) -> bool {

@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use crate::config::Preset;
 use crate::hw::Info;
+use crate::lang::t;
 use crate::presets;
 use crate::stress::{Outcome, Test};
 
@@ -162,6 +163,31 @@ fn at(p: &[Point], top: f32, share: f32) -> Choice {
     }
 }
 
+/// Почему подбор пора прервать: без зарядки или драйвера процессор работает по чужим лимитам,
+/// и остальные шаги измерили бы их, а не наши.
+pub fn trouble(online: bool, on_battery: Option<bool>) -> Option<&'static str> {
+    if !online {
+        Some("Подбор остановлен: драйвер не отвечает. Профили прежние.")
+    } else if on_battery == Some(true) {
+        Some("Подбор остановлен: отключили зарядку. Профили прежние.")
+    } else {
+        None
+    }
+}
+
+/// Скорость измерена без потолка частоты: профилям, где он есть, столько не выдать.
+pub fn capped(list: &[Preset]) -> String {
+    let names = list.iter().filter(|p| p.freq_mhz.is_some());
+    let names: Vec<_> = names.map(|p| t(&p.name)).collect();
+    if names.is_empty() {
+        return String::new();
+    }
+    format!(
+        "Частота ограничена в профилях: {}. Их скорость может быть ниже, чем в таблице.",
+        names.join(", ")
+    )
+}
+
 /// Записать подобранную мощность в профили. Пик остаётся в той же пропорции, что и по умолчанию,
 /// температура, частота и остальное — как настроил пользователь.
 pub fn apply(list: &mut [Preset], choice: &[Choice; 3], i: &Info) {
@@ -224,6 +250,21 @@ mod tests {
         apply(&mut list, &c, &i);
         assert_eq!((list[0].pl1, list[0].pl2, list[0].max_temp_c), (25, 31, 70));
         assert!(list[2].pl2 >= list[2].pl1);
+    }
+
+    #[test]
+    fn stops_without_charger_or_driver() {
+        assert!(trouble(true, None).is_none() && trouble(true, Some(false)).is_none());
+        assert!(trouble(true, Some(true)).unwrap().contains("зарядку"));
+        assert!(trouble(false, Some(false)).unwrap().contains("драйвер"));
+    }
+
+    #[test]
+    fn warns_about_a_frequency_cap() {
+        let mut list = presets::defaults(&core(6, 800, 3400));
+        assert!(capped(&list).contains("Тихий, Баланс"), "{}", capped(&list));
+        list.iter_mut().for_each(|p| p.freq_mhz = None);
+        assert_eq!(capped(&list), "");
     }
 
     #[test]

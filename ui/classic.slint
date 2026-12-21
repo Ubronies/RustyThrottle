@@ -206,7 +206,6 @@ component PresetEditorView inherits Rectangle {
     // AMD: свои подписи лимитов, Curve Optimizer вместо FIVR
     in property <bool> is-amd: false;
     in property <bool> limits-supported: true;
-    in property <bool> co-supported: true;
     in property <bool> freq-cap-supported: true;
     in property <int> tj-max-c: 100;
     in property <float> base-freq-ghz: 3.8;
@@ -563,14 +562,14 @@ component PresetEditorView inherits Rectangle {
                                 }
                             }
                             Slider {
-                                enabled: root.co-supported;
+                                enabled: false;
                                 minimum: -30;
                                 maximum: 0;
                                 value <=> root.voltage-mv;
                                 changed(value) => { root.voltage-mv = Math.round(value); }
                             }
                             Text {
-                                text: root.co-supported ? "Один шаг CO ≈ 3–5 мВ; минус снижает нагрев" : "Сдвиг кривой пока не подключён — ползунок неактивен";
+                                text: "Сдвиг кривой пока не подключён — ползунок неактивен";
                                 color: ClassicTheme.fg-muted;
                                 font-size: 10.5px;
                             }
@@ -945,12 +944,10 @@ export component ClassicWindow inherits Window {
     // AMD: другие подписи лимитов (STAPM/Fast PPT), свои гейты возможностей
     in property <bool> is-amd: false;
     in property <bool> limits-supported: true;
-    in property <bool> co-supported: true;
     in property <bool> freq-cap-supported: true;
     // Готовая строка из Rust (всегда 2 знака: «1.90 ГГц») — в Slint нельзя
     // дописать ноль, а переменное число цифр двигало соседей по ширине
     in property <string> current-freq: "—";
-    in property <int> base-mhz: 3800;
     in property <int> temperature: 0;
     in property <int> current-power: -1;
     in property <bool> driver-ok: true;
@@ -1008,16 +1005,13 @@ export component ClassicWindow inherits Window {
     in property <bool> tcc-locked: false;
     in property <bool> bd-supported: false;
     in-out property <bool> bd-prochot-off: false;
-    in property <bool> oc-unlocked: false;
     in property <int> tj-max-c: 100;
     in property <float> slider-max-ghz: 5.1;
-    in-out property <int> voltage-offset-mv: 0;
     in-out property <int> max-temp-c: 95;
     in-out property <float> editor-voltage: 0;
     in-out property <float> editor-max-temp: 95;
     // — HWP 0x774: потолок частоты и EPP на ноутбуках (N100 и др.) —
     in property <bool> hwp-available: false;
-    in-out property <int> epp-value: 128;
     in property <float> base-ghz: 3.8;
     in property <float> max-ghz: 5.1;
     // — обновление (по мотивам RustShoter): 0 нет, 1 предложение, 2 загрузка, 3 ошибка —
@@ -1649,7 +1643,6 @@ export component ClassicWindow inherits Window {
         tcc-locked: root.tcc-locked;
         is-amd: root.is-amd;
         limits-supported: root.limits-supported;
-        co-supported: root.co-supported;
         freq-cap-supported: root.freq-cap-supported;
         tj-max-c: root.tj-max-c;
         base-freq-ghz: root.base-ghz;
