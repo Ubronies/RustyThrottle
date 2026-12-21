@@ -14,6 +14,9 @@ export global Theme {
     out property <color> ok: #34D399;
     out property <color> warn: #FBBF24;
     out property <color> bad: #F87171;
+    // фирменные цвета: название процессора в шапке
+    out property <color> amd: #F5434A;
+    out property <color> intel: #2F9BEF;
     // Lavender Rose: имя автора
     out property <color> author: #FBA0E3;
     out property <string> font: "Segoe UI";
@@ -59,6 +62,54 @@ export component Hint inherits Label {
     height: 17px;
     font-size: 12px;
     color: Theme.muted;
+}
+
+// Подсказка, открытая сейчас: текст и угол значка «?» в окне. Рисует её само окно, поверх страницы.
+export global Tip {
+    in-out property <string> text;
+    in-out property <Point> at;
+}
+
+// Значок «?»: объяснение при наведении, по щелчку или по Tab
+export component Ask inherits Rectangle {
+    in property <string> text;
+    private property <bool> open: t.has-hover || f.has-focus;
+    width: 17px;
+    height: 17px;
+    border-radius: 8.5px;
+    border-width: 1px;
+    border-color: root.open ? Theme.fg : Theme.track;
+    accessible-role: button;
+    accessible-label: @tr("Подробнее");
+    accessible-description: root.text;
+    accessible-action-default => { f.focus(); }
+    changed open => {
+        if root.open {
+            Tip.at = root.absolute-position;
+            Tip.text = root.text;
+        } else if Tip.text == root.text {
+            Tip.text = "";
+        }
+    }
+    Text {
+        text: "?";
+        font-family: Theme.font;
+        font-size: 11px;
+        font-weight: 600;
+        color: root.open ? Theme.fg : Theme.muted;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    // зона наведения чуть больше самого кружка
+    t := TouchArea {
+        x: -5px;
+        y: -5px;
+        width: root.width + 10px;
+        height: root.height + 10px;
+        mouse-cursor: help;
+        clicked => { f.focus(); }
+    }
+    f := FocusScope { focus-on-click: false; }
 }
 
 // Нажимаемое: мышь, Tab, пробел и Enter, экранный диктор
@@ -208,6 +259,7 @@ export component Switch inherits Rectangle {
 export component Option inherits Rectangle {
     in property <string> text;
     in property <string> hint;
+    in property <string> help;
     in property <bool> on;
     callback toggled();
     height: root.hint == "" ? 48px : 56px;
@@ -220,7 +272,16 @@ export component Option inherits Rectangle {
         spacing: 12px;
         VerticalLayout {
             alignment: center;
-            Label { height: 20px; text: root.text; font-weight: root.hint == "" ? 400 : 600; }
+            HorizontalLayout {
+                height: 20px;
+                alignment: start;
+                spacing: 8px;
+                Label { text: root.text; font-weight: root.hint == "" ? 400 : 600; }
+                if root.help != "": VerticalLayout {
+                    alignment: center;
+                    Ask { text: root.help; }
+                }
+            }
             if root.hint != "": Hint { text: root.hint; }
         }
         VerticalLayout {
@@ -252,6 +313,7 @@ export component Bar inherits Rectangle {
 export component Slider inherits Rectangle {
     in property <string> text;
     in property <string> hint;
+    in property <string> help;
     in property <string> value-text;
     in property <int> value;
     in property <int> minimum;
@@ -277,13 +339,14 @@ export component Slider inherits Rectangle {
     accessible-value-step: 1;
     accessible-action-increment => { root.set(root.value + 1); }
     accessible-action-decrement => { root.set(root.value - 1); }
-    Label {
+    name := Label {
         x: 0;
         y: 9px;
         height: 20px;
         text: root.text;
         font-weight: 600;
     }
+    if root.help != "": Ask { x: name.width + 8px; y: 11px; text: root.help; }
     Hint { x: 0; y: 29px; width: parent.width; text: root.hint; }
     Label {
         x: parent.width - self.width;
@@ -453,6 +516,7 @@ export component Cross inherits Path {
 export component Header inherits HorizontalLayout {
     in property <string> title;
     in property <string> sub;
+    in property <color> sub-ink: Theme.muted;
     in property <bool> back: true;
     callback go-back();
     height: 48px;
@@ -460,7 +524,7 @@ export component Header inherits HorizontalLayout {
     if root.back: VerticalLayout {
         alignment: center;
         Press {
-            label: "Назад";
+            label: @tr("Назад");
             width: 36px;
             height: 36px;
             border-radius: 10px;
@@ -492,7 +556,7 @@ export component Header inherits HorizontalLayout {
             height: 20px;
             text: root.sub;
             font-size: 13px;
-            color: Theme.muted;
+            color: root.sub-ink;
         }
     }
     @children

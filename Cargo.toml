@@ -1,6 +1,6 @@
 [package]
 name = "rusty-throttle"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2021"
 description = "Русский аналог ThrottleStop: лимиты мощности, температуры и частоты для Intel и AMD Ryzen"
 license = "MIT"
@@ -31,14 +31,17 @@ features = ["std", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_UI_She
 version = "0.59"
 features = [
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Graphics_Gdi",
     "Win32_Networking_WinHttp",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    "Win32_System_DataExchange",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_IO",
     "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
     "Win32_System_Power",
     "Win32_System_Registry",
     "Win32_System_RemoteDesktop",

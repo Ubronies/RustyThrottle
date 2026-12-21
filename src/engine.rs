@@ -363,14 +363,14 @@ impl<'a> Worker<'a> {
         let mut holds_freq = false;
         if let Some(hw) = &mut self.hw {
             // метка на диске появляется раньше напряжения: если Windows упадёт, при запуске это видно
-            let safe = limits.voltage_mv.is_none() || voltage::trying();
+            let safe = !limits.lowers_voltage() || voltage::trying();
             if !safe {
-                limits.voltage_mv = None;
+                (limits.voltage_mv, limits.curve) = (None, None);
                 errors.push("Напряжение не изменилось: не записалась защитная метка".into());
             }
             errors.extend(hw.write(&limits, rewrite));
             holds_freq = hw.holds_freq();
-            if limits.voltage_mv.is_none() && rewrite && !hw.undervolted() {
+            if rewrite && !hw.undervolted() {
                 voltage::settled();
             }
         }
@@ -489,8 +489,9 @@ pub mod voltage {
     }
 
     /// «?» — Windows не назвала номер загрузки: тогда любую оставшуюся метку считаем падением.
+    /// «k» — номер от ядра: до 0.4.0 в метке был номер из реестра, он отличается.
     fn boot() -> String {
-        crate::win::boot_id().map_or("?".into(), |b| b.to_string())
+        crate::win::boot_id().map_or("?".into(), |b| format!("k{b}"))
     }
 
     /// Поставить метку. Пишем прямо в файл и ждём диск: даже пустой файл после синего экрана — уже знак.
@@ -506,7 +507,7 @@ pub mod voltage {
 
     /// Напряжение снова заводское. Метку прошлой загрузки не трогаем: о падении ещё не сказали.
     pub fn settled() {
-        if std::fs::read_to_string(file()).is_ok_and(|b| b == boot()) {
+        if std::fs::read_to_string(file()).is_ok_and(|b| !is_crash(&b, &boot(), registry())) {
             forget();
         }
     }
@@ -517,11 +518,16 @@ pub mod voltage {
     }
 
     pub fn crashed() -> bool {
-        std::fs::read_to_string(file()).is_ok_and(|b| is_crash(&b, &boot()))
+        std::fs::read_to_string(file()).is_ok_and(|b| is_crash(&b, &boot(), registry()))
     }
 
-    pub(super) fn is_crash(mark: &str, boot: &str) -> bool {
-        boot == "?" || mark.trim() != boot
+    fn registry() -> Option<u32> {
+        crate::win::old_boot_id()
+    }
+
+    pub(super) fn is_crash(mark: &str, boot: &str, registry: Option<u32>) -> bool {
+        let mark = mark.trim();
+        boot == "?" || mark != boot && registry.is_none_or(|r| mark != r.to_string())
     }
 }
 
@@ -549,13 +555,13 @@ mod tests {
 
     #[test]
     fn mark_from_another_boot_means_a_crash() {
-        assert!(!voltage::is_crash("57", "57"));
-        assert!(voltage::is_crash("57", "58"));
-        assert!(
-            voltage::is_crash("", "58"),
-            "упала, не успев дописать метку"
-        );
-        assert!(voltage::is_crash("?", "?"));
+        let crash = |mark, boot| voltage::is_crash(mark, boot, Some(57));
+        assert!(!crash("k58", "k58"));
+        assert!(crash("k57", "k58"), "с номером из реестра не путаем");
+        assert!(!crash("57", "k58"), "метку поставила 0.3.1 в этой же загрузке");
+        assert!(crash("56", "k58"));
+        assert!(crash("", "k58"), "упала, не успев дописать метку");
+        assert!(crash("?", "?"));
     }
 
     #[test]

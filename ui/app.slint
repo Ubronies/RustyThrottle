@@ -1,8 +1,9 @@
-import { Bar, Button, Card, Cross, Gear, Header, Hint, Label, Line, Link, Metric, Note, Option, PageLayout, PresetIcon, Press, Segments, Slider, Switch, Theme } from "parts.slint";
+import { Ask, Bar, Button, Card, Cross, Gear, Header, Hint, Label, Line, Link, Metric, Note, Option, PageLayout, PresetIcon, Press, Segments, Slider, Switch, Theme, Tip } from "parts.slint";
 import { App, Page } from "state.slint";
 import { CoresPage, TestProgress } from "cores.slint";
 
-export { App, Page }
+export { App, Page, Tip }
+export { ClassicWindow, ClassicPopup } from "classic.slint";
 
 component Pill inherits Rectangle {
     private property <color> ink: App.status-kind == 0 ? Theme.ok : App.status-kind == 1 ? Theme.blue
@@ -40,9 +41,9 @@ component Pill inherits Rectangle {
 component Metrics inherits Card {
     height: 96px;
     HorizontalLayout {
-        Metric { name: "Температура"; value: App.temp; limit: App.temp-gauge.limit; share: App.temp-gauge.share; ink: Theme.heat(App.temp-gauge.level, Theme.blue); }
-        Metric { name: "Мощность"; value: App.watts; limit: App.watts-gauge.limit; share: App.watts-gauge.share; ink: Theme.heat(App.watts-gauge.level, Theme.ok); divider: true; }
-        Metric { name: "Частота"; value: App.mhz; limit: App.load-gauge.limit; share: App.load-gauge.share; ink: Theme.heat(App.load-gauge.level, Theme.ok); divider: true; }
+        Metric { name: @tr("Температура"); value: App.temp; limit: App.temp-gauge.limit; share: App.temp-gauge.share; ink: Theme.heat(App.temp-gauge.level, Theme.blue); }
+        Metric { name: @tr("Мощность"); value: App.watts; limit: App.watts-gauge.limit; share: App.watts-gauge.share; ink: Theme.heat(App.watts-gauge.level, Theme.ok); divider: true; }
+        Metric { name: @tr("Частота"); value: App.mhz; limit: App.load-gauge.limit; share: App.load-gauge.share; ink: Theme.heat(App.load-gauge.level, Theme.ok); divider: true; }
     }
 }
 
@@ -80,8 +81,9 @@ component MainPage inherits PageLayout {
     alignment: start;
     Header {
         back: false;
-        title: "Контроль нагрева и шума";
+        title: @tr("Контроль нагрева и шума");
         sub: App.cpu;
+        sub-ink: App.amd ? Theme.amd : Theme.intel;
         VerticalLayout {
             alignment: center;
             Pill { }
@@ -90,7 +92,7 @@ component MainPage inherits PageLayout {
     Metrics { }
     VerticalLayout {
         spacing: 6px;
-        Label { height: 18px; text: "Быстрый выбор профиля"; font-size: 13px; color: Theme.muted; }
+        Label { height: 18px; text: @tr("Быстрый выбор профиля"); font-size: 13px; color: Theme.muted; }
         HorizontalLayout {
             spacing: 12px;
             height: 60px;
@@ -120,7 +122,7 @@ component MainPage inherits PageLayout {
                         padding-top: 6px;
                         alignment: start;
                         gear := Press {
-                            label: "Настроить профиль «" + p.name + "»";
+                            label: @tr("Настроить профиль «{}»", p.name);
                             width: 26px;
                             height: 26px;
                             border-radius: 6px;
@@ -142,21 +144,23 @@ component MainPage inherits PageLayout {
                 padding-bottom: 14px;
                 Note { text: App.note; }
             }
-            if App.active < 0: VerticalLayout {
+            if !App.holds: VerticalLayout {
                 padding-top: 14px;
                 padding-bottom: 14px;
-                Note { text: "Выберите профиль, и программа начнёт держать его лимиты. Сейчас процессор работает с заводскими."; }
+                Note { text: @tr("Выберите профиль, и программа начнёт держать его лимиты. Сейчас процессор работает с заводскими."); }
             }
-            if App.active >= 0 && App.has-boost: Option {
-                text: "Отключить буст процессора";
-                hint: "Не выше базовой частоты " + App.base + ". Самый простой способ убрать шум";
+            if App.holds && App.has-boost: Option {
+                text: @tr("Отключить буст процессора");
+                hint: @tr("Не выше базовой частоты {}. Самый простой способ убрать шум", App.base);
+                help: App.boost-help;
                 on: App.live.no-boost;
                 toggled => { App.edit("boost", App.live.no-boost ? 0 : 1); }
             }
-            if App.active >= 0 && App.has-boost: Line { }
-            if App.active >= 0: Slider {
+            if App.holds && App.has-boost: Line { }
+            if App.holds: Slider {
                 text: App.freq-name;
                 hint: App.freq-hint;
+                help: App.freq-help;
                 value-text: App.freq-text(App.live.freq);
                 value: App.live.freq;
                 minimum: App.freq-min;
@@ -164,32 +168,35 @@ component MainPage inherits PageLayout {
                 ink: Theme.accent(App.accent);
                 moved(v) => { App.edit("freq", v); }
             }
-            if App.active >= 0 && App.has-watts: Line { }
-            if App.active >= 0 && App.has-watts: Slider {
+            if App.holds && App.has-watts: Line { }
+            if App.holds && App.has-watts: Slider {
                 text: App.pl1-name(App.live.hold);
                 hint: App.pl1-hint(App.live.hold);
-                value-text: App.live.pl1 + " Вт";
+                help: App.pl1-help;
+                value-text: @tr("{} Вт", App.live.pl1);
                 value: App.live.pl1;
                 minimum: App.pl-min;
                 maximum: App.pl-max;
                 ink: Theme.accent(App.accent);
                 moved(v) => { App.edit("pl1", v); }
             }
-            if App.active >= 0 && App.has-watts: Line { }
-            if App.active >= 0 && App.has-watts: Slider {
+            if App.holds && App.has-watts: Line { }
+            if App.holds && App.has-watts: Slider {
                 text: App.pl2-name;
                 hint: App.pl2-hint;
-                value-text: App.live.pl2 + " Вт";
+                help: App.pl2-help;
+                value-text: @tr("{} Вт", App.live.pl2);
                 value: App.live.pl2;
                 minimum: App.pl-min;
                 maximum: App.pl-max;
                 ink: Theme.accent(App.accent);
                 moved(v) => { App.edit("pl2", v); }
             }
-            if App.active >= 0 && App.has-temp: Line { }
-            if App.active >= 0 && App.has-temp: Slider {
+            if App.holds && App.has-temp: Line { }
+            if App.holds && App.has-temp: Slider {
                 text: App.temp-name(App.live.hold);
                 hint: App.temp-hint(App.live.hold);
+                help: App.temp-help;
                 value-text: App.live.temp + " °C";
                 value: App.live.temp;
                 minimum: App.temp-min;
@@ -201,16 +208,16 @@ component MainPage inherits PageLayout {
     }
     HorizontalLayout {
         spacing: 12px;
-        HalfOption { text: "Запускать с Windows"; on: App.autostart; toggled => { App.toggle("autostart"); } }
-        HalfOption { text: "Сворачивать в трей"; on: App.close-to-tray; toggled => { App.toggle("close-to-tray"); } }
+        HalfOption { text: @tr("Запускать с Windows"); on: App.autostart; toggled => { App.toggle("autostart"); } }
+        HalfOption { text: @tr("Сворачивать в трей"); on: App.close-to-tray; toggled => { App.toggle("close-to-tray"); } }
     }
     HorizontalLayout {
         spacing: 12px;
-        Button { text: "Ядра и графики"; bold: false; horizontal-stretch: 1; preferred-width: 0; clicked => { App.open(Page.cores); } }
-        Button { text: "Автопрофили"; bold: false; horizontal-stretch: 1; preferred-width: 0; clicked => { App.open(Page.rules); } }
-        if App.has-voltage: Button { text: "Напряжение"; bold: false; horizontal-stretch: 1; preferred-width: 0; enabled: App.active >= 0; clicked => { App.open(Page.voltage); } }
+        Button { text: @tr("Ядра и графики"); bold: false; horizontal-stretch: 1; preferred-width: 0; clicked => { App.open(Page.cores); } }
+        Button { text: @tr("Автопрофили"); bold: false; horizontal-stretch: 1; preferred-width: 0; clicked => { App.open(Page.rules); } }
+        if App.has-voltage: Button { text: @tr("Напряжение"); bold: false; horizontal-stretch: 1; preferred-width: 0; enabled: App.holds; clicked => { App.open(Page.voltage); } }
         Button {
-            text: App.update-state == 3 ? "Обновить" : "Настройки";
+            text: App.update-state == 3 ? @tr("Обновить") : @tr("Настройки");
             bold: App.update-state == 3;
             primary: App.update-state == 3;
             fill: Theme.blue;
@@ -244,7 +251,7 @@ component Dot inherits Press {
 component ProfilePage inherits PageLayout {
     private property <color> ink: Theme.accent(App.draft.accent);
     Header {
-        title: "Профиль «" + App.draft.name + "»";
+        title: @tr("Профиль «{}»", App.draft.name);
         go-back => { App.open(Page.main); }
     }
     Card {
@@ -268,7 +275,7 @@ component ProfilePage inherits PageLayout {
                         width: parent.width - 24px;
                         height: 100%;
                         accessible-role: text-input;
-                        accessible-label: "Название профиля";
+                        accessible-label: @tr("Название профиля");
                         text <=> App.draft.name;
                         font-family: Theme.font;
                         font-size: 14px;
@@ -284,7 +291,7 @@ component ProfilePage inherits PageLayout {
                 HorizontalLayout {
                     spacing: 12px;
                     padding-right: 4px;
-                    for name[i] in ["Голубой", "Зелёный", "Янтарный", "Коралловый"]: Dot {
+                    for name[i] in [@tr("Голубой"), @tr("Зелёный"), @tr("Янтарный"), @tr("Коралловый")]: Dot {
                         label: name;
                         accent: i;
                         on: i == App.draft.accent;
@@ -301,7 +308,8 @@ component ProfilePage inherits PageLayout {
             Slider {
                 text: App.pl1-name(App.draft.hold);
                 hint: App.pl1-hint(App.draft.hold);
-                value-text: App.draft.pl1 + " Вт";
+                help: App.pl1-help;
+                value-text: @tr("{} Вт", App.draft.pl1);
                 value: App.draft.pl1;
                 minimum: App.pl-min;
                 maximum: App.pl-max;
@@ -312,7 +320,8 @@ component ProfilePage inherits PageLayout {
             Slider {
                 text: App.pl2-name;
                 hint: App.pl2-hint;
-                value-text: App.draft.pl2 + " Вт";
+                help: App.pl2-help;
+                value-text: @tr("{} Вт", App.draft.pl2);
                 value: App.draft.pl2;
                 minimum: App.pl-min;
                 maximum: App.pl-max;
@@ -328,6 +337,7 @@ component ProfilePage inherits PageLayout {
             if App.has-temp: Slider {
                 text: App.temp-name(App.draft.hold);
                 hint: App.temp-hint(App.draft.hold);
+                help: App.temp-help;
                 value-text: App.draft.temp + " °C";
                 value: App.draft.temp;
                 minimum: App.temp-min;
@@ -337,8 +347,9 @@ component ProfilePage inherits PageLayout {
             }
             if App.has-temp: Line { }
             if App.has-temp && App.has-watts: Option {
-                text: "Подбирать мощность под температуру";
-                hint: "Программа сама меняет ватты, чтобы держать выбранную температуру";
+                text: @tr("Подбирать мощность под температуру");
+                hint: @tr("Программа сама меняет ватты, чтобы держать выбранную температуру");
+                help: App.hold-help;
                 on: App.draft.hold;
                 toggled => { App.draft-edit("hold", App.draft.hold ? 0 : 1); }
             }
@@ -346,6 +357,7 @@ component ProfilePage inherits PageLayout {
             Slider {
                 text: App.freq-name;
                 hint: App.freq-hint;
+                help: App.freq-help;
                 value-text: App.freq-text(App.draft.freq);
                 value: App.draft.freq;
                 minimum: App.freq-min;
@@ -361,11 +373,20 @@ component ProfilePage inherits PageLayout {
             padding-left: 20px;
             padding-right: 20px;
             alignment: center;
-            Label { height: 20px; text: "Характер работы"; font-weight: 600; }
-            Hint { text: "Плавный бережёт энергию, отзывчивый быстрее поднимает частоту"; }
+            HorizontalLayout {
+                height: 20px;
+                alignment: start;
+                spacing: 8px;
+                Label { text: @tr("Характер работы"); font-weight: 600; }
+                VerticalLayout {
+                    alignment: center;
+                    Ask { text: App.epp-help; }
+                }
+            }
+            Hint { text: @tr("Плавный бережёт энергию, отзывчивый быстрее поднимает частоту"); }
             Rectangle { height: 8px; }
             Segments {
-                options: ["Как в Windows", "Плавный", "Баланс", "Отзывчивый"];
+                options: [@tr("Как в Windows"), @tr("Плавный"), @tr("Баланс"), @tr("Отзывчивый")];
                 current: App.draft.epp;
                 picked(i) => { App.draft-edit("epp", i); }
             }
@@ -374,40 +395,50 @@ component ProfilePage inherits PageLayout {
     Rectangle { vertical-stretch: 1; }
     HorizontalLayout {
         spacing: 12px;
-        Button { text: "Сбросить"; horizontal-stretch: 1; preferred-width: 0; clicked => { App.draft-reset(); } }
-        Button { text: App.editing == App.active ? "Сохранить и применить" : "Сохранить"; primary: true; fill: root.ink; horizontal-stretch: 2; preferred-width: 0; clicked => { App.draft-save(); } }
+        Button { text: @tr("Сбросить"); horizontal-stretch: 1; preferred-width: 0; clicked => { App.draft-reset(); } }
+        Button { text: App.editing == App.active ? @tr("Сохранить и применить") : @tr("Сохранить"); primary: true; fill: root.ink; horizontal-stretch: 2; preferred-width: 0; clicked => { App.draft-save(); } }
     }
 }
 
+// Напряжение: у Intel в милливольтах, у Ryzen в шагах Curve Optimizer
 component VoltagePage inherits PageLayout {
+    private property <int> now: App.amd ? App.curve : App.voltage;
+    function put(v: int) {
+        if App.amd { App.curve-edit(v); } else { App.voltage-edit(v); }
+    }
     Header {
-        title: "Напряжение";
-        sub: "Для профиля «" + App.live.name + "»";
-        go-back => { App.open(Page.main); }
+        title: App.amd ? @tr("Curve Optimizer (альфа)") : @tr("Напряжение");
+        sub: @tr("Для профиля «{}»", App.live.name);
+        go-back => { App.open(App.home); }
     }
     Card {
         VerticalLayout {
             padding-left: 20px;
             padding-right: 20px;
             Slider {
-                text: "Снизить напряжение (Core и Cache)";
-                hint: "Меньше напряжения при той же частоте: меньше нагрева";
-                value-text: App.voltage == 0 ? "заводское" : "−" + App.voltage + " мВ";
-                value: App.voltage;
-                maximum: 150;
+                text: App.amd ? @tr("Опустить кривую напряжения (все ядра)") : @tr("Снизить напряжение (Core и Cache)");
+                hint: @tr("Меньше напряжения при той же частоте: меньше нагрева");
+                help: App.amd ? App.curve-help : App.voltage-help;
+                value-text: root.now == 0 ? @tr("заводское") : App.amd ? "−" + root.now : @tr("−{} мВ", root.now);
+                value: root.now;
+                maximum: App.amd ? App.curve-max : 150;
                 ink: Theme.accent(App.accent);
-                moved(v) => { App.voltage-edit(v); }
+                moved(v) => { root.put(v); }
             }
         }
     }
-    Note { text: "Снижайте по 10 мВ и каждый раз запускайте тест: при слишком низком напряжении компьютер зависает. Если это случится, программа при следующем запуске сама вернёт заводское."; }
+    Note {
+        text: App.amd ? @tr("Опускайте по 5 шагов и каждый раз запускайте тест. Компьютер может зависнуть, поэтому сначала сохраните документы. Если это случится, программа при следующем запуске сама вернёт заводское.")
+            : @tr("Снижайте по 10 мВ и каждый раз запускайте тест: при слишком низком напряжении компьютер зависает. Если это случится, программа при следующем запуске сама вернёт заводское.");
+    }
+    if App.amd: Note { text: @tr("Функция новая и проверена не на всех Ryzen. AMD открыла Curve Optimizer только на части моделей, на остальных процессор откажется или значение ничего не изменит."); }
     TestProgress { }
     Rectangle { vertical-stretch: 1; }
     HorizontalLayout {
         spacing: 12px;
-        Button { text: "Сбросить"; horizontal-stretch: 1; preferred-width: 0; enabled: App.voltage != 0; clicked => { App.voltage-edit(0); } }
+        Button { text: @tr("Сбросить"); horizontal-stretch: 1; preferred-width: 0; enabled: root.now != 0; clicked => { root.put(0); } }
         Button {
-            text: App.test-share >= 0 ? "Остановить тест" : "Запустить тест на 10 минут";
+            text: App.test-share >= 0 ? @tr("Остановить тест") : @tr("Запустить тест на 10 минут");
             primary: App.test-share < 0;
             fill: Theme.accent(App.accent);
             horizontal-stretch: 2;
@@ -419,8 +450,8 @@ component VoltagePage inherits PageLayout {
 
 component RulesPage inherits PageLayout {
     Header {
-        title: "Автоматическая смена профиля";
-        go-back => { App.open(Page.main); }
+        title: @tr("Автоматическая смена профиля");
+        go-back => { App.open(App.home); }
     }
     Card {
         VerticalLayout {
@@ -443,7 +474,7 @@ component RulesPage inherits PageLayout {
                     if r.removable: VerticalLayout {
                         alignment: center;
                         Press {
-                            label: "Удалить правило";
+                            label: @tr("Удалить правило");
                             width: 28px;
                             height: 28px;
                             border-radius: 6px;
@@ -454,25 +485,25 @@ component RulesPage inherits PageLayout {
                     }
                     VerticalLayout {
                         alignment: center;
-                        Switch { label: "Правило " + (i + 1); on: r.on; toggled => { App.rule-toggle(i); } }
+                        Switch { label: @tr("Правило {}", i + 1); on: r.on; toggled => { App.rule-toggle(i); } }
                     }
                 }
             }
         }
     }
-    Note { text: "Нажмите на подчёркнутое слово, чтобы изменить его. Профиль, выбранный вручную, работает, пока не сработает другое правило."; }
+    Note { text: @tr("Нажмите на подчёркнутое слово, чтобы изменить его. Профиль, выбранный вручную, работает, пока не сработает другое правило."); }
     Rectangle { vertical-stretch: 1; }
-    Button { text: "Добавить программу или игру"; primary: true; fill: Theme.accent(App.accent); clicked => { App.open(Page.apps); } }
+    Button { text: @tr("Добавить программу или игру"); primary: true; fill: Theme.accent(App.accent); clicked => { App.open(Page.apps); } }
 }
 
 component AppsPage inherits PageLayout {
     alignment: start;
     Header {
-        title: "Выберите программу";
-        sub: "Показаны запущенные программы с окнами";
+        title: @tr("Выберите программу");
+        sub: @tr("Показаны запущенные программы с окнами");
         go-back => { App.open(Page.rules); }
     }
-    if App.apps.length == 0: Note { text: "Запустите нужную программу и откройте эту страницу снова."; }
+    if App.apps.length == 0: Note { text: @tr("Запустите нужную программу и откройте эту страницу снова."); }
     if App.apps.length > 0: Card {
         VerticalLayout {
             padding: 6px;
@@ -497,14 +528,65 @@ component AppsPage inherits PageLayout {
 
 component LinkRow inherits HorizontalLayout {
     in property <string> text;
+    in property <string> help;
     in property <string> link;
     callback clicked();
     height: 48px;
     alignment: space-between;
-    Label { text: root.text; }
+    HorizontalLayout {
+        spacing: 8px;
+        Label { text: root.text; }
+        if root.help != "": VerticalLayout {
+            alignment: center;
+            Ask { text: root.help; }
+        }
+    }
     VerticalLayout {
         alignment: center;
         Link { text: root.link; clicked => { root.clicked(); } }
+    }
+}
+
+// Строка, которая открывает свою страницу
+component ToolRow inherits Press {
+    in property <string> text;
+    in property <string> hint;
+    in property <string> help;
+    label: root.text;
+    height: 60px;
+    border-radius: 8px;
+    ring: 6px;
+    HorizontalLayout {
+        spacing: 12px;
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            HorizontalLayout {
+                height: 20px;
+                alignment: start;
+                spacing: 8px;
+                Label { text: root.text; font-weight: 600; color: root.enabled ? Theme.fg : Theme.muted; }
+                if root.help != "": VerticalLayout {
+                    alignment: center;
+                    Ask { text: root.help; }
+                }
+            }
+            Hint { text: root.hint; }
+        }
+        VerticalLayout {
+            alignment: center;
+            Path {
+                width: 8px;
+                height: 14px;
+                viewbox-width: 8;
+                viewbox-height: 14;
+                stroke: root.hovered ? Theme.fg : Theme.muted;
+                stroke-width: 2px;
+                stroke-line-cap: round;
+                stroke-line-join: round;
+                commands: "M1.5 1.5L6.5 7l-5 5.5";
+            }
+        }
     }
 }
 
@@ -531,9 +613,9 @@ component About inherits Card {
                 height: 22px;
                 alignment: space-between;
                 Label { text: "RustyThrottle " + App.version; font-size: 15px; font-weight: 600; }
-                Link { text: "Страница на GitHub"; clicked => { App.visit("github"); } }
+                Link { text: @tr("Страница на GitHub"); clicked => { App.visit("github"); } }
             }
-            Note { text: "Лимиты мощности, температуры и частоты для Intel и AMD Ryzen через подписанный драйвер PawnIO."; font-size: 13px; }
+            Note { text: @tr("Лимиты мощности, температуры и частоты для Intel и AMD Ryzen через подписанный драйвер PawnIO."); font-size: 13px; }
             HorizontalLayout {
                 height: 20px;
                 alignment: start;
@@ -546,61 +628,151 @@ component About inherits Card {
     }
 }
 
+component General inherits VerticalLayout {
+    spacing: 12px;
+    alignment: start;
+    Card {
+        VerticalLayout {
+            padding-left: 20px;
+            padding-right: 20px;
+            Option { text: @tr("Запускать при входе в Windows"); hint: @tr("Профиль включится сам, программа будет в трее"); on: App.autostart; toggled => { App.toggle("autostart"); } }
+            Line { }
+            Option { text: @tr("Включать профиль до входа в Windows"); hint: @tr("Лимиты действуют уже на экране входа"); help: App.boot-help; on: App.before-login; toggled => { App.toggle("before-login"); } }
+            Line { }
+            Option { text: @tr("Сворачивать в трей при закрытии окна"); hint: @tr("Если выключить, крестик закроет программу и вернёт заводские лимиты"); on: App.close-to-tray; toggled => { App.toggle("close-to-tray"); } }
+            Line { }
+            Option { text: @tr("Удерживать лимиты"); hint: @tr("Если Windows или BIOS сбросит значения, программа поставит их снова"); help: App.keep-help; on: App.keep; toggled => { App.toggle("keep"); } }
+            Line { }
+            Option { text: @tr("Температура вместо значка в трее"); hint: @tr("Градусы видно всегда, окно открывать не нужно"); on: App.digits; toggled => { App.toggle("digits"); } }
+        }
+    }
+    Card {
+        VerticalLayout {
+            padding-left: 20px;
+            padding-right: 20px;
+            HorizontalLayout {
+                height: 56px;
+                spacing: 12px;
+                Label { text: @tr("Язык"); font-weight: 600; horizontal-stretch: 1; }
+                VerticalLayout {
+                    alignment: center;
+                    Segments {
+                        width: 200px;
+                        // названия языков не переводят
+                        options: ["Русский", "English"];
+                        current: App.english ? 1 : 0;
+                        picked(i) => { App.toggle(i == 0 ? "ru" : "en"); }
+                    }
+                }
+            }
+            Line { }
+            Option { text: @tr("Расширенный интерфейс"); hint: @tr("Если выключить, вернётся простое окно. Эти настройки сохранятся"); on: true; toggled => { App.toggle("extended"); } }
+        }
+    }
+}
+
+component Tools inherits VerticalLayout {
+    spacing: 12px;
+    alignment: start;
+    Card {
+        VerticalLayout {
+            padding-left: 20px;
+            padding-right: 20px;
+            ToolRow {
+                text: @tr("Подбор профилей под этот компьютер");
+                hint: @tr("Найдёт, с какой мощности лишние ватты дают только нагрев");
+                help: App.tune-help;
+                clicked => {
+                    App.tab = 3;
+                    App.open(Page.cores);
+                }
+            }
+            Line { }
+            ToolRow {
+                text: @tr("Ядра и графики");
+                hint: @tr("Загрузка и частота каждого ядра, графики, тест скорости");
+                clicked => {
+                    App.tab = 0;
+                    App.open(Page.cores);
+                }
+            }
+            Line { }
+            ToolRow { text: @tr("Автоматическая смена профиля"); hint: @tr("От батареи, для выбранной программы, при перегреве"); clicked => { App.open(Page.rules); } }
+            if App.has-voltage || App.curve-max > 0: Line { }
+            if App.has-voltage || App.curve-max > 0: ToolRow {
+                text: App.amd ? @tr("Curve Optimizer (альфа)") : @tr("Напряжение");
+                hint: App.holds ? @tr("Меньше напряжения при той же частоте: меньше нагрева") : @tr("Сначала выберите профиль на главной странице");
+                help: App.amd ? App.curve-help : App.voltage-help;
+                enabled: App.holds;
+                clicked => { App.open(Page.voltage); }
+            }
+        }
+    }
+    Card {
+        VerticalLayout {
+            padding-left: 20px;
+            padding-right: 20px;
+            Option { text: @tr("Напоминать о чистке от пыли"); hint: App.dust-hint; help: App.dust-help; on: App.dust; toggled => { App.toggle("dust"); } }
+        }
+    }
+}
+
+component Program inherits VerticalLayout {
+    spacing: 12px;
+    alignment: start;
+    About { }
+        Card {
+            height: 64px;
+            HorizontalLayout {
+                padding-left: 20px;
+                padding-right: 10px;
+                spacing: 16px;
+                Label {
+                    horizontal-stretch: 1;
+                    font-weight: 600;
+                    text: App.update-state == 1 ? @tr("Ищу новую версию…") : App.update-state == 2 ? @tr("Стоит последняя версия")
+                        : App.update-state == 3 ? @tr("Вышла версия {}", App.update-version) : App.update-state == 5 ? App.update-text : @tr("Обновления программы");
+                    color: App.update-state == 5 ? Theme.bad : Theme.fg;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    if App.update-state == 3: Button { width: 190px; text: @tr("Обновить"); primary: true; fill: Theme.blue; clicked => { App.run-update(); } }
+                    if App.update-state != 3: Button { width: 190px; text: @tr("Проверить обновления"); enabled: App.update-state != 1; clicked => { App.check-update(); } }
+                }
+            }
+        }
+    Card {
+        VerticalLayout {
+            padding-left: 20px;
+            padding-right: 20px;
+            LinkRow { text: @tr("Сообщить об ошибке"); help: App.report-help; link: @tr("Скопировать отчёт"); clicked => { App.visit("report"); } }
+            Line { }
+            LinkRow { text: @tr("Журналы программы и измерений"); link: @tr("Открыть папку"); clicked => { App.visit("logs"); } }
+        }
+    }
+}
+
 component ProgramPage inherits PageLayout {
     Header {
-        title: "Настройки";
-        sub: "Версия " + App.version;
+        title: @tr("Настройки");
+        sub: @tr("Версия {}", App.version);
         go-back => { App.open(Page.main); }
     }
-    Card {
-        height: 64px;
-        HorizontalLayout {
-            padding-left: 20px;
-            padding-right: 10px;
-            spacing: 16px;
-            Label {
-                horizontal-stretch: 1;
-                font-weight: 600;
-                text: App.update-state == 1 ? "Ищу новую версию…" : App.update-state == 2 ? "Стоит последняя версия"
-                    : App.update-state == 3 ? "Вышла версия " + App.update-version : App.update-state == 5 ? App.update-text : "Обновления программы";
-                color: App.update-state == 5 ? Theme.bad : Theme.fg;
-            }
-            VerticalLayout {
-                alignment: center;
-                if App.update-state == 3: Button { width: 190px; text: "Обновить"; primary: true; fill: Theme.blue; clicked => { App.run-update(); } }
-                if App.update-state != 3: Button { width: 190px; text: "Проверить обновления"; enabled: App.update-state != 1; clicked => { App.check-update(); } }
-            }
-        }
+    Segments {
+        options: [@tr("Общие"), @tr("Инструменты"), @tr("О программе")];
+        current: App.part;
+        picked(i) => { App.part = i; }
     }
-    Card {
-        VerticalLayout {
-            padding-left: 20px;
-            padding-right: 20px;
-            Option { text: "Запускать при входе в Windows"; hint: "Профиль включится сам, программа будет в трее"; on: App.autostart; toggled => { App.toggle("autostart"); } }
-            Line { }
-            Option { text: "Сворачивать в трей при закрытии окна"; hint: "Если выключить, крестик закроет программу и вернёт заводские лимиты"; on: App.close-to-tray; toggled => { App.toggle("close-to-tray"); } }
-            Line { }
-            Option { text: "Удерживать лимиты"; hint: "Если Windows или BIOS сбросит значения, программа поставит их снова"; on: App.keep; toggled => { App.toggle("keep"); } }
-            Line { }
-            Option { text: "Температура вместо значка в трее"; hint: "Градусы видно всегда, окно открывать не нужно"; on: App.digits; toggled => { App.toggle("digits"); } }
-        }
-    }
-    Card {
-        VerticalLayout {
-            padding-left: 20px;
-            padding-right: 20px;
-            LinkRow { text: "Журналы программы и измерений"; link: "Открыть папку"; clicked => { App.visit("logs"); } }
-        }
-    }
-    About { }
-    Rectangle { vertical-stretch: 1; }
+    if App.part == 0: General { vertical-stretch: 1; }
+    if App.part == 1: Tools { vertical-stretch: 1; }
+    if App.part == 2: Program { vertical-stretch: 1; }
 }
 
 component UpdatePage inherits PageLayout {
     Header {
         back: false;
-        title: App.update-state == 5 ? "Обновление не установилось" : "Обновляю до " + App.update-version;
-        sub: "Сейчас стоит " + App.version;
+        title: App.update-state == 5 ? @tr("Обновление не установилось") : @tr("Обновляю до {}", App.update-version);
+        sub: @tr("Сейчас стоит {}", App.version);
     }
     Card {
         VerticalLayout {
@@ -639,13 +811,13 @@ component UpdatePage inherits PageLayout {
     if App.update-state == 4: Bar { share: App.update-share; ink: Theme.blue; }
     Note {
         text: App.update-state == 5 ? App.update-text
-            : "Если новая версия не запустится, вернётся " + App.version + ". Лимиты процессора всё это время остаются на месте.";
+            : @tr("Если новая версия не запустится, вернётся {}. Лимиты процессора всё это время остаются на месте.", App.version);
     }
     Rectangle { vertical-stretch: 1; }
     HorizontalLayout {
         spacing: 12px;
-        Button { text: App.update-state == 5 ? "Скачать с GitHub" : "Что нового"; horizontal-stretch: 1; preferred-width: 0; clicked => { App.visit("releases"); } }
-        if App.update-state == 5: Button { text: "Закрыть"; primary: true; fill: Theme.blue; horizontal-stretch: 1; preferred-width: 0; clicked => { App.open(Page.main); } }
+        Button { text: App.update-state == 5 ? @tr("Скачать с GitHub") : @tr("Что нового"); horizontal-stretch: 1; preferred-width: 0; clicked => { App.visit("releases"); } }
+        if App.update-state == 5: Button { text: @tr("Закрыть"); primary: true; fill: Theme.blue; horizontal-stretch: 1; preferred-width: 0; clicked => { App.open(Page.main); } }
     }
 }
 
@@ -683,9 +855,9 @@ component Caption inherits Rectangle {
             Image { source: App.small-icon; width: 16px; height: 16px; }
         }
         Label { text: "RustyThrottle"; font-size: 12px; color: Theme.mid; horizontal-stretch: 1; }
-        CaptionButton { label: "Свернуть"; commands: "M0 5.5L10 5.5"; clicked => { App.minimize(); } }
+        CaptionButton { label: @tr("Свернуть"); commands: "M0 5.5L10 5.5"; clicked => { App.minimize(); } }
         CaptionButton {
-            label: "Закрыть";
+            label: @tr("Закрыть");
             commands: "M0 0L10 10M10 0L0 10";
             glow: #E81123;
             border-top-right-radius: 11px;
@@ -706,6 +878,7 @@ export component MainWindow inherits Window {
     forward-focus: keys;
     public function scroll-top() {
         flick.content-y = 0;
+        Tip.text = "";
         keys.focus();
     }
     if App.own-frame: Rectangle {
@@ -719,7 +892,7 @@ export component MainWindow inherits Window {
         height: App.height;
         key-pressed(e) => {
             if e.text == Key.Escape && App.page != Page.main && App.page != Page.update {
-                App.open(App.page == Page.apps ? Page.rules : Page.main);
+                App.open(App.page == Page.apps ? Page.rules : App.page == Page.program ? Page.main : App.home);
                 return accept;
             }
             reject
@@ -768,7 +941,7 @@ export component MainWindow inherits Window {
                 VerticalLayout {
                     alignment: center;
                     Press {
-                        label: "Закрыть сообщение";
+                        label: @tr("Закрыть сообщение");
                         width: 28px;
                         height: 28px;
                         border-radius: 6px;
@@ -778,6 +951,22 @@ export component MainWindow inherits Window {
                     }
                 }
             }
+        }
+    }
+    if Tip.text != "": Card {
+        x: clamp(Tip.at.x - 24px, 16px, root.width - self.width - 16px);
+        y: Tip.at.y + 24px + self.height < root.height - 8px ? Tip.at.y + 24px : max(8px, Tip.at.y - self.height - 8px);
+        width: 372px;
+        height: words.preferred-height;
+        background: #2A303C;
+        border-color: Theme.track;
+        drop-shadow-blur: 16px;
+        drop-shadow-color: #000000A0;
+        words := VerticalLayout {
+            padding: 12px;
+            padding-left: 16px;
+            padding-right: 16px;
+            Note { text: Tip.text; color: Theme.fg; font-size: 13px; }
         }
     }
     // после страницы, чтобы Tab сначала шёл по ней
@@ -819,7 +1008,7 @@ component TrayAction inherits Press {
 }
 
 export component Popup inherits Window {
-    title: "RustyThrottle, профили";
+    title: @tr("RustyThrottle, профили");
     no-frame: true;
     always-on-top: true;
     // углы скругляем сами: у окна без рамки этого не делает и Windows 11
@@ -853,9 +1042,9 @@ export component Popup inherits Window {
                 HorizontalLayout {
                     padding-left: 6px;
                     padding-right: 6px;
-                    TrayMetric { name: "нагрев"; value: App.temp; ink: Theme.heat(App.temp-gauge.level, Theme.blue); }
-                    TrayMetric { name: "мощность"; value: App.watts; ink: Theme.heat(App.watts-gauge.level, Theme.ok); }
-                    TrayMetric { name: "частота"; value: App.mhz; ink: Theme.heat(App.load-gauge.level, Theme.ok); }
+                    TrayMetric { name: @tr("нагрев"); value: App.temp; ink: Theme.heat(App.temp-gauge.level, Theme.blue); }
+                    TrayMetric { name: @tr("мощность"); value: App.watts; ink: Theme.heat(App.watts-gauge.level, Theme.ok); }
+                    TrayMetric { name: @tr("частота"); value: App.mhz; ink: Theme.heat(App.load-gauge.level, Theme.ok); }
                 }
             }
             VerticalLayout {
@@ -897,14 +1086,14 @@ export component Popup inherits Window {
             }
             Line { }
             VerticalLayout {
-                TrayAction { text: "Открыть панель управления"; clicked => { App.show-main(); } }
+                TrayAction { text: @tr("Открыть панель управления"); clicked => { App.show-main(); } }
                 if App.update-state != 3: TrayAction {
-                    text: "Проверить обновления";
-                    note: App.update-state == 1 ? "ищу…" : App.update-state == 2 ? "новых нет" : App.update-state == 5 ? "не вышло" : "";
+                    text: @tr("Проверить обновления");
+                    note: App.update-state == 1 ? @tr("ищу…") : App.update-state == 2 ? @tr("новых нет") : App.update-state == 5 ? @tr("не вышло") : "";
                     clicked => { App.check-update(); }
                 }
-                if App.update-state == 3: TrayAction { text: "Обновить до " + App.update-version; ink: Theme.blue; clicked => { App.run-update(); } }
-                TrayAction { text: "Выход из программы"; ink: Theme.bad; glow: #47201F; clicked => { App.quit(); } }
+                if App.update-state == 3: TrayAction { text: @tr("Обновить до {}", App.update-version); ink: Theme.blue; clicked => { App.run-update(); } }
+                TrayAction { text: @tr("Выход из программы"); ink: Theme.bad; glow: #47201F; clicked => { App.quit(); } }
             }
         }
     }

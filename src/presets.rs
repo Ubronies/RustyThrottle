@@ -112,6 +112,13 @@ pub fn fit(p: &mut Preset, i: &Info) {
         .voltage_mv
         .map(|v| v.clamp(*VOLTAGE.start(), *VOLTAGE.end()))
         .filter(|v| *v != 0);
+    p.curve = p.curve.map(|v| v.clamp(-i.curve, 0)).filter(|v| *v != 0);
+    if let Some(r) = &mut p.ratios {
+        let top = (i.max_mhz / 100).clamp(8, 120) as u8;
+        r.iter_mut().for_each(|x| *x = (*x).clamp(8, top));
+        // потолок частоты — множитель при одном занятом ядре: по нему судит схема Windows
+        p.freq_mhz = r.iter().max().map(|&m| u32::from(m) * 100);
+    }
     p.name = p.name.trim().chars().take(24).collect();
     if p.name.is_empty() {
         p.name = "Профиль".into();
@@ -124,9 +131,9 @@ pub fn fitted(p: &Preset, i: &Info) -> Preset {
     p
 }
 
-/// Ниже 1 ГГц Windows еле ворочается: левый край ползунка частоты.
+/// Левый край ползунка частоты: ниже 0,8 ГГц Windows еле ворочается.
 pub fn freq_min(i: &Info) -> u32 {
-    1000.min(i.base_mhz.max(400))
+    800.min(i.base_mhz.max(400))
 }
 
 /// Подрезаем перед самой записью: сохранённый профиль остаётся целым, даже если сегодня процессор
@@ -139,6 +146,8 @@ pub fn limits(p: &Preset, i: &Info) -> Limits {
         temp: i.temp.then_some(p.max_temp_c),
         freq_mhz: p.freq_mhz,
         voltage_mv: p.voltage_mv.filter(|_| i.voltage),
+        curve: p.curve,
+        ratios: p.ratios.filter(|_| !i.amd),
     }
 }
 
@@ -156,7 +165,7 @@ pub fn windows(p: &Preset, i: &Info, cpu_holds_freq: bool) -> Wanted {
 /// «35 Вт, до 85°» под именем профиля.
 pub fn subtitle(p: &Preset, i: &Info) -> String {
     let p = fitted(p, i);
-    match (i.watts, i.temp, p.hold_temp) {
+    let text = match (i.watts, i.temp, p.hold_temp) {
         (true, true, true) => format!("держит {}°", p.max_temp_c),
         (true, true, false) => format!("{} Вт, до {}°", p.pl1, p.max_temp_c),
         (true, false, _) => format!("{} и {} Вт", p.pl1, p.pl2),
@@ -164,7 +173,8 @@ pub fn subtitle(p: &Preset, i: &Info) -> String {
         (false, false, _) => p.freq_mhz.map_or("любая частота".into(), |f| {
             format!("до {} ГГц", ghz(f))
         }),
-    }
+    };
+    crate::lang::t(&text)
 }
 
 /// 3800 → «3,8».
@@ -283,7 +293,7 @@ pub mod tests {
             ..Default::default()
         };
         fit(&mut low, &core(65, 3000, 5000));
-        assert_eq!((low.freq_mhz, low.voltage_mv), (Some(1000), Some(-150)));
+        assert_eq!((low.freq_mhz, low.voltage_mv), (Some(800), Some(-150)));
     }
 
     #[test]

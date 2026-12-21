@@ -47,6 +47,7 @@ def hero() -> None:
 
 
 hero()
-for page in ("cores", "charts", "test", "rules", "profile", "program", "voltage"):
+for page in ("cores", "charts", "test", "rules", "profile", "voltage", "tuned", "tools"):
     save(window(page, 1000), page)
+save(window("classic-main", 840), "classic")
 save(window("popup", 528), "popup")

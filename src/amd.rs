@@ -44,33 +44,46 @@ struct Commands {
     fast: u32,
     slow: u32,
     tctl: u32,
+    /// Curve Optimizer сразу для всех ядер; 0 — у этого семейства его через ящик нет.
+    curve: u32,
 }
 const MODERN: Commands = Commands {
     stapm: 0x14,
     fast: 0x15,
     slow: 0x16,
     tctl: 0x19,
+    curve: 0x4C,
+};
+/// То же для Zen 2 и Zen 3 с прежним номером Curve Optimizer.
+const RENOIR: Commands = Commands {
+    curve: 0x55,
+    ..MODERN
 };
 const ZEN1: Commands = Commands {
     stapm: 0x1A,
     fast: 0x1B,
     slow: 0x1C,
     tctl: 0x1F,
+    curve: 0,
 };
 const DRAGON: Commands = Commands {
     stapm: 0x4F,
     fast: 0x3E,
     slow: 0x5F,
     tctl: 0x3F,
+    curve: 0,
 };
+
+/// Дальше этого Curve Optimizer не пускаем: столько же разрешает и сама AMD.
+const CURVE: i16 = 30;
 
 /// Семейство по номеру из модуля RyzenSMU: имя и чем управлять. Без ящика — только датчики
 /// (настольные и серверные чипы: их команд в RyzenAdj нет).
 fn family(code: u32) -> (&'static str, Option<(Mailbox, Commands)>) {
     match code {
-        1 => ("Renoir", Some((MP1_1, MODERN))),
-        22 => ("Lucienne", Some((MP1_1, MODERN))),
-        13 => ("Cezanne", Some((MP1_1, MODERN))),
+        1 => ("Renoir", Some((MP1_1, RENOIR))),
+        22 => ("Lucienne", Some((MP1_1, RENOIR))),
+        13 => ("Cezanne", Some((MP1_1, RENOIR))),
         10 => ("Rembrandt", Some((MP1_2, MODERN))),
         12 => ("Van Gogh", Some((MP1_2, MODERN))),
         23 => ("Phoenix", Some((MP1_2, MODERN))),
@@ -217,6 +230,10 @@ pub struct Amd {
     taken: Option<(Limits, Table)>,
     /// Последняя запись вслепую, когда таблица непонятна.
     blind: Option<(Limits, Instant)>,
+    /// Что стоит в Curve Optimizer после нас. None — заводское, не трогали.
+    curve: Option<i16>,
+    /// Почему последняя запись в него не прошла.
+    curve_error: Option<String>,
 }
 
 impl Amd {
@@ -238,6 +255,7 @@ impl Amd {
         let base_mhz = crate::cores::base_mhz();
         let info = Info {
             amd: true,
+            ratios: [0; 8],
             cpu: short_name(&driver::cpu_name()),
             base_mhz,
             max_mhz: crate::hw::bios_max_mhz()
@@ -254,6 +272,7 @@ impl Amd {
             temp_min: 60,
             temp_max: if tctl >= 99.5 { 100 } else { 95 },
             voltage: false,
+            curve: control.map_or(0, |(_, c)| if c.curve == 0 { 0 } else { CURVE }),
             core_temps: false,
             note: match (control.is_some(), table.is_some()) {
                 (false, _) => "Лимиты мощности этого процессора программа менять не умеет, частота и экономия работают.",
@@ -275,6 +294,8 @@ impl Amd {
             table,
             taken: None,
             blind: None,
+            curve: None,
+            curve_error: None,
         })
     }
 
@@ -306,7 +327,68 @@ impl Amd {
         errors.dedup();
         errors
     }
+
+    /// Записать лимиты, если их сбросили или попросили заново.
+    fn write_limits(&mut self, l: &Limits, force: bool) -> Vec<String> {
+        // shortcut: вслепую повторяем раз в 10 с; для новой таблицы PM нужно её смещение в tctl_offset
+        const BLIND: Duration = Duration::from_secs(10);
+        if !force {
+            let still = match (self.table, self.taken) {
+                (Some(now), Some((was, then))) if was == *l => now.same_limits(&then),
+                _ => self
+                    .blind
+                    .is_some_and(|(was, at)| was == *l && at.elapsed() < BLIND),
+            };
+            if still {
+                return Vec::new();
+            }
+        }
+        let errors = self.send(l);
+        self.blind = Some((*l, Instant::now()));
+        if errors.is_empty() {
+            std::thread::sleep(Duration::from_millis(30));
+            self.taken = self.refresh().filter(|t| t.took(l)).map(|t| (*l, t));
+        }
+        errors
+    }
+
+    /// Сдвиг кривой напряжения. Прочитать его нельзя: верим ответу процессора и помним, что просили.
+    /// После сна он сбрасывается, поэтому `force` шлёт заново.
+    fn write_curve(&mut self, want: i16, force: bool) -> Result<(), String> {
+        let Some((mb, c)) = self.control.filter(|(_, c)| c.curve != 0) else {
+            return Ok(());
+        };
+        if self.curve.unwrap_or(0) == want && (!force || self.curve.is_none()) {
+            return Ok(());
+        }
+        // запоминаем до записи: оборвётся — заводское всё равно надо будет вернуть
+        self.curve = Some(want);
+        let sent = smu_send(&self.d, &mb, c.curve, curve_arg(want)).map_err(|e| {
+            // прочитал команду и не стал выполнять
+            let refused = e.starts_with("процессор отказал");
+            if refused {
+                REFUSED.into()
+            } else {
+                e
+            }
+        });
+        if sent == Err(REFUSED.into()) || want == 0 && sent.is_ok() {
+            self.curve = None;
+        }
+        sent
+    }
 }
+
+/// Отрицательный сдвиг процессор ждёт как 0x100000 − n.
+fn curve_arg(steps: i16) -> u32 {
+    if steps < 0 {
+        0x10_0000 - u32::from(steps.unsigned_abs())
+    } else {
+        0
+    }
+}
+
+pub const REFUSED: &str = "этот процессор не принимает Curve Optimizer";
 
 impl Hardware for Amd {
     fn info(&self) -> &Info {
@@ -331,25 +413,12 @@ impl Hardware for Amd {
     }
 
     fn write(&mut self, l: &Limits, force: bool) -> Vec<String> {
-        // shortcut: вслепую повторяем раз в 10 с; для новой таблицы PM нужно её смещение в tctl_offset
-        const BLIND: Duration = Duration::from_secs(10);
-        if !force {
-            let still = match (self.table, self.taken) {
-                (Some(now), Some((was, then))) if was == *l => now.same_limits(&then),
-                _ => self
-                    .blind
-                    .is_some_and(|(was, at)| was == *l && at.elapsed() < BLIND),
-            };
-            if still {
-                return Vec::new();
-            }
+        let mut errors = self.write_limits(l, force);
+        // force — новый профиль, сон или смена питания; между ними повторять нечего
+        if force {
+            self.curve_error = self.write_curve(l.curve.unwrap_or(0), true).err();
         }
-        let errors = self.send(l);
-        self.blind = Some((*l, Instant::now()));
-        if errors.is_empty() {
-            std::thread::sleep(Duration::from_millis(30));
-            self.taken = self.refresh().filter(|t| t.took(l)).map(|t| (*l, t));
-        }
+        errors.extend(self.curve_error.iter().map(|e| format!("Curve Optimizer: {e}")));
         errors
     }
 
@@ -366,6 +435,9 @@ impl Hardware for Amd {
         let Some((mb, c)) = self.control else {
             return true;
         };
+        if let Err(e) = self.write_curve(0, true) {
+            crate::win::log(&format!("Curve Optimizer не вернулся: {e}"));
+        }
         let mw = |w: f32| (w * 1000.0).round() as u32;
         [
             (c.fast, mw(fast)),
@@ -377,6 +449,10 @@ impl Hardware for Amd {
         .fold(true, |ok, (msg, arg)| {
             smu_send(&self.d, &mb, msg, arg).is_ok() && ok
         })
+    }
+
+    fn undervolted(&self) -> bool {
+        self.curve.is_some()
     }
 
     fn details(&mut self) -> Vec<String> {
@@ -630,6 +706,17 @@ mod tests {
         assert_eq!(why(34.6, 36.0, 70.0), (Reason::Long, Some(35.0)));
         assert_eq!(why(30.0, 44.5, 70.0), (Reason::Peak, Some(45.0)));
         assert_eq!(why(34.6, 44.5, 84.0), (Reason::Temp, Some(85.0)));
+    }
+
+    #[test]
+    fn curve_optimizer_encoding() {
+        assert_eq!(curve_arg(0), 0);
+        assert_eq!(curve_arg(-10), 0xF_FFF6);
+        assert_eq!(curve_arg(-30), 0xF_FFE2);
+        // у Raven Ridge, Dali и Dragon Range этой команды нет
+        for (code, id) in [(13, 0x55), (30, 0x4C), (7, 0), (28, 0)] {
+            assert_eq!(family(code).1.unwrap().1.curve, id, "{code}");
+        }
     }
 
     #[test]

@@ -24,6 +24,12 @@ pub struct Preset {
     /// 0 — скорость, 100 — экономия; None — как решит Windows.
     pub epp: Option<u8>,
     pub voltage_mv: Option<i16>,
+    /// Curve Optimizer Ryzen, шагов вниз: −10.
+    pub curve: Option<i16>,
+    /// Простой интерфейс: пик всегда на 15 % выше долгой мощности.
+    pub link_pl2: bool,
+    /// Простой интерфейс, Intel: свой множитель для 1–8 занятых ядер.
+    pub ratios: Option<[u8; 8]>,
 }
 
 /// Правило «пока запущена программа».
@@ -76,8 +82,10 @@ impl Default for Rules {
 pub struct Config {
     /// Три профиля; пусто — ещё не знаем процессор.
     pub presets: Vec<Preset>,
-    /// None — профиль ни разу не выбирали, процессор работает с заводскими лимитами.
+    /// None — профиль не выбран: держим `manual`, а без него процессор работает с заводскими лимитами.
     pub active: Option<usize>,
+    /// Значения, выставленные ползунками простого окна: профили они не меняют.
+    pub manual: Option<Preset>,
     /// Для какого процессора профили.
     pub cpu: String,
     /// Возвращать значения, если их сбросит Windows или BIOS.
@@ -87,6 +95,12 @@ pub struct Config {
     pub rules: Rules,
     /// О какой новой версии уже сказали уведомлением.
     pub told_version: String,
+    /// «ru» или «en».
+    pub lang: String,
+    /// Напоминать о пыли.
+    pub dust: bool,
+    /// Расширенный интерфейс вместо простого.
+    pub extended: bool,
 }
 
 impl Default for Config {
@@ -94,12 +108,17 @@ impl Default for Config {
         Self {
             presets: Vec::new(),
             active: None,
+            manual: None,
             cpu: String::new(),
             keep: true,
             close_to_tray: true,
             tray_digits: false,
             rules: Rules::default(),
             told_version: String::new(),
+            // до 0.4.0 языка в настройках не было: кто привык к русскому, у того он и остаётся
+            lang: "ru".into(),
+            dust: false,
+            extended: false,
         }
     }
 }
@@ -109,6 +128,8 @@ pub fn path() -> PathBuf {
 }
 
 #[derive(Debug)]
+// живёт мгновение при запуске, раскладывать по куче незачем
+#[allow(clippy::large_enum_variant)]
 pub enum Loaded {
     /// Файла нет: первый запуск.
     Fresh,
@@ -135,6 +156,14 @@ pub fn load(path: &Path) -> Loaded {
     }
 }
 
+/// Язык из настроек, не дожидаясь остального; настроек ещё нет — как в Windows.
+pub fn language() -> String {
+    let Ok(bytes) = std::fs::read(path()) else {
+        return crate::lang::of_windows().into();
+    };
+    serde_json::from_str::<Config>(&text(&bytes)).map_or("ru".into(), |c| c.language().into())
+}
+
 pub fn save(path: &Path, c: &Config) -> Result<(), String> {
     let bytes = serde_json::to_vec_pretty(c).map_err(|e| e.to_string())?;
     crate::win::write_atomic(path, &bytes)
@@ -157,7 +186,34 @@ fn text(b: &[u8]) -> String {
     }
 }
 
+impl Preset {
+    pub fn lowers_voltage(&self) -> bool {
+        self.voltage_mv.is_some() || self.curve.is_some()
+    }
+
+    pub fn factory_voltage(&mut self) {
+        (self.voltage_mv, self.curve) = (None, None);
+    }
+}
+
 impl Config {
+    /// Простой интерфейс знает только русский, выбор языка есть в расширенном.
+    pub fn language(&self) -> &str {
+        if self.extended {
+            &self.lang
+        } else {
+            "ru"
+        }
+    }
+
+    /// Что держать: выбранный профиль или значения, выставленные вручную.
+    pub fn current(&self) -> Option<&Preset> {
+        match self.active {
+            Some(i) => self.presets.get(i),
+            None => self.manual.as_ref(),
+        }
+    }
+
     /// Привести к процессору: создать недостающие профили, вернуть значения в пределы, исправить номера.
     /// true — что-то поменялось, пора сохранить.
     pub fn fit(&mut self, info: &Info) -> bool {
@@ -166,14 +222,14 @@ impl Config {
             if !self.presets.is_empty() {
                 // диск переехал в другой ПК: чужие ватты этому процессору не подходят
                 let _ = save(&path().with_extension("previous.json"), self);
-                self.active = None;
+                (self.active, self.manual) = (None, None);
             }
             self.presets = crate::presets::defaults(info);
         }
         // свой процессор: значения уже подходили, а если сегодня пределы ниже, подрежет limits()
         if self.cpu != info.cpu {
             self.cpu = info.cpu.clone();
-            for p in &mut self.presets {
+            for p in self.presets.iter_mut().chain(&mut self.manual) {
                 crate::presets::fit(p, info);
             }
         }

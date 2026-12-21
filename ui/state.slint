@@ -10,6 +10,8 @@ export struct TestRow { name: string, before: string, after: string }
 // кусок предложения: link < 0 — просто слова, иначе номер значения, которое меняется щелчком
 export struct Piece { text: string, link: int }
 export struct RuleRow { pieces: [Piece], on: bool, removable: bool }
+// подбор: профиль, сколько ватт было и предлагается, скорость и нагрев
+export struct TuneRow { name: string, was: string, will: string, speed: string, temp: string }
 export struct AppRow { title: string, exe: string }
 // 0 ждёт, 1 идёт, 2 готово, 3 не вышло
 export struct StepRow { text: string, state: int }
@@ -19,6 +21,10 @@ export enum Page { main, profile, cores, voltage, rules, apps, program, update }
 
 export global App {
     in-out property <Page> page: main;
+    // куда ведёт «Назад» со страниц, которые открываются и с главной, и из настроек
+    in property <Page> home: main;
+    // вкладка настроек
+    in-out property <int> part;
     in property <length> height: 776px;
     in property <string> cpu;
     in property <string> status;
@@ -39,6 +45,8 @@ export global App {
     in property <bool> has-watts;
     in property <bool> has-temp;
     in property <bool> has-voltage;
+    // Curve Optimizer Ryzen: наибольшее число шагов, 0 — его нет
+    in property <int> curve-max;
     in property <bool> has-core-temps;
     in property <int> pl-min: 5;
     in property <int> pl-max: 65;
@@ -50,6 +58,8 @@ export global App {
 
     in property <[PresetCard]> presets;
     in property <int> active: -1;
+    // действует профиль или ручные значения из простого окна
+    in property <bool> holds;
     in property <int> accent;
     // действующий профиль: его правит главная страница
     in property <Draft> live;
@@ -59,8 +69,14 @@ export global App {
     in property <int> editing: -1;
     // насколько снижено напряжение, мВ
     in property <int> voltage;
+    // Curve Optimizer, шагов вниз
+    in property <int> curve;
 
     in property <bool> autostart;
+    in property <bool> before-login;
+    in property <bool> dust;
+    in property <string> dust-hint;
+    in property <bool> english;
     in property <bool> close-to-tray;
     in property <bool> keep;
     in property <bool> digits;
@@ -75,6 +91,11 @@ export global App {
     // доля пройденного; меньше нуля — проверка не идёт
     in property <float> test-share: -1;
     in property <string> test-note;
+
+    // подбор профилей: доля пройденного (меньше нуля — не идёт), слова и предложение
+    in property <float> tune-share: -1;
+    in property <string> tune-note;
+    in property <[TuneRow]> tuned;
 
     in property <[RuleRow]> rules;
     in property <[AppRow]> apps;
@@ -103,6 +124,7 @@ export global App {
     callback draft-save();
     callback draft-reset();
     callback voltage-edit(int);
+    callback curve-edit(int);
     callback toggle(string);
     callback rule-link(int, int);
     callback rule-toggle(int);
@@ -111,6 +133,10 @@ export global App {
     // true — долгая проверка напряжения
     callback run-test(bool);
     callback stop-test();
+    callback run-tune();
+    callback stop-tune();
+    // true — записать предложение в профили
+    callback end-tune(bool);
     callback check-update();
     callback run-update();
     callback visit(string);
@@ -122,24 +148,42 @@ export global App {
     callback quit();
 
     public pure function freq-text(v: int) -> string {
-        v >= freq-max ? "без ограничения" : "\{floor(v / 10)},\{mod(v, 10)} ГГц"
+        v >= freq-max ? @tr("без ограничения") : @tr("{},{} ГГц", floor(v / 10), mod(v, 10))
     }
 
     // названия и пояснения ползунков: одни на главной и в профиле
     public pure function pl1-name(hold: bool) -> string {
-        hold ? "Начальная мощность" : amd ? "Постоянная мощность (STAPM / Slow PPT)" : "Постоянная мощность (PL1)"
+        hold ? @tr("Начальная мощность") : amd ? @tr("Постоянная мощность (STAPM / Slow PPT)") : @tr("Постоянная мощность (PL1)")
     }
     public pure function pl1-hint(hold: bool) -> string {
-        hold ? "С неё программа начинает, дальше подбирает ватты сама" : "Сколько ватт тратить под долгой нагрузкой. Меньше ватт: тише и холоднее"
+        hold ? @tr("С неё программа начинает, дальше подбирает ватты сама") : @tr("Сколько ватт тратить под долгой нагрузкой. Меньше ватт: тише и холоднее")
     }
-    out property <string> pl2-name: amd ? "Кратковременный пик (Fast PPT)" : "Кратковременный пик (PL2)";
-    out property <string> pl2-hint: "Сколько ватт можно на несколько секунд, чтобы программы открывались быстро";
+    out property <string> pl2-name: amd ? @tr("Кратковременный пик (Fast PPT)") : @tr("Кратковременный пик (PL2)");
+    out property <string> pl2-hint: @tr("Сколько ватт можно на несколько секунд, чтобы программы открывались быстро");
     public pure function temp-name(hold: bool) -> string {
-        hold ? "Держать температуру" : "Предел температуры (троттлинг)"
+        hold ? @tr("Держать температуру") : @tr("Предел температуры (троттлинг)")
     }
     public pure function temp-hint(hold: bool) -> string {
-        hold ? "Программа меняет мощность так, чтобы процессор был около этой температуры" : "Дойдя до неё, процессор сам сбросит частоту и не перегреется"
+        hold ? @tr("Программа меняет мощность так, чтобы процессор был около этой температуры") : @tr("Дойдя до неё, процессор сам сбросит частоту и не перегреется")
     }
-    out property <string> freq-name: "Максимальная частота";
-    out property <string> freq-hint: "Выше неё процессор не разгонится даже под нагрузкой";
+    out property <string> freq-name: @tr("Максимальная частота");
+    out property <string> freq-hint: @tr("Выше неё процессор не разгонится даже под нагрузкой");
+
+    // объяснения под «?»
+    out property <string> boost-help: @tr("Буст поднимает частоту выше базовой. Вместе со скоростью растут нагрев и шум вентилятора. Без буста компьютер тише и холоднее, но тяжёлые программы работают медленнее.");
+    out property <string> freq-help: @tr("Потолок частоты для всех ядер. Последние сотни мегагерц стоят дороже всего: чуть ниже частота, а нагрев заметно меньше.");
+    out property <string> pl1-help: @tr("Столько ватт процессор может тратить сколько угодно долго: в игре, при рендере, при сборке. От этого числа сильнее всего зависят температура и шум. У AMD это STAPM и Slow PPT, у Intel PL1.");
+    out property <string> pl2-help: @tr("Короткий рывок выше постоянной мощности, обычно меньше полуминуты. Благодаря ему программы и страницы открываются быстро. У AMD это Fast PPT, у Intel PL2.");
+    out property <string> temp-help: @tr("При этой температуре процессор сам сбрасывает частоту, чтобы не перегреться. Это и есть троттлинг. Для ноутбука обычно подходит 80–90 °C.");
+    out property <string> hold-help: @tr("Обычный предел температуры роняет частоту резко. С этой настройкой программа меняет ватты заранее и понемногу, поэтому скорость и шум вентилятора ровнее.");
+    out property <string> epp-help: @tr("Подсказка для Windows, как быстро поднимать частоту. «Плавный» дольше держит её низкой: меньше шума и расхода батареи. «Отзывчивый» поднимает сразу.");
+    out property <string> keep-help: @tr("Некоторые ноутбуки сами возвращают заводские лимиты: после сна, при подключении зарядки или просто раз в минуту. Программа сверяет значения каждые 2 секунды и ставит ваши обратно.");
+    out property <string> boot-help: @tr("Сразу после включения компьютера, ещё на экране входа, программа запускается без окна и ставит выбранный профиль. После входа её сменяет обычная. Напряжение до входа всегда заводское, чтобы неудачное значение не мешало загрузке.");
+    out property <string> dust-help: @tr("Программа каждый день считает, на сколько градусов процессор нагревает один ватт. Первые 7 дней запоминает как «чисто». Если потом от той же мощности он греется заметно сильнее, радиатор или вентилятор, скорее всего, забились пылью, и появится сообщение. Жара в комнате на расчёт не влияет. После чистки выключите и снова включите напоминание: счёт начнётся заново.");
+    out property <string> tune-help: @tr("Программа по очереди ставит разную мощность, каждый раз на 30 секунд загружает процессор и записывает скорость и температуру. Так видно, с какого места лишние ватты дают только нагрев. «Тихий» получит 75 % наибольшей скорости, «Баланс» 90 %, «Турбо» 99 %. Меняется только мощность, остальные настройки профилей остаются.");
+    out property <string> voltage-help: @tr("Производитель ставит напряжение с запасом. Если его немного снизить, та же частота даёт меньше нагрева. Слишком низкое напряжение вешает или перезагружает компьютер, и несохранённые документы пропадут, поэтому снижайте понемногу и проверяйте.");
+    out property <string> curve-help: @tr("Процессор сам выбирает напряжение для каждой частоты по заводской кривой, у которой есть запас. Curve Optimizer опускает эту кривую: частота та же, напряжение и нагрев меньше. Один шаг это примерно 3–5 мВ. Слишком низкая кривая вешает или перезагружает компьютер, и несохранённые документы пропадут.");
+    out property <string> sleep-help: @tr("«Простой» показывает, какую часть времени ядро спало. Чем больше, тем меньше оно греется и тратит. «Частота» считается только за то время, что ядро работало.");
+    out property <string> reasons-help: @tr("Скорость процессора всегда упирается в один из лимитов. Здесь видно, в какой и как часто за последний час. Если чаще всего это температура, поможет охлаждение или меньшая мощность. Если постоянная мощность, скорость вырастет, когда вы её поднимете.");
+    out property <string> report-help: @tr("Программа соберёт название процессора, его лимиты и последние строки журнала, уберёт имя пользователя и компьютера и положит текст в буфер обмена. Сама она ничего не отправляет: вставьте текст на открывшейся странице GitHub или пришлите в чат.");
 }

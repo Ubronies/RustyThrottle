@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Info {
     pub amd: bool,
+    /// Заводские множители Intel для 1–8 занятых ядер; нули — неизвестны.
+    pub ratios: [u8; 8],
     pub cpu: String,
     pub base_mhz: u32,
     /// Правый край ползунка частоты.
@@ -23,6 +25,8 @@ pub struct Info {
     pub temp_max: u8,
     /// Напряжение Intel открыто в BIOS.
     pub voltage: bool,
+    /// Curve Optimizer Ryzen: на сколько шагов можно снизить напряжение (0 — нельзя).
+    pub curve: i16,
     /// Есть датчик у каждого ядра.
     pub core_temps: bool,
     /// Чего нельзя и почему, для пользователя.
@@ -37,6 +41,17 @@ pub struct Limits {
     pub temp: Option<u8>,
     pub freq_mhz: Option<u32>,
     pub voltage_mv: Option<i16>,
+    /// Curve Optimizer, шагов вниз от заводской кривой.
+    pub curve: Option<i16>,
+    /// Множители Intel для 1–8 занятых ядер; наибольший равен `freq_mhz`.
+    pub ratios: Option<[u8; 8]>,
+}
+
+impl Limits {
+    /// Напряжение просят ниже заводского.
+    pub fn lowers_voltage(&self) -> bool {
+        self.voltage_mv.is_some() || self.curve.is_some()
+    }
 }
 
 /// Что сдерживает процессор в эту секунду.
@@ -109,8 +124,19 @@ pub trait Hardware: Send {
 /// в той же загрузке берём её, в новой регистры уже чистые и снимаются заново.
 #[derive(Serialize, Deserialize)]
 struct Snapshot {
+    /// Номер из реестра, как в версиях до 0.4.0: после неудачного обновления его прочтёт прежняя.
     boot: u32,
+    /// Номер от ядра Windows; None — записала прежняя версия.
+    #[serde(default)]
+    kernel: Option<u32>,
     factory: Option<Factory>,
+}
+
+impl Snapshot {
+    fn is_from(&self, boot: u32, registry: Option<u32>) -> bool {
+        self.kernel
+            .map_or(Some(self.boot) == registry, |k| k == boot)
+    }
 }
 
 fn snapshot_file() -> std::path::PathBuf {
@@ -126,7 +152,7 @@ pub fn factory(now: Option<Factory>) -> Option<Factory> {
         .ok()
         .and_then(|b| serde_json::from_slice::<Snapshot>(&b).ok());
     match saved {
-        Some(s) if s.boot == boot => s.factory,
+        Some(s) if s.is_from(boot, crate::win::old_boot_id()) => s.factory,
         _ => {
             remember_factory(boot, now);
             now
@@ -142,7 +168,12 @@ pub fn factory_unknown_until_reboot() {
 }
 
 fn remember_factory(boot: u32, factory: Option<Factory>) {
-    let bytes = serde_json::to_vec(&Snapshot { boot, factory }).expect("снимок сериализуется");
+    let snapshot = Snapshot {
+        boot: crate::win::old_boot_id().unwrap_or(0),
+        kernel: Some(boot),
+        factory,
+    };
+    let bytes = serde_json::to_vec(&snapshot).expect("снимок сериализуется");
     if let Err(e) = crate::win::write_atomic(&snapshot_file(), &bytes) {
         crate::win::log(&format!("заводские значения не записались: {e}"));
     }
@@ -203,6 +234,17 @@ mod tests {
         assert_eq!(smbios_max_mhz(&t[..10]), None);
         assert_eq!(smbios_max_mhz(&[]), None);
         assert_eq!(smbios_max_mhz(&[4, 0, 0]), None);
+    }
+
+    #[test]
+    fn factory_values_belong_to_one_boot() {
+        let read = |json: &str| serde_json::from_str::<Snapshot>(json).unwrap();
+        // записала 0.3.1: сравниваем с номером из реестра
+        let old = read(r#"{"boot":498,"factory":null}"#);
+        assert!(old.is_from(499, Some(498)) && !old.is_from(500, Some(499)));
+        // записала новая: в начале загрузки в реестре ещё прошлый номер, ему не верим
+        let new = read(r#"{"boot":498,"kernel":498,"factory":null}"#);
+        assert!(new.is_from(498, Some(497)) && !new.is_from(499, Some(498)));
     }
 
     #[test]

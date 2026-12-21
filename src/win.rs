@@ -23,7 +23,7 @@ impl Drop for Owned {
 }
 
 pub fn message(text: &str, flags: u32) -> i32 {
-    let (t, c) = (wide(text), wide("RustyThrottle"));
+    let (t, c) = (wide(&crate::lang::t(text)), wide("RustyThrottle"));
     // SAFETY: строки с NUL, окна-владельца нет
     unsafe { MessageBoxW(null_mut(), t.as_ptr(), c.as_ptr(), flags | MB_SETFOREGROUND) }
 }
@@ -74,7 +74,15 @@ pub fn system_tool(name: &str) -> std::process::Command {
 }
 
 /// Номер загрузки Windows: по нему видно, что регистры с прошлого запуска не сбрасывались.
+/// Берём у ядра: запись в реестре меняется не сразу, и до входа в Windows там ещё прошлый номер.
 pub fn boot_id() -> Option<u32> {
+    // SAFETY: страница KUSER_SHARED_DATA открыта на чтение любому процессу, BootId лежит по 0x2C4
+    let id = unsafe { std::ptr::read_volatile(0x7FFE_02C4 as *const u32) };
+    Some(id).filter(|&i| i > 0).or_else(old_boot_id)
+}
+
+/// Тот же номер из реестра: им пользовались версии до 0.4.0.
+pub fn old_boot_id() -> Option<u32> {
     reg_dword(
         r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters",
         "BootId",
@@ -216,6 +224,43 @@ pub fn open(what: &str) {
     let _ = std::process::Command::new(system32().with_file_name("explorer.exe"))
         .arg(what)
         .spawn();
+}
+
+/// Номер сборки Windows: 19045 — «десятка», от 22000 — одиннадцатая.
+pub fn windows_build() -> u32 {
+    let build = reg_string(
+        r"SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+        "CurrentBuildNumber",
+    );
+    build.and_then(|b| b.parse().ok()).unwrap_or(0)
+}
+
+/// Положить текст в буфер обмена.
+pub fn copy_text(text: &str) -> Result<(), String> {
+    use windows_sys::Win32::System::DataExchange::*;
+    use windows_sys::Win32::System::Memory::*;
+    const CF_UNICODETEXT: u32 = 13;
+    let w = wide(text);
+    let fail = || std::io::Error::last_os_error();
+    // буфер могла на миг занять другая программа
+    // SAFETY: память после удачного SetClipboardData принадлежит Windows, до него — нам
+    retry(|| unsafe {
+        if OpenClipboard(null_mut()) == 0 {
+            return Err(fail());
+        }
+        EmptyClipboard();
+        let m = GlobalAlloc(GMEM_MOVEABLE, w.len() * 2);
+        let p = if m.is_null() { m } else { GlobalLock(m) };
+        let done = !p.is_null() && {
+            std::ptr::copy_nonoverlapping(w.as_ptr(), p.cast(), w.len());
+            GlobalUnlock(m);
+            !SetClipboardData(CF_UNICODETEXT, m).is_null()
+        };
+        let r = if done { Ok(()) } else { Err(fail()) };
+        CloseClipboard();
+        r
+    })
+    .map_err(|e| e.to_string())
 }
 
 /// Светлая ли панель задач: на ней белые цифры не видны.

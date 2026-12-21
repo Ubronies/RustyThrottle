@@ -5,9 +5,12 @@ use std::path::PathBuf;
 fn main() {
     println!("cargo::rerun-if-changed=assets/icon.svg");
     println!("cargo::rerun-if-changed=app.manifest");
+    println!("cargo::rerun-if-changed=lang");
     let cfg = slint_build::CompilerConfiguration::new()
         .with_edition((1, 19))
-        .with_style("fluent-dark".into());
+        .with_style("fluent-dark".into())
+        .with_default_translation_context(slint_build::DefaultTranslationContext::None)
+        .with_bundled_translations("lang");
     slint_build::compile_with_config("ui/app.slint", cfg).unwrap();
 
     let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());

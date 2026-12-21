@@ -88,7 +88,7 @@ impl History {
 
 /// Журнал для Excel: точка с запятой, запятая в числах, UTF-8 с меткой.
 pub const CSV_HEAD: &str =
-    "\u{feff}Время;Температура, °C;Мощность, Вт;Частота, ГГц;Занято, %;Профиль;Что сдерживает\r\n";
+    "Время;Температура, °C;Мощность, Вт;Частота, ГГц;Занято, %;Профиль;Что сдерживает";
 
 pub fn csv_line(time: &str, p: &Point, load: f32, preset: &str, reason: &str) -> String {
     let n = |v: Option<f32>, d: usize| {

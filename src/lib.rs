@@ -5,9 +5,12 @@
 
 mod amd;
 mod app;
+mod boot;
+mod classic;
 mod config;
 mod cores;
 mod driver;
+mod dust;
 mod engine;
 mod explain;
 mod history;
@@ -15,10 +18,12 @@ mod hold;
 mod hw;
 mod icon;
 mod intel;
+mod lang;
 mod msr;
 mod popup;
 mod power;
 mod presets;
+mod report;
 mod rules;
 mod setup;
 mod shell;
@@ -26,6 +31,7 @@ mod start;
 mod stress;
 #[cfg(test)]
 mod test_ui;
+mod tune;
 mod updater;
 mod win;
 

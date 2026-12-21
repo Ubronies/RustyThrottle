@@ -18,17 +18,23 @@ use crate::rules::{self, Auto};
 use crate::shell::{self, Msg};
 use crate::start::Args;
 use crate::stress::{Outcome, Test};
-use crate::ui::{self, App as Ui, MainWindow, Page};
+use crate::ui::{self, App as Ui, ClassicWindow, MainWindow, Page};
 use crate::updater::{self, Release};
-use crate::{popup, presets, setup, win};
+use crate::dust::{self, Dust};
+use crate::lang::{self, t};
+use crate::tune::{self, Choice, Progress, Tune};
+use crate::{amd, classic, popup, presets, report, setup, win};
 
 /// Высота окна из макета.
 const HEIGHT: f32 = 776.0;
 
 pub struct App {
+    /// Расширенный интерфейс.
     window: MainWindow,
+    /// Простой интерфейс, он включён по умолчанию.
+    pub classic: ClassicWindow,
     engine: Engine,
-    state: RefCell<State>,
+    pub state: RefCell<State>,
     /// Ползунок двигают: применяем и сохраняем, когда он остановится.
     settle: Timer,
     visible: Cell<bool>,
@@ -49,7 +55,7 @@ pub fn with<T>(f: impl FnOnce(&App) -> T) -> Option<T> {
 }
 
 /// То же, когда ответ не нужен.
-fn act(f: impl FnOnce(&App)) {
+pub fn act(f: impl FnOnce(&App)) {
     with(f);
 }
 
@@ -80,13 +86,18 @@ pub struct State {
     pub before: Option<Outcome>,
     pub after: Option<Outcome>,
     pub test_note: String,
-    release: Option<Release>,
-    update: Update,
+    pub tune: Option<Tune>,
+    pub tuned: Option<[Choice; 3]>,
+    tune_note: String,
+    before_login: bool,
+    dust: Dust,
+    pub release: Option<Release>,
+    pub update: Update,
     pub notice: Option<(String, bool)>,
 }
 
 #[derive(Clone, PartialEq, Default)]
-enum Update {
+pub enum Update {
     #[default]
     Unknown,
     Checking,
@@ -118,6 +129,11 @@ impl State {
             before: None,
             after: None,
             test_note: String::new(),
+            tune: None,
+            tuned: None,
+            tune_note: String::new(),
+            before_login: false,
+            dust: Dust::default(),
             release: None,
             update: Update::Unknown,
             notice: None,
@@ -125,7 +141,20 @@ impl State {
     }
 
     pub fn active(&self) -> Option<&Preset> {
-        self.cfg.presets.get(self.cfg.active?)
+        self.cfg.current()
+    }
+
+    /// Что процессор должен держать прямо сейчас.
+    fn held(&self) -> Option<Preset> {
+        if let Some(t) = &self.tune {
+            return Some(t.preset());
+        }
+        let mut p = self.active()?.clone();
+        if !self.cfg.extended {
+            // в простом окне этого не видно и не выключить
+            (p.hold_temp, p.curve) = (false, None);
+        }
+        Some(p)
     }
 
     /// true — настройки на диске.
@@ -156,13 +185,17 @@ impl State {
         if self.test.take().is_some() {
             self.test_note = "Профиль изменился, проверка остановлена.".into();
         }
+        if self.tune.take().is_some() {
+            self.tune_note = "Подбор остановлен, профили прежние.".into();
+        }
     }
 }
 
 // --- Запуск и выход ---
 
 pub fn run(args: Args) {
-    let window = match popup::select_backend().and_then(|_| MainWindow::new()) {
+    let windows = || Ok((MainWindow::new()?, ClassicWindow::new()?));
+    let windows = match popup::select_backend().and_then(|_| windows()) {
         Ok(w) => w,
         Err(e) => {
             win::log(&format!("окно не создалось: {e}"));
@@ -170,9 +203,9 @@ pub fn run(args: Args) {
             return;
         }
     };
-    window.global::<Ui>().set_own_frame(popup::own_frame());
+    windows.0.global::<Ui>().set_own_frame(popup::own_frame());
     // остальное — уже внутри цикла окна: он завёлся, значит, новая версия жива и прежнюю можно отпускать
-    Timer::single_shot(Duration::ZERO, move || begin(window, args));
+    Timer::single_shot(Duration::ZERO, move || begin(windows, args));
     if let Err(e) = slint::run_event_loop_until_quit() {
         win::log(&format!("цикл окна закончился ошибкой: {e}"));
     }
@@ -182,7 +215,7 @@ pub fn run(args: Args) {
     }
 }
 
-fn begin(window: MainWindow, args: Args) {
+fn begin((window, classic): (MainWindow, ClassicWindow), args: Args) {
     if let (true, Some(old)) = (args.after_update, args.old_pid) {
         updater::tell_ready(old);
         crate::start::part_with(&[old]);
@@ -199,7 +232,12 @@ fn begin(window: MainWindow, args: Args) {
     state.info = engine::windows_only();
     let mut first_run = false;
     match config::load(&config::path()) {
-        Loaded::Fresh => first_run = true,
+        Loaded::Fresh => {
+            first_run = true;
+            state.cfg.lang = lang::of_windows().into();
+            // простой интерфейс знает только русский
+            state.cfg.extended = state.cfg.lang != "ru";
+        }
         Loaded::Ok(c) => state.cfg = c,
         Loaded::Broken => {
             state.notice = Some((
@@ -230,7 +268,8 @@ fn begin(window: MainWindow, args: Args) {
             .cfg
             .presets
             .iter_mut()
-            .for_each(|p| p.voltage_mv = None);
+            .chain(&mut state.cfg.manual)
+            .for_each(Preset::factory_voltage);
         if state.save() {
             engine::voltage::forget();
         }
@@ -238,6 +277,12 @@ fn begin(window: MainWindow, args: Args) {
             "Windows упала при сниженном напряжении, поэтому программа вернула заводское.".into(),
             true,
         ));
+    }
+
+    lang::set(state.cfg.language());
+    lang::select_ui();
+    if state.cfg.dust {
+        state.dust = Dust::load();
     }
 
     let engine = Engine::start(|e| post(move |a| a.on_event(e)));
@@ -249,6 +294,7 @@ fn begin(window: MainWindow, args: Args) {
     });
     let app = std::rc::Rc::new(App {
         window,
+        classic,
         engine: engine.clone(),
         state: RefCell::new(state),
         settle: Timer::default(),
@@ -269,7 +315,7 @@ fn begin(window: MainWindow, args: Args) {
             engine::voltage::settled();
         },
     );
-    shell::set_hotkeys(app.state.borrow().cfg.rules.hotkeys);
+    app.set_hotkeys();
     app.refresh_tray();
     if !args.minimized {
         app.show();
@@ -284,9 +330,13 @@ fn begin(window: MainWindow, args: Args) {
             setup::remove_old();
         }
         setup::refresh_registration();
-        let on = setup::autostart::enabled();
+        let on = setup::autostart::LOGON.enabled();
+        let early = setup::autostart::BOOT.enabled();
         post(move |a| {
-            a.state.borrow_mut().autostart = on;
+            {
+                let mut s = a.state.borrow_mut();
+                (s.autostart, s.before_login) = (on, early);
+            }
             a.redraw();
         });
     });
@@ -303,7 +353,7 @@ fn end_process() -> ! {
 
 impl App {
     /// Выйти по просьбе пользователя. Пока новая версия встаёт на место, выход оставил бы нас без exe.
-    fn leave(&self) {
+    pub fn leave(&self) {
         if matches!(self.state.borrow().update, Update::Installing { step, .. } if step > 0) {
             shell::notify(
                 "Ставлю новую версию",
@@ -322,7 +372,7 @@ impl App {
         }
         self.flush();
         popup::close();
-        let _ = self.window.hide();
+        let _ = self.on_screen(|w| w.hide());
         let engine = self.engine.clone();
         std::thread::spawn(|| {
             std::thread::sleep(Duration::from_secs(9));
@@ -350,7 +400,7 @@ impl App {
                 if self.choose(i) {
                     let s = self.state.borrow();
                     if let Some(p) = s.active() {
-                        shell::notify(&p.name, &presets::subtitle(p, &s.info));
+                        shell::notify(&t(&p.name), &presets::subtitle(p, &s.info));
                     }
                 }
             }
@@ -364,8 +414,40 @@ impl App {
 
     // --- Окно ---
 
+    fn extended(&self) -> bool {
+        self.state.borrow().cfg.extended
+    }
+
+    /// То окно, что выбрано сейчас.
+    fn on_screen<T>(&self, f: impl FnOnce(&slint::Window) -> T) -> T {
+        if self.extended() {
+            f(self.window.window())
+        } else {
+            f(self.classic.window())
+        }
+    }
+
     pub fn show(&self) {
         popup::close();
+        if self.extended() {
+            self.fit_screen();
+        }
+        let first = !self.visible.replace(true);
+        self.redraw();
+        if let Err(e) = self.on_screen(|w| w.show()) {
+            win::log(&format!("окно не показалось: {e}"));
+        }
+        self.on_screen(|w| {
+            w.set_minimized(false);
+            popup::to_front(w);
+        });
+        if first {
+            self.watch();
+        }
+    }
+
+    /// Высота и значки расширенного окна под экран, на котором оно появится.
+    fn fit_screen(&self) {
         let (_, work, scale) = popup::anchor();
         // заголовок окна занимает ещё около 40 точек
         let room = (work.bottom - work.top) as f32 / scale - 40.0;
@@ -373,16 +455,39 @@ impl App {
         g.set_height(HEIGHT.min(room.max(320.0)));
         g.set_icon(icon(64.0, scale));
         g.set_small_icon(icon(16.0, scale));
-        let first = !self.visible.replace(true);
-        self.redraw();
-        if let Err(e) = self.window.show() {
-            win::log(&format!("окно не показалось: {e}"));
+    }
+
+    /// Сменить интерфейс: спрятать одно окно и на его месте показать другое.
+    fn switch_look(&self) {
+        self.flush();
+        popup::close();
+        let at = self.on_screen(|w| {
+            let at = w.position();
+            let _ = w.hide();
+            at
+        });
+        {
+            let mut s = self.state.borrow_mut();
+            s.cfg.extended = !s.cfg.extended;
+            // проверки и запись измерений в простом окне не видны и не остановить
+            s.stop_test();
+            s.log = None;
+            s.save();
+            lang::set(s.cfg.language());
+            lang::select_ui();
         }
-        self.window.window().set_minimized(false);
-        popup::to_front(self.window.window());
-        if first {
-            self.watch();
+        self.set_hotkeys();
+        // часть возможностей профиля работает только в расширенном интерфейсе
+        self.after_switch();
+        if self.visible.replace(false) {
+            self.on_screen(|w| w.set_position(at));
+            self.show();
         }
+    }
+
+    fn set_hotkeys(&self) {
+        let c = &self.state.borrow().cfg;
+        shell::set_hotkeys(c.extended && c.rules.hotkeys);
     }
 
     /// Крестик: спрятаться в трей или выйти, как выбрано в настройках.
@@ -396,15 +501,26 @@ impl App {
 
     fn hide(&self) {
         self.flush();
-        let _ = self.window.hide();
+        let _ = self.on_screen(|w| w.hide());
         self.visible.set(false);
-        self.open(Page::Main);
+        if self.extended() {
+            self.open(Page::Main);
+        } else {
+            self.classic.set_show_editor(false);
+            self.classic.set_show_about(false);
+            self.watch();
+        }
     }
 
     /// Сказать рабочему потоку, насколько подробно измерять.
     pub fn watch(&self) {
         let g = self.window.global::<Ui>();
-        let cores = self.visible.get() && g.get_page() == Page::Cores && g.get_tab() == 0;
+        let cores = if self.extended() {
+            g.get_page() == Page::Cores && g.get_tab() == 0
+        } else {
+            self.classic.get_advanced() && !self.state.borrow().info.amd
+        };
+        let cores = cores && self.visible.get();
         let w = match (cores, self.visible.get() || popup::is_open()) {
             (true, _) => Watch::Cores,
             (_, true) => Watch::Window,
@@ -421,15 +537,22 @@ impl App {
     /// Перерисовать всё, что сейчас на экране.
     pub fn redraw(&self) {
         let s = self.state.borrow();
-        if self.visible.get() && !self.window.window().is_minimized() {
-            fill(&self.window.global::<Ui>(), &s);
+        if self.visible.get() && !self.on_screen(|w| w.is_minimized()) {
+            if s.cfg.extended {
+                fill(&self.window.global::<Ui>(), &s);
+            } else {
+                classic::fill(&self.classic, &s);
+            }
         }
-        popup::fill_with(|g| fill(g, &s));
+        popup::fill_with(|g| fill(g, &s), |w| classic::fill_popup(w, &s));
     }
 
     fn open(&self, page: Page) {
         self.flush();
         let g = self.window.global::<Ui>();
+        if matches!(page, Page::Main | Page::Program) {
+            g.set_home(page);
+        }
         match page {
             Page::Profile => {
                 let s = self.state.borrow();
@@ -480,6 +603,17 @@ impl App {
         g.on_voltage_edit(|v| {
             with(|a| a.change(|p, _| p.voltage_mv = (v > 0).then_some(-(v as i16))));
         });
+        g.on_curve_edit(|v| {
+            with(|a| a.change(|p, _| p.curve = (v > 0).then_some(-(v as i16))));
+        });
+        g.on_run_tune(|| act(App::start_tune));
+        g.on_stop_tune(|| {
+            with(|a| {
+                a.state.borrow_mut().stop_test();
+                a.after_switch();
+            });
+        });
+        g.on_end_tune(|yes| act(|a| a.end_tune(yes)));
         g.on_edit_profile(|i| {
             with(|a| {
                 a.editing.set(i as usize);
@@ -538,6 +672,9 @@ impl App {
             });
         });
         g.on_visit(|what| {
+            if what == "report" {
+                return act(App::report);
+            }
             let to = match what.as_str() {
                 "logs" => setup::data_dir().display().to_string(),
                 "releases" => format!("{}/releases", updater::PAGE),
@@ -554,10 +691,13 @@ impl App {
         g.on_drag(|| act(|a| popup::drag(a.window.window())));
         g.on_minimize(|| act(|a| a.window.window().set_minimized(true)));
         g.on_close(|| act(App::close));
-        self.window.window().on_close_requested(|| {
-            with(App::close);
-            slint::CloseRequestResponse::KeepWindowShown
-        });
+        for w in [self.window.window(), self.classic.window()] {
+            w.on_close_requested(|| {
+                with(App::close);
+                slint::CloseRequestResponse::KeepWindowShown
+            });
+        }
+        classic::connect(&self.classic);
     }
 
     // --- Профили ---
@@ -567,7 +707,7 @@ impl App {
         let s = self.state.borrow();
         // диск переехал в другой ПК: чужой профиль не пишем, дождёмся своего
         let ours = s.cfg.cpu.is_empty() || s.cfg.cpu == s.info.cpu;
-        let p = s.active().filter(|_| ours).cloned();
+        let p = s.held().filter(|_| ours);
         self.engine.send(engine::Cmd::Apply(p));
     }
 
@@ -588,6 +728,17 @@ impl App {
         true
     }
 
+    /// Поменять настройки из простого окна: сохранить, применить и показать.
+    pub fn update(&self, f: impl FnOnce(&mut State)) {
+        {
+            let mut s = self.state.borrow_mut();
+            f(&mut s);
+            s.save();
+            self.engine.send(engine::Cmd::Keep(s.cfg.keep));
+        }
+        self.after_switch();
+    }
+
     fn after_switch(&self) {
         self.apply();
         self.refresh_tray();
@@ -598,12 +749,15 @@ impl App {
     fn change(&self, f: impl FnOnce(&mut Preset, &Info)) {
         {
             let mut s = self.state.borrow_mut();
-            let (Some(i), info) = (s.cfg.active, s.info.clone()) else {
-                return;
+            let info = s.info.clone();
+            let c = &mut s.cfg;
+            let p = match c.active {
+                Some(i) => c.presets.get_mut(i),
+                None => c.manual.as_mut(),
             };
-            let Some(p) = s.cfg.presets.get_mut(i) else {
-                return;
-            };
+            let Some(p) = p else { return };
+            // множители из простого окна здесь не видны, а перебили бы ползунок частоты
+            p.ratios = None;
             f(p, &info);
             s.stop_test();
         }
@@ -665,10 +819,40 @@ impl App {
         self.open(Page::Main);
     }
 
-    fn toggle(&self, what: &str) {
+    pub fn toggle(&self, what: &str) {
+        if what == "extended" {
+            // щелчок пришёл из окна, которое сейчас исчезнет: дадим ему закончиться
+            return Timer::single_shot(Duration::ZERO, || act(App::switch_look));
+        }
         let mut s = self.state.borrow_mut();
         let c = &mut s.cfg;
         match what {
+            "ru" | "en" => {
+                c.lang = what.into();
+                lang::set(what);
+                lang::select_ui();
+            }
+            "dust" => {
+                c.dust = !c.dust;
+                // выключили и включили — сравниваем заново, уже с чистым радиатором
+                s.dust = Dust::default();
+                Dust::forget();
+            }
+            "before-login" => {
+                s.before_login = !s.before_login;
+                let on = s.before_login;
+                std::thread::spawn(move || {
+                    let r = setup::autostart::BOOT.set(on);
+                    let now = setup::autostart::BOOT.enabled();
+                    post(move |a| {
+                        a.state.borrow_mut().before_login = now;
+                        match r {
+                            Err(e) => a.say(&format!("Запуск до входа не переключился: {e}"), true),
+                            Ok(()) => a.redraw(),
+                        }
+                    });
+                });
+            }
             "close-to-tray" => c.close_to_tray = !c.close_to_tray,
             "digits" => c.tray_digits = !c.tray_digits,
             "keep" => {
@@ -679,8 +863,8 @@ impl App {
                 s.autostart = !s.autostart;
                 let on = s.autostart;
                 std::thread::spawn(move || {
-                    let r = setup::autostart::set(on);
-                    let now = setup::autostart::enabled();
+                    let r = setup::autostart::LOGON.set(on);
+                    let now = setup::autostart::LOGON.enabled();
                     post(move |a| {
                         a.state.borrow_mut().autostart = now;
                         match r {
@@ -694,7 +878,7 @@ impl App {
                 s.log = match s.log.take() {
                     Some(_) => None,
                     None => Some(
-                        setup::data_dir().join(format!("Измерения {}.csv", &win::now_text()[..10])),
+                        setup::data_dir().join(t(&format!("Измерения {}.csv", &win::now_text()[..10]))),
                     ),
                 }
             }
@@ -717,15 +901,16 @@ impl App {
             };
             f(&mut s, kind);
             s.save();
-            shell::set_hotkeys(s.cfg.rules.hotkeys);
         }
+        self.set_hotkeys();
         self.show_rules();
     }
 
     fn follow_rules(&self) {
         let mut s = self.state.borrow_mut();
         let s = &mut *s;
-        if s.cfg.presets.is_empty() {
+        // правила живут в расширенном интерфейсе: в простом их не увидеть и не выключить
+        if s.cfg.presets.is_empty() || !s.cfg.extended {
             return;
         }
         let r = &s.cfg.rules;
@@ -747,8 +932,8 @@ impl App {
                 &format!("{t:.0} °C. Проверьте вентилятор или включите профиль потише."),
             );
         }
-        // смена профиля посреди проверки напряжения её бы испортила
-        if s.voltage_test && s.test.is_some() {
+        // смена профиля посреди проверки напряжения или подбора их бы испортила
+        if s.voltage_test && s.test.is_some() || s.tune.is_some() {
             return;
         }
         let Some(to) = s.auto.step(r, s.cfg.active, &now) else {
@@ -759,7 +944,7 @@ impl App {
         win::log(&format!("правило включило: {name}"));
         s.stop_test();
         s.save();
-        self.engine.send(engine::Cmd::Apply(s.active().cloned()));
+        self.engine.send(engine::Cmd::Apply(s.held()));
     }
 
     // --- Измерения ---
@@ -793,7 +978,15 @@ impl App {
                     self.apply();
                 }
             }
-            Event::Errors(list) => {
+            Event::Errors(mut list) => {
+                // процессор отказался — снимаем значение, чтобы не просить о нём снова и снова
+                let count = list.len();
+                list.retain(|e| !e.ends_with(amd::REFUSED));
+                if list.len() < count {
+                    self.change(|p, _| p.curve = None);
+                    self.state.borrow_mut().test_note = "Этот процессор не принимает Curve Optimizer: AMD закрыла его на вашей модели. Напряжение осталось заводским.".into();
+                }
+                let list: Vec<String> = list.iter().map(|e| t(e)).collect();
                 self.state.borrow_mut().notice =
                     (!list.is_empty()).then(|| (list.join(". "), true));
             }
@@ -811,18 +1004,40 @@ impl App {
             mhz: x.mhz,
             reason: x.reason,
         };
-        let mut spoiled = false;
+        let (mut spoiled, mut next) = (false, false);
         {
             let mut s = self.state.borrow_mut();
+            let s = &mut *s;
             s.history.push(point);
+            if s.cfg.extended && s.cfg.dust {
+                if let Some(rise) = s.dust.sample(x.temp, x.watts, s.info.tdp) {
+                    shell::notify(
+                        "Пора почистить компьютер от пыли",
+                        &format!("Процессор стал горячее на {rise:.0}° при той же мощности. Продуйте вентилятор и радиатор."),
+                    );
+                }
+            }
+            if let Some(tune) = &mut s.tune {
+                match tune.sample(x.temp, x.watts, x.mhz) {
+                    Progress::Going => {}
+                    Progress::Next => next = true,
+                    Progress::Done(r) => {
+                        (s.tune, next) = (None, true);
+                        match r {
+                            Ok(c) => s.tuned = Some(c),
+                            Err(e) => s.tune_note = e.into(),
+                        }
+                    }
+                }
+            }
             if let Some(path) = s.log.clone() {
-                let name = s.active().map_or("", |p| &p.name);
+                let name = t(s.active().map_or("", |p| &p.name));
                 let line = history::csv_line(
                     &win::now_text(),
                     &point,
                     x.load,
-                    name,
-                    explain::name(x.reason),
+                    &name,
+                    &t(explain::name(x.reason)),
                 );
                 if let Err(e) = append(&path, &line) {
                     s.log = None;
@@ -838,8 +1053,11 @@ impl App {
             }
             s.last = x;
         }
+        if next {
+            self.apply();
+        }
         if spoiled {
-            self.change(|p, _| p.voltage_mv = None);
+            self.change(|p, _| p.factory_voltage());
         }
         self.follow_rules();
     }
@@ -849,17 +1067,73 @@ impl App {
         let mut s = self.state.borrow_mut();
         let name = s.active().map_or("Без профиля".into(), |p| p.name.clone());
         let length = Duration::from_secs(if voltage { 600 } else { 60 });
+        // подбор держит свои лимиты: сначала вернуть профиль
+        s.stop_test();
         s.test = Some(Test::start(name, length));
         s.voltage_test = voltage;
         s.test_note.clear();
         drop(s);
+        self.apply();
         self.redraw();
+    }
+
+    // --- Подбор профилей ---
+
+    fn start_tune(&self) {
+        self.flush();
+        {
+            let mut s = self.state.borrow_mut();
+            s.stop_test();
+            let why = if !s.online || !s.info.watts {
+                "Лимиты мощности на этом компьютере закрыты, подбирать нечего."
+            } else if rules::on_battery() == Some(true) {
+                "Подключите зарядку: от батареи процессор работает медленнее, и подбор ошибётся."
+            } else {
+                s.tune = Some(Tune::start(&s.info));
+                ""
+            };
+            (s.tune_note, s.tuned) = (why.into(), None);
+        }
+        self.after_switch();
+    }
+
+    /// Предложение показано: записать его в профили или забыть.
+    fn end_tune(&self, yes: bool) {
+        {
+            let mut s = self.state.borrow_mut();
+            let Some(c) = s.tuned.take() else { return };
+            s.tune_note = if yes {
+                let info = s.info.clone();
+                tune::apply(&mut s.cfg.presets, &c, &info);
+                s.save();
+                "Готово, новая мощность записана в профили.".into()
+            } else {
+                "Профили остались прежними.".into()
+            };
+        }
+        self.after_switch();
+    }
+
+    // --- Отчёт об ошибке ---
+
+    fn report(&self) {
+        self.say("Собираю отчёт, это несколько секунд…", false);
+        std::thread::spawn(|| {
+            let r = report::make().and_then(|text| win::copy_text(&text));
+            post(move |a| match r {
+                Ok(()) => {
+                    a.say("Отчёт скопирован. Вставьте его в описание на открывшейся странице GitHub или пришлите в чат.", false);
+                    win::open(&format!("{}/issues/new", updater::PAGE));
+                }
+                Err(e) => a.say(&format!("Отчёт не собрался: {e}"), true),
+            });
+        });
     }
 
     pub fn refresh_tray(&self) {
         let s = self.state.borrow();
         let hot = s.last.reason == Reason::Temp;
-        let look = match (s.cfg.tray_digits, s.last.temp) {
+        let look = match (s.cfg.tray_digits && s.cfg.extended, s.last.temp) {
             (true, Some(t)) => Look::Digits {
                 temp: t.round() as u32,
                 hot,
@@ -874,11 +1148,11 @@ impl App {
                 }
             }
         };
-        let name = s.active().map_or("профиль не выбран", |p| &p.name);
+        let name = t(s.active().map_or("профиль не выбран", |p| &p.name));
         let tip = format!(
             "RustyThrottle, {name}\n{}\n{}",
             numbers(&s.last),
-            status(&s).0
+            t(&status(&s).0)
         );
         shell::set_icon(look, tip);
     }
@@ -886,7 +1160,7 @@ impl App {
     // --- Обновление ---
 
     /// Проверка сама по себе (`by_hand` = false) на экране не видна и ручной не мешает.
-    fn check_update(&self, by_hand: bool) {
+    pub fn check_update(&self, by_hand: bool) {
         match self.state.borrow().update {
             Update::Installing { .. } => return,
             Update::Checking if by_hand => return,
@@ -940,7 +1214,7 @@ impl App {
         self.redraw();
     }
 
-    fn install_update(&self) {
+    pub fn install_update(&self) {
         let Some(release) = self.state.borrow().release.clone() else {
             return;
         };
@@ -948,7 +1222,10 @@ impl App {
             share: 0.0,
             step: 0,
         };
-        self.open(Page::Update);
+        if self.extended() {
+            self.open(Page::Update);
+        }
+        self.redraw();
         let visible = self.visible.get();
         std::thread::spawn(move || {
             let tell = |share: f32, step| {
@@ -1032,7 +1309,8 @@ fn append(path: &std::path::Path, line: &str) -> std::io::Result<()> {
         .create(true)
         .open(path)?;
     if f.metadata()?.len() == 0 {
-        f.write_all(history::CSV_HEAD.as_bytes())?;
+        // метка в начале, чтобы Excel понял кодировку
+        write!(f, "\u{feff}{}\r\n", t(history::CSV_HEAD))?;
     }
     f.write_all(line.as_bytes())
 }
@@ -1042,7 +1320,7 @@ impl State {
     fn finish_test(&mut self, r: Outcome) -> bool {
         self.test = None;
         if r.errors > 0 {
-            let lowered = self.active().is_some_and(|p| p.voltage_mv.is_some());
+            let lowered = self.active().is_some_and(Preset::lowers_voltage);
             self.test_note = if lowered {
                 "Процессор ошибся в расчётах: напряжение слишком низкое. Вернул заводское.".into()
             } else {
@@ -1082,14 +1360,14 @@ fn no_boost(p: &Preset, i: &Info) -> bool {
 }
 
 /// Правый край ползунка частоты, сотни МГц: на шаг правее наибольшей — «любая».
-fn freq_max(i: &Info) -> u32 {
+pub fn freq_max(i: &Info) -> u32 {
     i.max_mhz.max(i.base_mhz).max(1000) / 100
 }
 
 fn draft(p: &Preset, i: &Info) -> ui::Draft {
     let p = presets::fitted(p, i);
     ui::Draft {
-        name: p.name.as_str().into(),
+        name: t(&p.name).into(),
         accent: p.accent.into(),
         pl1: p.pl1 as i32,
         pl2: p.pl2 as i32,
@@ -1104,7 +1382,10 @@ fn draft(p: &Preset, i: &Info) -> ui::Draft {
 }
 
 fn read_draft(p: &mut Preset, d: &ui::Draft, i: &Info) {
-    p.name = d.name.to_string();
+    // «Quiet» из «Тихий» — перевод, а не новое имя
+    if d.name != t(&p.name) {
+        p.name = d.name.to_string();
+    }
     p.accent = d.accent as u8;
     (p.pl1, p.pl2) = (d.pl1 as u32, d.pl2 as u32);
     p.max_temp_c = d.temp as u8;
@@ -1151,11 +1432,10 @@ enum RuleKind {
 fn rule_rows(s: &State, battery: bool) -> Vec<(RuleKind, ui::RuleRow)> {
     let r = &s.cfg.rules;
     let name = |i: usize| {
-        s.cfg
+        t(s.cfg
             .presets
             .get(i)
-            .map_or("профиль", |p| p.name.as_str())
-            .to_string()
+            .map_or("профиль", |p| p.name.as_str()))
     };
     let row = |pieces: Vec<(String, i32)>, on, removable| ui::RuleRow {
         pieces: ModelRc::new(VecModel::from_iter(pieces.into_iter().map(
@@ -1167,13 +1447,13 @@ fn rule_rows(s: &State, battery: bool) -> Vec<(RuleKind, ui::RuleRow)> {
         on,
         removable,
     };
-    let t = |s: &str| (s.to_string(), -1);
+    let say = |s: &str| (t(s), -1);
     let mut v = Vec::new();
     if battery {
         let p = vec![
-            t("От батареи включать "),
+            say("От батареи включать "),
             (name(r.on_battery), 0),
-            t(", от сети "),
+            say(", от сети "),
             (name(r.on_ac), 1),
         ];
         v.push((RuleKind::Power, row(p, r.power, false)));
@@ -1181,29 +1461,29 @@ fn rule_rows(s: &State, battery: bool) -> Vec<(RuleKind, ui::RuleRow)> {
     for (i, a) in r.apps.iter().enumerate() {
         let title: String = a.title.chars().take(24).collect();
         let p = vec![
-            t(&format!("Пока работает {title}, включать ")),
+            say(&format!("Пока работает {title}, включать ")),
             (name(a.preset), 0),
         ];
         v.push((RuleKind::App(i), row(p, a.on, true)));
     }
     let hot = vec![
-        t("Если горячее "),
+        say("Если горячее "),
         (format!("{}°", r.hot_temp), 0),
-        t(" дольше "),
-        (format!("{} секунд", r.hot_secs), 1),
-        t(", включить "),
+        say(" дольше "),
+        (t(&format!("{} секунд", r.hot_secs)), 1),
+        say(", включить "),
         (name(r.hot_preset), 2),
     ];
     v.push((RuleKind::Hot, row(hot, r.hot, false)));
     let warn = vec![
-        t("Предупредить, если горячее "),
+        say("Предупредить, если горячее "),
         (format!("{}°", r.warn_temp), 0),
     ];
     v.push((RuleKind::Warn, row(warn, r.warn, false)));
     v.push((
         RuleKind::Hotkeys,
         row(
-            vec![t("Переключать профили клавишами Ctrl+Alt+1, 2 и 3")],
+            vec![say("Переключать профили клавишами Ctrl+Alt+1, 2 и 3")],
             r.hotkeys,
             false,
         ),
@@ -1273,11 +1553,16 @@ fn status(s: &State) -> (String, i32) {
 fn numbers(x: &Sample) -> String {
     let mut v = Vec::new();
     v.extend(x.temp.map(|t| format!("{t:.0} °C")));
-    v.extend(x.watts.map(|w| format!("{w:.0} Вт")));
+    v.extend(x.watts.map(|w| t(&format!("{w:.0} Вт"))));
     if x.mhz > 0 {
-        v.push(format!("{} ГГц", presets::ghz(x.mhz)));
+        v.push(ghz(x.mhz));
     }
     v.join(", ")
+}
+
+/// «3,8 ГГц» на языке окна.
+fn ghz(mhz: u32) -> String {
+    t(&format!("{} ГГц", presets::ghz(mhz)))
 }
 
 /// Обновить строки на месте: пересозданные теряют нажатие и выделение.
@@ -1301,7 +1586,7 @@ fn sync<T: Clone + PartialEq + 'static>(
 /// Температура, мощность и загрузка: сколько до предела и насколько это много.
 fn gauges(s: &State) -> [ui::Gauge; 3] {
     let gauge = |limit: String, share: f32, level| ui::Gauge {
-        limit: limit.into(),
+        limit: t(&limit).into(),
         share,
         level,
     };
@@ -1312,7 +1597,8 @@ fn gauges(s: &State) -> [ui::Gauge; 3] {
         gauge(
             top.map_or(String::new(), |v| format!("до {v} °C")),
             t / f32::from(top.unwrap_or(100)),
-            level(t, 66.0, 81.0),
+            // по округлённому: рядом с «66 °C» цвет уже тёплый
+            level(t.round(), 66.0, 81.0),
         )
     });
     let watts = x.watts.map(|w| {
@@ -1338,25 +1624,29 @@ pub fn fill(g: &Ui, s: &State) {
     let (x, i) = (&s.last, &s.info);
     let dash = || "—".to_string();
     g.set_temp(x.temp.map_or_else(dash, |t| format!("{t:.0} °C")).into());
-    g.set_watts(x.watts.map_or_else(dash, |w| format!("{w:.0} Вт")).into());
+    g.set_watts(
+        x.watts
+            .map_or_else(dash, |w| t(&format!("{w:.0} Вт")))
+            .into(),
+    );
     g.set_mhz(
         if x.mhz > 0 {
-            format!("{} ГГц", presets::ghz(x.mhz))
+            ghz(x.mhz)
         } else {
             dash()
         }
         .into(),
     );
-    let [t, w, l] = gauges(s);
-    g.set_temp_gauge(t);
-    g.set_watts_gauge(w);
-    g.set_load_gauge(l);
+    let [temp, watts, load] = gauges(s);
+    g.set_temp_gauge(temp);
+    g.set_watts_gauge(watts);
+    g.set_load_gauge(load);
     let (text, kind) = status(s);
-    g.set_status(text.into());
+    g.set_status(t(&text).into());
     g.set_status_kind(kind);
     g.set_cpu(
         if i.tdp > 0 {
-            format!("{}, {} Вт", i.cpu, i.tdp)
+            t(&format!("{}, {} Вт", i.cpu, i.tdp))
         } else {
             i.cpu.clone()
         }
@@ -1364,7 +1654,7 @@ pub fn fill(g: &Ui, s: &State) {
     );
 
     let cards = s.cfg.presets.iter().map(|p| ui::PresetCard {
-        name: p.name.as_str().into(),
+        name: t(&p.name).into(),
         sub: presets::subtitle(p, i).into(),
         accent: p.accent.into(),
     });
@@ -1375,18 +1665,21 @@ pub fn fill(g: &Ui, s: &State) {
             .filter(|a| *a < s.cfg.presets.len())
             .map_or(-1, |a| a as i32),
     );
+    g.set_holds(s.active().is_some());
     if let Some(p) = s.active() {
         g.set_accent(p.accent.into());
         g.set_live(draft(p, i));
         g.set_voltage(p.voltage_mv.map_or(0, |v| -i32::from(v)));
+        g.set_curve(p.curve.map_or(0, |v| -i32::from(v)));
     }
 
     g.set_amd(i.amd);
     g.set_has_boost(i.max_mhz > i.base_mhz && i.base_mhz > 0);
-    g.set_base(format!("{} ГГц", presets::ghz(i.base_mhz)).into());
+    g.set_base(ghz(i.base_mhz).into());
     g.set_has_watts(i.watts);
     g.set_has_temp(i.temp);
     g.set_has_voltage(i.voltage);
+    g.set_curve_max(i.curve.into());
     g.set_has_core_temps(i.core_temps);
     g.set_pl_min(i.pl_min as i32);
     g.set_pl_max(i.pl_max as i32);
@@ -1395,21 +1688,23 @@ pub fn fill(g: &Ui, s: &State) {
     g.set_freq_min((presets::freq_min(i) / 100) as i32);
     g.set_freq_max(freq_max(i) as i32);
     let note = match (s.online, s.offline.as_str()) {
-        (true, _) => i.note.clone(),
+        (true, _) => t(&i.note),
         (false, "") => String::new(),
-        (false, why) => {
-            format!("{why}. Пока доступны только частота и характер работы. Программа пробует снова сама.")
-        }
+        (false, why) => t(&format!("{why}. Пока доступны только частота и характер работы. Программа пробует снова сама."))
     };
     g.set_note(note.into());
 
     g.set_autostart(s.autostart);
+    g.set_before_login(s.before_login);
+    g.set_dust(s.cfg.dust);
+    g.set_dust_hint(t(&dust_hint(s)).into());
+    g.set_english(lang::english());
     g.set_close_to_tray(s.cfg.close_to_tray);
     g.set_keep(s.cfg.keep);
     g.set_digits(s.cfg.tray_digits);
     g.set_logging(s.log.is_some());
     let (notice, bad) = s.notice.clone().unwrap_or_default();
-    g.set_notice(notice.into());
+    g.set_notice(t(&notice).into());
     g.set_notice_bad(bad);
 
     match g.get_page() {
@@ -1426,7 +1721,7 @@ fn fill_cores(g: &Ui, s: &State) {
             let rows = s.last.cores.iter().map(|c| ui::CoreRow {
                 share: c.load / 100.0,
                 load: format!("{:.0} %", c.load).into(),
-                mhz: format!("{} ГГц", presets::ghz(c.mhz)).into(),
+                mhz: ghz(c.mhz).into(),
                 sleep: format!("{:.0} %", c.sleep).into(),
                 temp: c.temp.map_or("—".into(), |t| format!("{t}°")).into(),
             });
@@ -1443,7 +1738,7 @@ fn fill_cores(g: &Ui, s: &State) {
             let rows = reasons.into_iter().map(|r| {
                 let share = s.history.share(r);
                 ui::ReasonRow {
-                    name: explain::name(r).into(),
+                    name: t(explain::name(r)).into(),
                     share,
                     text: format!("{:.0} %", share * 100.0).into(),
                 }
@@ -1454,8 +1749,45 @@ fn fill_cores(g: &Ui, s: &State) {
         1 => {
             sync(g.get_charts(), charts(s), |m| g.set_charts(m));
         }
-        _ => fill_test(g, s),
+        2 => fill_test(g, s),
+        _ => fill_tune(g, s),
     }
+}
+
+/// Что сейчас с напоминанием о пыли.
+fn dust_hint(s: &State) -> String {
+    match s.dust.collected() {
+        _ if !s.cfg.dust => "Скажет, когда радиатор забьётся и процессор станет греться сильнее".into(),
+        n if n < dust::BASE => format!("Запоминаю обычный нагрев: {n} из {} дней", dust::BASE),
+        _ => "Слежу за нагревом".into(),
+    }
+}
+
+fn fill_tune(g: &Ui, s: &State) {
+    g.set_tune_share(s.tune.as_ref().map_or(-1.0, Tune::share));
+    let note = match &s.tune {
+        Some(tune) => {
+            let (n, all, left) = tune.stage();
+            let left = left.as_secs();
+            format!(
+                "Шаг {n} из {all}: пробую {} Вт. Осталось не больше {}:{:02}.",
+                tune.limit(),
+                left / 60,
+                left % 60
+            )
+        }
+        None => s.tune_note.clone(),
+    };
+    g.set_tune_note(t(&note).into());
+    let rows = s.tuned.iter().flatten().zip(&s.cfg.presets);
+    let rows = rows.map(|(c, p)| ui::TuneRow {
+        name: t(&p.name).into(),
+        was: t(&format!("{} Вт", p.pl1)).into(),
+        will: t(&format!("{} Вт", c.watts)).into(),
+        speed: format!("{:.0} %", c.speed * 100.0).into(),
+        temp: format!("{:.0} °C", c.temp).into(),
+    });
+    sync(g.get_tuned(), rows.collect(), |m| g.set_tuned(m));
 }
 
 fn charts(s: &State) -> Vec<ui::ChartRow> {
@@ -1474,7 +1806,7 @@ fn charts(s: &State) -> Vec<ui::ChartRow> {
     let ghz_top = above(1.0, h.top(now, |p| Some(p.mhz as f32 / 1000.0)), 1.0);
     vec![
         ui::ChartRow {
-            name: "Температура".into(),
+            name: t("Температура").into(),
             now: x
                 .temp
                 .map_or(String::new(), |t| format!("{t:.0} °C"))
@@ -1484,19 +1816,19 @@ fn charts(s: &State) -> Vec<ui::ChartRow> {
             line: h.line(now, (20.0, temp_top), |p| p.temp).into(),
         },
         ui::ChartRow {
-            name: "Мощность".into(),
+            name: t("Мощность").into(),
             now: x
                 .watts
-                .map_or(String::new(), |w| format!("{w:.0} Вт"))
+                .map_or(String::new(), |w| t(&format!("{w:.0} Вт")))
                 .into(),
-            top: format!("{watt_top:.0} Вт").into(),
+            top: t(&format!("{watt_top:.0} Вт")).into(),
             bottom: "0".into(),
             line: h.line(now, (0.0, watt_top), |p| p.watts).into(),
         },
         ui::ChartRow {
-            name: "Частота".into(),
-            now: format!("{} ГГц", presets::ghz(x.mhz)).into(),
-            top: format!("{ghz_top:.0} ГГц").into(),
+            name: t("Частота").into(),
+            now: ghz(x.mhz).into(),
+            top: t(&format!("{ghz_top:.0} ГГц")).into(),
             bottom: "0".into(),
             line: h
                 .line(now, (0.0, ghz_top), |p| Some(p.mhz as f32 / 1000.0))
@@ -1523,22 +1855,20 @@ fn fill_test(g: &Ui, s: &State) {
         _ => speed(o),
     };
     let row = |name: &str, f: &dyn Fn(&Outcome) -> String| ui::TestRow {
-        name: name.into(),
+        name: t(name).into(),
         before: cell(b, f),
         after: cell(a, f),
     };
     let mut rows = vec![
-        row("Профиль", &|o| o.preset.clone()),
+        row("Профиль", &|o| t(&o.preset)),
         row("Скорость", &speed),
     ];
     rows[1].after = cell(a, &faster);
     rows.push(row("Температура", &|o| {
         format!("{:.0} °C", o.temp)
     }));
-    rows.push(row("Мощность", &|o| format!("{:.0} Вт", o.watts)));
-    rows.push(row("Частота", &|o| {
-        format!("{} ГГц", presets::ghz(o.mhz as u32))
-    }));
+    rows.push(row("Мощность", &|o| t(&format!("{:.0} Вт", o.watts))));
+    rows.push(row("Частота", &|o| ghz(o.mhz as u32)));
     sync(g.get_test(), rows, |m| g.set_test(m));
     g.set_test_share(s.test.as_ref().map_or(-1.0, |t| t.progress()));
     let note = match &s.test {
@@ -1552,7 +1882,7 @@ fn fill_test(g: &Ui, s: &State) {
         }
         None => s.test_note.clone(),
     };
-    g.set_test_note(note.into());
+    g.set_test_note(t(&note).into());
 }
 
 fn fill_update(g: &Ui, s: &State) {
@@ -1567,7 +1897,7 @@ fn fill_update(g: &Ui, s: &State) {
         Update::Failed(e) => (5, e.as_str(), 0.0, 9),
     };
     g.set_update_state(state);
-    g.set_update_text(text.into());
+    g.set_update_text(t(text).into());
     g.set_update_share(share);
     if state == 4 {
         let names = [
@@ -1576,7 +1906,7 @@ fn fill_update(g: &Ui, s: &State) {
             "Запускаю новую версию",
         ];
         let rows = names.iter().enumerate().map(|(i, n)| ui::StepRow {
-            text: (*n).into(),
+            text: t(n).into(),
             state: match i.cmp(&step) {
                 std::cmp::Ordering::Less => 2,
                 std::cmp::Ordering::Equal => 1,
@@ -1597,7 +1927,7 @@ fn fill_update(g: &Ui, s: &State) {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::cores::Core;
 
@@ -1788,10 +2118,25 @@ mod tests {
     #[ignore]
     fn screens() {
         crate::test_ui::init();
-        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/target/screens");
-        std::fs::create_dir_all(dir).unwrap();
+        // RT_LANG=en — те же картинки по-английски, в соседнюю папку
+        let mut dir = concat!(env!("CARGO_MANIFEST_DIR"), "/target/screens").to_string();
+        if std::env::var("RT_LANG").is_ok_and(|l| l == "en") {
+            lang::set("en");
+            dir += "-en";
+        }
+        std::fs::create_dir_all(&dir).unwrap();
         let mut s = sample_state();
+        s.info.curve = 30;
+        s.cfg.presets[1].curve = Some(-10);
+        s.cfg.dust = true;
+        let choice = |watts, temp, speed| Choice { watts, temp, speed };
+        s.tuned = Some([
+            choice(20, 58.0, 0.76),
+            choice(32, 71.0, 0.91),
+            choice(45, 84.0, 1.0),
+        ]);
         let w = MainWindow::new().unwrap();
+        lang::select_ui();
         let g = w.global::<Ui>();
         g.set_version(env!("CARGO_PKG_VERSION").into());
         g.set_icon(icon(64.0, 2.0));
@@ -1821,13 +2166,32 @@ mod tests {
             ("voltage", Page::Voltage, 0),
             ("rules", Page::Rules, 0),
             ("apps", Page::Apps, 0),
+            ("tuned", Page::Cores, 3),
             ("program", Page::Program, 0),
+            ("tools", Page::Program, 1),
+            ("about", Page::Program, 2),
         ] {
+            g.set_part(tab);
             g.set_tab(tab);
             g.set_page(page);
             fill(&g, &s);
             shot(name);
         }
+        s.tuned = None;
+        s.tune_note = "Шаг 3 из 6: пробую 33 Вт. Осталось не больше 1:47.".into();
+        g.set_tab(3);
+        g.set_page(Page::Cores);
+        fill(&g, &s);
+        g.set_tune_share(0.4);
+        shot("tuning");
+        g.set_part(1);
+        g.set_page(Page::Program);
+        let tip = w.global::<ui::Tip>();
+        tip.set_at(slint::LogicalPosition::new(300.0, 470.0));
+        tip.set_text(g.get_dust_help());
+        fill(&g, &s);
+        shot("tip");
+        tip.set_text("".into());
         // три профиля для страницы GitHub: показания сняты с живого Ryzen 7 8745HS под нагрузкой
         let live = |i: usize, temp: f32, watts: f32, mhz, reason| {
             let mut s = sample_state();

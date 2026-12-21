@@ -126,6 +126,7 @@ impl Intel {
         };
         let info = Info {
             amd: false,
+            ratios: stock_ratios.map(turbo_ratios).unwrap_or_default(),
             cpu: short_name(&cpu),
             base_mhz,
             max_mhz,
@@ -138,6 +139,7 @@ impl Intel {
             temp_min: (tjmax - 40).max(50) as u8,
             temp_max: tjmax as u8,
             voltage: voltage_mv.is_some() && cache_mv.is_some(),
+            curve: 0,
             core_temps: true,
             note: note.into(),
         };
@@ -204,13 +206,19 @@ impl Intel {
     }
 
     /// true — потолок встал в множителях, схема Windows не нужна.
-    fn write_ratios(&self, freq_mhz: Option<u32>) -> bool {
+    fn write_ratios(&self, l: &Limits) -> bool {
         let Some(stock) = self.ratios else {
             return false;
         };
-        let want = freq_mhz.map_or(stock, |f| {
-            clamp_turbo_ratios(stock, (f / 100).clamp(1, 255) as u8)
-        });
+        let freq_mhz = l.freq_mhz;
+        let want = match (l.ratios, freq_mhz) {
+            // ноль — процессор такого числа ядер не знает, туда не пишем
+            (Some(r), _) => u64::from_le_bytes(std::array::from_fn(|n| {
+                if turbo_ratios(stock)[n] == 0 { 0 } else { r[n] }
+            })),
+            (None, Some(f)) => clamp_turbo_ratios(stock, (f / 100).clamp(1, 255) as u8),
+            (None, None) => stock,
+        };
         let set = || -> Result<bool, String> {
             if self.d.read_msr(MSR_TURBO_RATIO_LIMIT)? != want {
                 self.d.write_msr(MSR_TURBO_RATIO_LIMIT, want)?;
@@ -294,7 +302,7 @@ impl Hardware for Intel {
                 errors.push(format!("Предел температуры не изменился: {e}"));
             }
         }
-        self.freq_held = self.write_ratios(l.freq_mhz);
+        self.freq_held = self.write_ratios(l);
         if self.info.voltage {
             // профиль без напряжения возвращает прежнее, но сам ящик зря не трогает
             let want = match l.voltage_mv {

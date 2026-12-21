@@ -1,6 +1,7 @@
 //! Что сдерживает процессор, обычными словами.
 
 use crate::hw::Reason;
+use crate::lang::t;
 use crate::presets::ghz;
 
 /// Действующие пределы: по ним фразы называют числа.
@@ -52,9 +53,9 @@ pub fn short(r: Reason, l: &Limit) -> String {
 
 /// Полная фраза для страницы «Ядра и графики».
 pub fn full(r: Reason, l: &Limit) -> String {
-    let mut text = now(r, l);
+    let mut text = t(&now(r, l));
     if l.refused {
-        text += " Выше сам процессор не разрешает.";
+        text += &t(" Выше сам процессор не разрешает.");
     }
     text
 }

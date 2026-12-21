@@ -26,6 +26,8 @@ pub struct Args {
     pub elevated: bool,
     pub uninstall: bool,
     pub selftest: bool,
+    /// Планировщик запустил нас до входа в Windows.
+    pub boot: bool,
     pub dev: bool,
 }
 
@@ -41,6 +43,7 @@ impl Args {
                 "--elevated" => a.elevated = true,
                 "--uninstall" => a.uninstall = true,
                 "--selftest" => a.selftest = true,
+                "--boot" => a.boot = true,
                 "--dev" => a.dev = true,
                 n => a.old_pid = n.parse().ok().or(a.old_pid),
             }
@@ -58,6 +61,7 @@ impl Args {
             (self.elevated, "--elevated"),
             (self.uninstall, "--uninstall"),
             (self.selftest, "--selftest"),
+            (self.boot, "--boot"),
             (self.dev, "--dev"),
         ] {
             if on {
@@ -83,7 +87,16 @@ pub fn run() {
     if args.dev {
         setup::set_dev();
     }
+    crate::lang::set(&crate::config::language());
     let installed = setup::is_installed_copy();
+    if args.boot {
+        // без окна спросить некого: не те права или не та копия — просто выходим
+        if installed && win::is_elevated() {
+            win::ignore_foreign_links();
+            crate::boot::run();
+        }
+        return;
+    }
     let ordinary = !args.after_update && !args.uninstall && !args.selftest && !args.moved;
 
     if args.after_update && !installed {

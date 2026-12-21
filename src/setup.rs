@@ -32,8 +32,12 @@ pub fn set_dev() {
     DEV.store(true, Ordering::Relaxed);
 }
 
+pub fn is_dev() -> bool {
+    DEV.load(Ordering::Relaxed)
+}
+
 pub fn install_dir() -> PathBuf {
-    if DEV.load(Ordering::Relaxed) {
+    if is_dev() {
         let me = std::env::current_exe().unwrap_or_default();
         return me.parent().unwrap_or(Path::new(".")).to_path_buf();
     }
@@ -49,7 +53,7 @@ pub fn exe() -> PathBuf {
 }
 
 pub fn is_installed_copy() -> bool {
-    DEV.load(Ordering::Relaxed) || std::env::current_exe().is_ok_and(|me| same_path(&me, &exe()))
+    is_dev() || std::env::current_exe().is_ok_and(|me| same_path(&me, &exe()))
 }
 
 // --- Процессы ---
@@ -213,7 +217,7 @@ pub fn install() -> Result<bool, String> {
     }
     // первая установка включает автозапуск, переезд сохраняет прежний выбор, повторная его не трогает
     if let Some(on) = had_autostart.or(fresh.then_some(true)) {
-        if let Err(e) = autostart::set(on) {
+        if let Err(e) = autostart::LOGON.set(on) {
             log(&format!("автозапуск не переключился: {e}"));
         }
     }
@@ -302,7 +306,7 @@ pub fn register() -> Result<(), String> {
 
 /// После обновления номер версии в «Приложениях» меняет уже новая копия.
 pub fn refresh_registration() {
-    if DEV.load(Ordering::Relaxed)
+    if is_dev()
         || win::reg_string(UNINSTALL_KEY, "DisplayVersion").as_deref()
             == Some(env!("CARGO_PKG_VERSION"))
     {
@@ -324,7 +328,9 @@ pub fn uninstall() {
     }
     close_others(true);
     let _ = crate::engine::restore_power_plan();
-    let _ = autostart::set(false);
+    for task in [autostart::LOGON, autostart::BOOT] {
+        let _ = task.set(false);
+    }
     remove_old();
     remove_shortcut(&win::common_programs().join(MENU));
     win::reg_delete(UNINSTALL_KEY);
@@ -384,7 +390,7 @@ fn move_from_old() -> Option<bool> {
     let startup = user_homes()
         .iter()
         .any(|h| h.join(STARTUP).join("RustyThrottle.lnk").exists());
-    let auto = startup || autostart::enabled();
+    let auto = startup || autostart::LOGON.enabled();
     // старая версия успела изменить регистры: заводские значения узнаем после перезагрузки
     crate::hw::factory_unknown_until_reboot();
     import_config();
@@ -570,50 +576,62 @@ fn remove_service() {
 
 // --- Автозапуск ---
 
-/// Задача планировщика: при входе пользователя, с правами администратора и без вопроса UAC.
+/// Задачи планировщика: запускают нас с правами администратора и без вопроса UAC.
 pub mod autostart {
     use super::*;
 
-    /// Есть ли задача и не выключена ли она.
-    pub fn enabled() -> bool {
-        let out = system_tool("schtasks.exe")
-            .args(["/query", "/tn", NAME, "/xml"])
-            .output();
-        out.is_ok_and(|o| o.status.success() && !is_disabled(&o.stdout))
+    pub struct Task {
+        name: &'static str,
+        xml: fn(&str, &str) -> String,
     }
 
-    pub fn set(on: bool) -> Result<(), String> {
-        if !on {
-            if !enabled() && !exists() {
-                return Ok(());
-            }
-            return run(&["/delete", "/tn", NAME, "/f"]);
+    /// При входе пользователя, в трей.
+    pub const LOGON: Task = Task {
+        name: NAME,
+        xml: at_logon,
+    };
+    /// Сразу после загрузки, до входа, от имени системы.
+    pub const BOOT: Task = Task {
+        name: "RustyThrottle Boot",
+        xml: at_boot,
+    };
+
+    impl Task {
+        /// Есть ли задача и не выключена ли она.
+        pub fn enabled(&self) -> bool {
+            let out = system_tool("schtasks.exe")
+                .args(["/query", "/tn", self.name, "/xml"])
+                .output();
+            out.is_ok_and(|o| o.status.success() && !is_disabled(&o.stdout))
         }
-        let user = win::session_user().ok_or("Windows не назвала пользователя")?;
-        let file = install_dir().join("autostart.xml");
-        let xml = xml(&user, &exe().display().to_string());
-        let bytes: Vec<u8> = [0xFF, 0xFE]
-            .into_iter()
-            .chain(xml.encode_utf16().flat_map(u16::to_le_bytes))
-            .collect();
-        win::write_atomic(&file, &bytes)?;
-        let r = run(&[
-            "/create",
-            "/tn",
-            NAME,
-            "/xml",
-            &file.display().to_string(),
-            "/f",
-        ]);
-        let _ = std::fs::remove_file(&file);
-        r
-    }
 
-    fn exists() -> bool {
-        system_tool("schtasks.exe")
-            .args(["/query", "/tn", NAME])
-            .output()
-            .is_ok_and(|o| o.status.success())
+        pub fn set(&self, on: bool) -> Result<(), String> {
+            if !on {
+                if !self.exists() {
+                    return Ok(());
+                }
+                return run(&["/delete", "/tn", self.name, "/f"]);
+            }
+            let user = win::session_user().ok_or("Windows не назвала пользователя")?;
+            let file = install_dir().join("autostart.xml");
+            let xml = (self.xml)(&escape(&user), &escape(&exe().display().to_string()));
+            let bytes: Vec<u8> = [0xFF, 0xFE]
+                .into_iter()
+                .chain(xml.encode_utf16().flat_map(u16::to_le_bytes))
+                .collect();
+            win::write_atomic(&file, &bytes)?;
+            let path = file.display().to_string();
+            let r = run(&["/create", "/tn", self.name, "/xml", &path, "/f"]);
+            let _ = std::fs::remove_file(&file);
+            r
+        }
+
+        fn exists(&self) -> bool {
+            system_tool("schtasks.exe")
+                .args(["/query", "/tn", self.name])
+                .output()
+                .is_ok_and(|o| o.status.success())
+        }
     }
 
     fn run(args: &[&str]) -> Result<(), String> {
@@ -642,19 +660,47 @@ pub mod autostart {
         settings.contains("<Enabled>false</Enabled>")
     }
 
-    pub(super) fn xml(user: &str, exe: &str) -> String {
-        let esc = |s: &str| {
-            s.replace('&', "&amp;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;")
-        };
-        let (user, exe) = (esc(user), esc(exe));
+    pub(super) fn escape(s: &str) -> String {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    }
+
+    pub(super) fn at_logon(user: &str, exe: &str) -> String {
+        xml(
+            "RustyThrottle at logon",
+            &format!("<LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId></LogonTrigger>"),
+            &format!("<UserId>{user}</UserId><LogonType>InteractiveToken</LogonType>"),
+            exe,
+            "--minimized",
+        )
+    }
+
+    /// При «быстром запуске» Windows не загружается, а просыпается, и BootTrigger молчит. Зато ядро
+    /// каждый раз пишет в журнал событие 27.
+    pub(super) fn at_boot(_user: &str, exe: &str) -> String {
+        let query = escape(
+            r#"<QueryList><Query Id="0" Path="System"><Select Path="System">*[System[Provider[@Name='Microsoft-Windows-Kernel-Boot'] and EventID=27]]</Select></Query></QueryList>"#,
+        );
+        xml(
+            "RustyThrottle before logon",
+            &format!(
+                "<BootTrigger><Enabled>true</Enabled></BootTrigger>\
+                 <EventTrigger><Enabled>true</Enabled><Subscription>{query}</Subscription></EventTrigger>"
+            ),
+            "<UserId>S-1-5-18</UserId>",
+            exe,
+            "--boot",
+        )
+    }
+
+    fn xml(about: &str, triggers: &str, who: &str, exe: &str, args: &str) -> String {
         format!(
             r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo><Author>Rusty Inc</Author><Description>RustyThrottle при входе в Windows</Description></RegistrationInfo>
-  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId></LogonTrigger></Triggers>
-  <Principals><Principal id="Author"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
+  <RegistrationInfo><Author>Rusty Inc</Author><Description>{about}</Description></RegistrationInfo>
+  <Triggers>{triggers}</Triggers>
+  <Principals><Principal id="Author">{who}<RunLevel>HighestAvailable</RunLevel></Principal></Principals>
   <Settings>
     <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
     <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
@@ -664,7 +710,7 @@ pub mod autostart {
     <Priority>4</Priority>
     <Enabled>true</Enabled>
   </Settings>
-  <Actions Context="Author"><Exec><Command>{exe}</Command><Arguments>--minimized</Arguments></Exec></Actions>
+  <Actions Context="Author"><Exec><Command>{exe}</Command><Arguments>{args}</Arguments></Exec></Actions>
 </Task>"#
         )
     }
@@ -719,10 +765,8 @@ mod tests {
 
     #[test]
     fn task_xml() {
-        let x = autostart::xml(
-            "PC\\Tom & Co",
-            r"C:\Program Files\RustyThrottle\RustyThrottle.exe",
-        );
+        let exe = r"C:\Program Files\RustyThrottle\RustyThrottle.exe";
+        let x = autostart::at_logon(&autostart::escape("PC\\Tom & Co"), exe);
         assert!(x.contains("<UserId>PC\\Tom &amp; Co</UserId>") && x.contains("HighestAvailable"));
         assert!(!autostart::is_disabled(x.as_bytes()));
         // выключенный триггер — не то же, что выключенная задача
@@ -735,5 +779,9 @@ mod tests {
         assert!(autostart::is_disabled(off.as_bytes()));
         let utf16: Vec<u8> = off.encode_utf16().flat_map(u16::to_le_bytes).collect();
         assert!(autostart::is_disabled(&utf16));
+        // до входа — от имени системы и без имени пользователя
+        let boot = autostart::at_boot("PC\\Tom", exe);
+        assert!(boot.contains("S-1-5-18") && !boot.contains("Tom") && boot.contains("--boot"));
+        assert!(boot.contains("EventID=27]]&lt;/Select&gt;"));
     }
 }

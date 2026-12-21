@@ -1,0 +1,1022 @@
+msgid ""
+msgstr "Content-Type: text/plain; charset=UTF-8\n"
+
+msgid " Выше сам процессор не разрешает."
+msgstr " The CPU itself does not allow more."
+
+msgid " дольше "
+msgstr " for longer than "
+
+msgid ", включить "
+msgstr ", switch to "
+
+msgid ", от сети "
+msgstr ", when plugged in "
+
+msgid "10 минут без ошибок: такое напряжение процессору подходит."
+msgstr "10 minutes without errors: the CPU is fine with this voltage."
+
+msgid "BIOS закрыл лимиты мощности, температура и частота работают."
+msgstr "The BIOS locks the power limits. Temperature and frequency still work."
+
+msgid "Ctrl+Alt+1, 2 или 3 уже занято другой программой: часть сочетаний не сработает."
+msgstr "Ctrl+Alt+1, 2 or 3 is already taken by another program, so some of the shortcuts will not work."
+
+msgid "Curve Optimizer (альфа)"
+msgstr "Curve Optimizer (alpha)"
+
+msgid "GitHub не сообщил контрольную сумму файла"
+msgstr "GitHub did not give the checksum of the file"
+
+msgid "GitHub ответил 404"
+msgstr "GitHub answered 404"
+
+msgid "GitHub ответил {}"
+msgstr "GitHub answered {}"
+
+msgid "RustyThrottle меняет лимиты процессора, поэтому работает только с правами администратора.\n\nНажмите «Повтор» и ответьте «Да» на вопрос Windows."
+msgstr "RustyThrottle changes CPU limits, so it only works with administrator rights.\n\nPress “Retry” and answer “Yes” when Windows asks."
+
+msgid "RustyThrottle не запустился.\n\n{}"
+msgstr "RustyThrottle did not start.\n\n{}"
+
+msgid "RustyThrottle не смог создать окно.\n\n{}"
+msgstr "RustyThrottle could not create its window.\n\n{}"
+
+msgid "RustyThrottle не установился.\n\n{}"
+msgstr "RustyThrottle was not installed.\n\n{}"
+
+msgid "RustyThrottle удалён."
+msgstr "RustyThrottle has been removed."
+
+msgid "RustyThrottle уже работает у другого пользователя этого компьютера."
+msgstr "RustyThrottle is already running for another user of this computer."
+
+msgid "RustyThrottle, профили"
+msgstr "RustyThrottle, profiles"
+
+msgid "SHA-256 не совпадает с опубликованным на GitHub"
+msgstr "SHA-256 does not match the one published on GitHub"
+
+msgid "Windows не дала программе права администратора.\n\nВойдите под администратором или включите контроль учётных записей."
+msgstr "Windows did not give the program administrator rights.\n\nSign in as an administrator or turn on User Account Control."
+
+msgid "Windows не назвала пользователя"
+msgstr "Windows did not name the user"
+
+msgid "Windows упала при сниженном напряжении, поэтому программа вернула заводское."
+msgstr "Windows crashed with the voltage lowered, so the program restored the factory voltage."
+
+msgid "{} °C. Проверьте вентилятор или включите профиль потише."
+msgstr "{} °C. Check the fan or switch to a quieter profile."
+
+msgid "{} Вернуть прежнюю не удалось: {}"
+msgstr "{} The previous version could not be restored: {}"
+
+msgid "{} Вт"
+msgstr "{} W"
+
+msgid "{} Вт, до {}°"
+msgstr "{} W, max {}°"
+
+msgid "{} ГГц"
+msgstr "{} GHz"
+
+msgid "{} Прежняя версия на месте."
+msgstr "{} The previous version is still in place."
+
+msgid "{} и {} Вт"
+msgstr "{} and {} W"
+
+msgid "{} секунд"
+msgstr "{} seconds"
+
+msgid "{}, {} Вт"
+msgstr "{}, {} W"
+
+msgid "{},{} ГГц"
+msgstr "{}.{} GHz"
+
+msgid "{}. Пока доступны только частота и характер работы. Программа пробует снова сама."
+msgstr "{}. Only frequency and responsiveness are available for now. The program keeps trying."
+
+msgid "{}: ошибка {}"
+msgstr "{}: error {}"
+
+msgid "{}: пришло {} значений вместо {}"
+msgstr "{}: got {} values instead of {}"
+
+msgid "{}: регистр {} закрыт модулем драйвера"
+msgstr "{}: register {} is blocked by the driver module"
+
+msgid "«Простой» показывает, какую часть времени ядро спало. Чем больше, тем меньше оно греется и тратит. «Частота» считается только за то время, что ядро работало."
+msgstr "“Idle” shows how much of the time the core was asleep. The more it sleeps, the less it heats up and consumes. “Frequency” only counts the time the core was working."
+
+msgid "Автозапуск не переключился: {}"
+msgstr "Autostart did not change: {}"
+
+msgid "Автоматическая смена профиля"
+msgstr "Automatic profile switching"
+
+msgid "Автопрофили"
+msgstr "Auto profiles"
+
+msgid "Баланс"
+msgstr "Balanced"
+
+msgid "Без ограничений"
+msgstr "No limit reached"
+
+msgid "Без профиля"
+msgstr "No profile"
+
+msgid "Буст поднимает частоту выше базовой. Вместе со скоростью растут нагрев и шум вентилятора. Без буста компьютер тише и холоднее, но тяжёлые программы работают медленнее."
+msgstr "Boost raises the frequency above the base one. Speed goes up, and so do heat and fan noise. Without boost the computer is quieter and cooler, but heavy programs run slower."
+
+msgid "Было"
+msgstr "Was"
+
+msgid "Быстрый выбор профиля"
+msgstr "Quick profile choice"
+
+msgid "В выпуске на GitHub нет файла программы"
+msgstr "The release on GitHub has no program file"
+
+msgid "В пределах лимитов"
+msgstr "Within limits"
+
+msgid "Версия {}"
+msgstr "Version {}"
+
+msgid "Включать профиль до входа в Windows"
+msgstr "Apply the profile before Windows sign-in"
+
+msgid "Выберите программу"
+msgstr "Choose a program"
+
+msgid "Выберите профиль, и программа начнёт держать его лимиты. Сейчас процессор работает с заводскими."
+msgstr "Choose a profile and the program will keep its limits. The CPU is running with factory limits now."
+
+msgid "Выход из программы"
+msgstr "Quit"
+
+msgid "Выше неё процессор не разгонится даже под нагрузкой"
+msgstr "The CPU will not go above it even under load"
+
+msgid "Вышла версия {}"
+msgstr "Version {} is out"
+
+msgid "Голубой"
+msgstr "Blue"
+
+msgid "Готово, новая мощность записана в профили."
+msgstr "Done, the new power limits are saved in the profiles."
+
+msgid "Градусы видно всегда, окно открывать не нужно"
+msgstr "Degrees are always visible, no need to open the window"
+
+msgid "Графики"
+msgstr "Charts"
+
+msgid "Держать температуру"
+msgstr "Keep the temperature at"
+
+msgid "Для профиля «{}»"
+msgstr "For the “{}” profile"
+
+msgid "Добавить программу или игру"
+msgstr "Add a program or game"
+
+msgid "Дойдя до неё, процессор сам сбросит частоту и не перегреется"
+msgstr "At this point the CPU lowers its frequency and does not overheat"
+
+msgid "Драйвер PawnIO не открылся (ошибка {})"
+msgstr "The PawnIO driver did not open (error {})"
+
+msgid "Драйвер PawnIO не принял модуль (ошибка {})"
+msgstr "The PawnIO driver did not accept the module (error {})"
+
+msgid "Драйвер PawnIO не установился (код {})"
+msgstr "The PawnIO driver was not installed (code {})"
+
+msgid "Драйвер PawnIO установлен, но не отвечает. Перезагрузите компьютер."
+msgstr "The PawnIO driver is installed but does not respond. Restart the computer."
+
+msgid "Драйвер не отвечает"
+msgstr "The driver does not respond"
+
+msgid "Драйвер: {}"
+msgstr "Driver: {}"
+
+msgid "Если Windows или BIOS сбросит значения, программа поставит их снова"
+msgstr "If Windows or the BIOS resets the values, the program sets them again"
+
+msgid "Если выключить, вернётся простое окно. Эти настройки сохранятся"
+msgstr "When off, the simple window comes back. These settings are kept"
+
+msgid "Если выключить, крестик закроет программу и вернёт заводские лимиты"
+msgstr "When off, closing the window quits the program and restores factory limits"
+
+msgid "Если горячее "
+msgstr "If hotter than "
+
+msgid "Если новая версия не запустится, вернётся {}. Лимиты процессора всё это время остаются на месте."
+msgstr "If the new version does not start, {} comes back. CPU limits stay in place the whole time."
+
+msgid "Журнал измерений остановлен: {}"
+msgstr "Measurement log stopped: {}"
+
+msgid "Журналы программы и измерений"
+msgstr "Program and measurement logs"
+
+msgid "Загрузка"
+msgstr "Load"
+
+msgid "Загрузка и частота каждого ядра, графики, тест скорости"
+msgstr "Load and frequency of every core, charts, speed test"
+
+msgid "Закройте игры и тяжёлые программы, а ноутбук подключите к зарядке. Вентилятор будет шуметь, это нормально."
+msgstr "Close games and heavy programs, and plug in the laptop. The fan will be loud, that is normal."
+
+msgid "Закрыть"
+msgstr "Close"
+
+msgid "Закрыть сообщение"
+msgstr "Close the message"
+
+msgid "Записать в профили"
+msgstr "Save to profiles"
+
+msgid "Записывать измерения в файл для Excel"
+msgstr "Write measurements to a file for Excel"
+
+msgid "Запоминаю обычный нагрев: {} из {} дней"
+msgstr "Learning the usual heat: day {} of {}"
+
+msgid "Запуск до входа не переключился: {}"
+msgstr "Starting before sign-in did not change: {}"
+
+msgid "Запускать при входе в Windows"
+msgstr "Start when I sign in to Windows"
+
+msgid "Запускать с Windows"
+msgstr "Start with Windows"
+
+msgid "Запускаю новую версию"
+msgstr "Starting the new version"
+
+msgid "Запустите нужную программу и откройте эту страницу снова."
+msgstr "Start the program you need and open this page again."
+
+msgid "Запустить тест на 1 минуту"
+msgstr "Run a 1-minute test"
+
+msgid "Запустить тест на 10 минут"
+msgstr "Run a 10-minute test"
+
+msgid "Зелёный"
+msgstr "Green"
+
+msgid "Инструменты"
+msgstr "Tools"
+
+msgid "Ищу новую версию…"
+msgstr "Looking for a new version…"
+
+msgid "Как в Windows"
+msgstr "As in Windows"
+
+msgid "Контроль нагрева и шума"
+msgstr "Heat and noise control"
+
+msgid "Коралловый"
+msgstr "Coral"
+
+msgid "Короткий рывок выше постоянной мощности, обычно меньше полуминуты. Благодаря ему программы и страницы открываются быстро. У AMD это Fast PPT, у Intel PL2."
+msgstr "A short burst above the sustained power, usually under half a minute. It makes programs and pages open quickly. AMD calls it Fast PPT, Intel calls it PL2."
+
+msgid "Кратковременный пик"
+msgstr "Short peak"
+
+msgid "Кратковременный пик (Fast PPT)"
+msgstr "Short peak (Fast PPT)"
+
+msgid "Кратковременный пик (PL2)"
+msgstr "Short peak (PL2)"
+
+msgid "Лимиты действуют уже на экране входа"
+msgstr "The limits already work on the sign-in screen"
+
+msgid "Лимиты мощности и температуры закрыты, частота работает."
+msgstr "Power and temperature limits are locked. Frequency still works."
+
+msgid "Лимиты мощности на этом компьютере закрыты, подбирать нечего."
+msgstr "Power limits are locked on this computer, so there is nothing to tune."
+
+msgid "Лимиты мощности этого процессора программа менять не умеет, частота и экономия работают."
+msgstr "The program cannot change power limits of this CPU. Frequency and power saving still work."
+
+msgid "Лимиты мощности, температуры и частоты для Intel и AMD Ryzen через подписанный драйвер PawnIO."
+msgstr "Power, temperature and frequency limits for Intel and AMD Ryzen through the signed PawnIO driver."
+
+msgid "Лимиты мощности, температуры и частоты процессора"
+msgstr "CPU power, temperature and frequency limits"
+
+msgid "Максимальная частота"
+msgstr "Maximum frequency"
+
+msgid "Материнская плата"
+msgstr "Motherboard"
+
+msgid "Меньше напряжения при той же частоте: меньше нагрева"
+msgstr "Less voltage at the same frequency means less heat"
+
+msgid "Мощность"
+msgstr "Power"
+
+msgid "Мощность не изменилась: {}"
+msgstr "Power did not change: {}"
+
+msgid "Нагрев"
+msgstr "Heat"
+
+msgid "Нажмите на подчёркнутое слово, чтобы изменить его. Профиль, выбранный вручную, работает, пока не сработает другое правило."
+msgstr "Click an underlined word to change it. A profile you choose by hand stays until another rule fires."
+
+msgid "Назад"
+msgstr "Back"
+
+msgid "Название профиля"
+msgstr "Profile name"
+
+msgid "Найдёт, с какой мощности лишние ватты дают только нагрев"
+msgstr "Finds the power above which extra watts only add heat"
+
+msgid "Напоминать о чистке от пыли"
+msgstr "Remind me to clean out the dust"
+
+msgid "Напряжение"
+msgstr "Voltage"
+
+msgid "Напряжение не изменилось: {}"
+msgstr "Voltage did not change: {}"
+
+msgid "Напряжение не изменилось: не записалась защитная метка"
+msgstr "Voltage did not change: the safety mark could not be saved"
+
+msgid "Настроить профиль «{}»"
+msgstr "Edit the “{}” profile"
+
+msgid "Настройки"
+msgstr "Settings"
+
+msgid "Настройки не прочитались, изменения не сохранятся: {}"
+msgstr "Settings could not be read, changes will not be saved: {}"
+
+msgid "Настройки не сохранились: диск переполнен или закрыт для записи."
+msgstr "Settings were not saved: the disk is full or write-protected."
+
+msgid "Начальная мощность"
+msgstr "Starting power"
+
+msgid "Не выше базовой частоты {}. Самый простой способ убрать шум"
+msgstr "Not above the base frequency of {}. The easiest way to cut noise"
+
+msgid "Не менять"
+msgstr "Leave as is"
+
+msgid "Не получилось измерить скорость. Закройте тяжёлые программы и попробуйте ещё раз."
+msgstr "Could not measure the speed. Close heavy programs and try again."
+
+msgid "Некоторые ноутбуки сами возвращают заводские лимиты: после сна, при подключении зарядки или просто раз в минуту. Программа сверяет значения каждые 2 секунды и ставит ваши обратно."
+msgstr "Some laptops bring factory limits back by themselves: after sleep, when plugged in, or just once a minute. The program checks the values every 2 seconds and sets yours again."
+
+msgid "Неполный ответ GitHub"
+msgstr "Incomplete answer from GitHub"
+
+msgid "Нет связи с GitHub (код {})"
+msgstr "No connection to GitHub (code {})"
+
+msgid "Новая версия не запустилась: {}."
+msgstr "The new version did not start: {}."
+
+msgid "Новая версия не ответила за 30 секунд."
+msgstr "The new version did not respond in 30 seconds."
+
+msgid "Новая версия сразу закрылась ({})."
+msgstr "The new version closed at once ({})."
+
+msgid "О программе"
+msgstr "About"
+
+msgid "Обновить"
+msgstr "Update"
+
+msgid "Обновить до {}"
+msgstr "Update to {}"
+
+msgid "Обновление не установилось"
+msgstr "The update was not installed"
+
+msgid "Обновления программы"
+msgstr "Program updates"
+
+msgid "Обновляю до {}"
+msgstr "Updating to {}"
+
+msgid "Общие"
+msgstr "General"
+
+msgid "Обычный предел температуры роняет частоту резко. С этой настройкой программа меняет ватты заранее и понемногу, поэтому скорость и шум вентилятора ровнее."
+msgstr "The usual temperature limit drops the frequency sharply. With this setting the program changes the watts early and little by little, so speed and fan noise are steadier."
+
+msgid "Ограничен мощностью"
+msgstr "Limited by power"
+
+msgid "Ограничен нагревом"
+msgstr "Limited by heat"
+
+msgid "Ограничен платой"
+msgstr "Limited by the board"
+
+msgid "Ограничен частотой"
+msgstr "Limited by frequency"
+
+msgid "Ограничен: {} °C"
+msgstr "Limited: {} °C"
+
+msgid "Ограничен: {} Вт"
+msgstr "Limited: {} W"
+
+msgid "Ограничен: {} ГГц"
+msgstr "Limited: {} GHz"
+
+msgid "Ограничен: пик {} Вт"
+msgstr "Limited: {} W peak"
+
+msgid "Определяю процессор"
+msgstr "Detecting the CPU"
+
+msgid "Опускайте по 5 шагов и каждый раз запускайте тест. Компьютер может зависнуть, поэтому сначала сохраните документы. Если это случится, программа при следующем запуске сама вернёт заводское."
+msgstr "Go down 5 steps at a time and run the test each time. The computer may freeze, so save your documents first. If that happens, the program restores the factory value the next time it starts."
+
+msgid "Опустить кривую напряжения (все ядра)"
+msgstr "Lower the voltage curve (all cores)"
+
+msgid "Осталось {}:{}. Компьютером можно пользоваться, но результат будет ниже."
+msgstr "{}:{} left. You can use the computer, but the result will be lower."
+
+msgid "Остановить подбор"
+msgstr "Stop tuning"
+
+msgid "Остановить тест"
+msgstr "Stop the test"
+
+msgid "От батареи включать "
+msgstr "On battery use "
+
+msgid "От батареи, для выбранной программы, при перегреве"
+msgstr "On battery, for a chosen program, when overheating"
+
+msgid "Отзывчивый"
+msgstr "Responsive"
+
+msgid "Отключить буст процессора"
+msgstr "Turn off CPU boost"
+
+msgid "Откройте RustyThrottle, чтобы обновить."
+msgstr "Open RustyThrottle to update."
+
+msgid "Открыть панель управления"
+msgstr "Open the control panel"
+
+msgid "Открыть папку"
+msgstr "Open the folder"
+
+msgid "Отчёт не собрался: {}"
+msgstr "The report could not be made: {}"
+
+msgid "Отчёт скопирован. Вставьте его в описание на открывшейся странице GitHub или пришлите в чат."
+msgstr "The report is copied. Paste it into the description on the GitHub page that opens, or send it in a chat."
+
+msgid "Папка с журналами"
+msgstr "Logs folder"
+
+msgid "Переключать профили клавишами Ctrl+Alt+1, 2 и 3"
+msgstr "Switch profiles with Ctrl+Alt+1, 2 and 3"
+
+msgid "Плавный"
+msgstr "Smooth"
+
+msgid "Плавный бережёт энергию, отзывчивый быстрее поднимает частоту"
+msgstr "Smooth saves energy, Responsive raises the frequency sooner"
+
+msgid "Планировщик заданий ответил кодом {}"
+msgstr "Task Scheduler answered with code {}"
+
+msgid "Подбирать мощность под температуру"
+msgstr "Adjust power to hold a temperature"
+
+msgid "Подбор"
+msgstr "Tuning"
+
+msgid "Подбор остановлен, профили прежние."
+msgstr "Tuning stopped, the profiles have not changed."
+
+msgid "Подбор профилей под этот компьютер"
+msgstr "Tune the profiles for this computer"
+
+msgid "Подключите зарядку: от батареи процессор работает медленнее, и подбор ошибётся."
+msgstr "Plug in the charger: on battery the CPU runs slower and the result would be wrong."
+
+msgid "Подобрать профили"
+msgstr "Tune the profiles"
+
+msgid "Подробнее"
+msgstr "More about this"
+
+msgid "Подсказка для Windows, как быстро поднимать частоту. «Плавный» дольше держит её низкой: меньше шума и расхода батареи. «Отзывчивый» поднимает сразу."
+msgstr "Tells Windows how quickly to raise the frequency. “Smooth” keeps it low for longer: less noise, less battery drain. “Responsive” raises it at once."
+
+msgid "Пока работает {}, включать "
+msgstr "While {} is running, use "
+
+msgid "Показаны запущенные программы с окнами"
+msgstr "Running programs with windows are shown"
+
+msgid "Пора почистить компьютер от пыли"
+msgstr "Time to clean the dust out of the computer"
+
+msgid "Последние 10 минут."
+msgstr "The last 10 minutes."
+
+msgid "Последний тест"
+msgstr "Latest test"
+
+msgid "Постоянная мощность"
+msgstr "Sustained power"
+
+msgid "Постоянная мощность (PL1)"
+msgstr "Sustained power (PL1)"
+
+msgid "Постоянная мощность (STAPM / Slow PPT)"
+msgstr "Sustained power (STAPM / Slow PPT)"
+
+msgid "Потолок частоты для всех ядер. Последние сотни мегагерц стоят дороже всего: чуть ниже частота, а нагрев заметно меньше."
+msgstr "The frequency ceiling for all cores. The last few hundred megahertz cost the most: a little less frequency, noticeably less heat."
+
+msgid "Правило {}"
+msgstr "Rule {}"
+
+msgid "Предел температуры"
+msgstr "Temperature limit"
+
+msgid "Предел температуры (троттлинг)"
+msgstr "Temperature limit (throttling)"
+
+msgid "Предел температуры закрыт, мощность и частота работают."
+msgstr "The temperature limit is locked. Power and frequency still work."
+
+msgid "Предел температуры не изменился: {}"
+msgstr "The temperature limit did not change: {}"
+
+msgid "Предлагаю"
+msgstr "Suggested"
+
+msgid "Предупредить, если горячее "
+msgstr "Warn me if hotter than "
+
+msgid "При этой температуре процессор сам сбрасывает частоту, чтобы не перегреться. Это и есть троттлинг. Для ноутбука обычно подходит 80–90 °C."
+msgstr "At this temperature the CPU lowers its own frequency so as not to overheat. This is what throttling means. 80–90 °C usually suits a laptop."
+
+msgid "Проверить обновления"
+msgstr "Check for updates"
+
+msgid "Проверка остановлена."
+msgstr "The test was stopped."
+
+msgid "Проверяю контрольную сумму и ставлю на место"
+msgstr "Verifying the checksum and putting the file in place"
+
+msgid "Программа до 3 минут нагружает процессор на разной мощности и ищет место, где лишние ватты дают уже не скорость, а только нагрев. Потом она предложит мощность для всех трёх профилей, а вы решите, применять ли её."
+msgstr "The program loads the CPU at different power levels for up to 3 minutes and looks for the point where extra watts add only heat, not speed. Then it suggests the power for all three profiles, and you decide whether to use it."
+
+msgid "Программа каждый день считает, на сколько градусов процессор нагревает один ватт. Первые 7 дней запоминает как «чисто». Если потом от той же мощности он греется заметно сильнее, радиатор или вентилятор, скорее всего, забились пылью, и появится сообщение. Жара в комнате на расчёт не влияет. После чистки выключите и снова включите напоминание: счёт начнётся заново."
+msgstr "Every day the program works out how many degrees one watt adds to the CPU. It remembers the first 7 days as “clean”. If later the same power heats the CPU noticeably more, the heatsink or the fan is probably clogged with dust, and you will see a message. A hot room does not affect this. After cleaning, turn the reminder off and on again: the count starts over."
+
+msgid "Программа меняет мощность так, чтобы процессор был около этой температуры"
+msgstr "The program changes the power so that the CPU stays near this temperature"
+
+msgid "Программа переехала в Program Files, профили на месте, старые копии удалены."
+msgstr "The program has moved to Program Files. Your profiles are kept, the old copies are removed."
+
+msgid "Программа переехала в Program Files, старые копии удалены."
+msgstr "The program has moved to Program Files, the old copies are removed."
+
+msgid "Программа переехала в Program Files. Прежние профили не прочитались, поэтому созданы новые; старый файл лежит рядом с журналами."
+msgstr "The program has moved to Program Files. The old profiles could not be read, so new ones were created; the old file is next to the logs."
+
+msgid "Программа по очереди ставит разную мощность, каждый раз на 30 секунд загружает процессор и записывает скорость и температуру. Так видно, с какого места лишние ватты дают только нагрев. «Тихий» получит 75 % наибольшей скорости, «Баланс» 90 %, «Турбо» 99 %. Меняется только мощность, остальные настройки профилей остаются."
+msgstr "The program sets several power levels in turn, loads the CPU for 30 seconds at each one, and records speed and temperature. This shows where extra watts start adding only heat. “Quiet” gets 75% of the top speed, “Balanced” 90%, “Turbo” 99%. Only the power changes, the other profile settings stay."
+
+msgid "Программа сама меняет ватты, чтобы держать выбранную температуру"
+msgstr "The program changes the watts by itself to hold the chosen temperature"
+
+msgid "Программа соберёт название процессора, его лимиты и последние строки журнала, уберёт имя пользователя и компьютера и положит текст в буфер обмена. Сама она ничего не отправляет: вставьте текст на открывшейся странице GitHub или пришлите в чат."
+msgstr "The program collects the CPU name, its limits and the last lines of the log, removes the user and computer names, and copies the text to the clipboard. It sends nothing by itself: paste the text on the GitHub page that opens, or send it in a chat."
+
+msgid "Производитель ставит напряжение с запасом. Если его немного снизить, та же частота даёт меньше нагрева. Слишком низкое напряжение вешает или перезагружает компьютер, и несохранённые документы пропадут, поэтому снижайте понемногу и проверяйте."
+msgstr "The manufacturer sets the voltage with a margin. Lower it a little and the same frequency makes less heat. If the voltage is too low, the computer freezes or restarts and unsaved documents are lost, so go down in small steps and test."
+
+msgid "Простой"
+msgstr "Idle"
+
+msgid "Профили остались прежними."
+msgstr "The profiles have not changed."
+
+msgid "Профиль"
+msgstr "Profile"
+
+msgid "Профиль «{}»"
+msgstr "“{}” profile"
+
+msgid "Профиль включится сам, программа будет в трее"
+msgstr "The profile turns on by itself, the program stays in the tray"
+
+msgid "Профиль изменился, проверка остановлена."
+msgstr "The profile has changed, the test was stopped."
+
+msgid "Профиль не выбран"
+msgstr "No profile selected"
+
+msgid "Процессор горячий"
+msgstr "The CPU is hot"
+
+msgid "Процессор не показывает свои заводские лимиты: они вернутся не при выходе, а после перезагрузки."
+msgstr "The CPU does not show its factory limits: they come back after a restart, not when you quit."
+
+msgid "Процессор не слушается лимита мощности: его держит BIOS. Подобрать не получится."
+msgstr "The CPU ignores the power limit because the BIOS holds it. Tuning is not possible."
+
+msgid "Процессор ошибся в расчётах, хотя напряжение заводское. Проверьте охлаждение и память."
+msgstr "The CPU made calculation errors although the voltage is factory. Check the cooling and the memory."
+
+msgid "Процессор ошибся в расчётах: напряжение слишком низкое. Вернул заводское."
+msgstr "The CPU made calculation errors: the voltage is too low. The factory voltage is back."
+
+msgid "Процессор сам выбирает напряжение для каждой частоты по заводской кривой, у которой есть запас. Curve Optimizer опускает эту кривую: частота та же, напряжение и нагрев меньше. Один шаг это примерно 3–5 мВ. Слишком низкая кривая вешает или перезагружает компьютер, и несохранённые документы пропадут."
+msgstr "The CPU picks the voltage for each frequency from a factory curve that has a margin. Curve Optimizer lowers this curve: same frequency, less voltage and heat. One step is about 3–5 mV. If the curve is too low, the computer freezes or restarts and unsaved documents are lost."
+
+msgid "Процессор стал горячее на {}° при той же мощности. Продуйте вентилятор и радиатор."
+msgstr "The CPU runs {}° hotter at the same power. Blow out the fan and the heatsink."
+
+msgid "Прошлый тест"
+msgstr "Previous test"
+
+msgid "Расширенный интерфейс"
+msgstr "Advanced interface"
+
+msgid "С неё программа начинает, дальше подбирает ватты сама"
+msgstr "The program starts from it and then adjusts the watts by itself"
+
+msgid "Сбросить"
+msgstr "Reset"
+
+msgid "Свернуть"
+msgstr "Minimize"
+
+msgid "Сворачивать в трей"
+msgstr "Minimize to tray"
+
+msgid "Сворачивать в трей при закрытии окна"
+msgstr "Minimize to tray when the window is closed"
+
+msgid "Сейчас"
+msgstr "Now"
+
+msgid "Сейчас действует заводской лимит кратковременного пика."
+msgstr "The factory short peak limit is in effect."
+
+msgid "Сейчас действует заводской лимит мощности."
+msgstr "The factory power limit is in effect."
+
+msgid "Сейчас действует заводской лимит температуры."
+msgstr "The factory temperature limit is in effect."
+
+msgid "Сейчас действует лимит кратковременного пика, {} Вт."
+msgstr "The short peak limit of {} W is in effect."
+
+msgid "Сейчас действует лимит постоянной мощности, {} Вт."
+msgstr "The sustained power limit of {} W is in effect."
+
+msgid "Сейчас действует лимит температуры, {} °C."
+msgstr "The temperature limit of {} °C is in effect."
+
+msgid "Сейчас действует лимит частоты, {} ГГц."
+msgstr "The frequency limit of {} GHz is in effect."
+
+msgid "Сейчас действует лимит частоты."
+msgstr "The frequency limit is in effect."
+
+msgid "Сейчас процессор не доходит до лимитов."
+msgstr "The CPU is not reaching any limit now."
+
+msgid "Сейчас стоит {}"
+msgstr "Installed now: {}"
+
+msgid "Сейчас частоту снижает материнская плата: питание, ток или датчик. Лимиты тут не помогут."
+msgstr "The motherboard is lowering the frequency now: power supply, current or a sensor. Limits will not help here."
+
+msgid "Скажет, когда радиатор забьётся и процессор станет греться сильнее"
+msgstr "Tells you when the heatsink clogs up and the CPU starts running hotter"
+
+msgid "Скачался не тот файл"
+msgstr "The wrong file was downloaded"
+
+msgid "Скачать с GitHub"
+msgstr "Download from GitHub"
+
+msgid "Скачиваю"
+msgstr "Downloading"
+
+msgid "Сколько ватт можно на несколько секунд, чтобы программы открывались быстро"
+msgstr "How many watts are allowed for a few seconds so that programs open quickly"
+
+msgid "Сколько ватт тратить под долгой нагрузкой. Меньше ватт: тише и холоднее"
+msgstr "How many watts to use under long load. Fewer watts: quieter and cooler"
+
+msgid "Скопировать отчёт"
+msgstr "Copy the report"
+
+msgid "Скорость"
+msgstr "Speed"
+
+msgid "Скорость процессора всегда упирается в один из лимитов. Здесь видно, в какой и как часто за последний час. Если чаще всего это температура, поможет охлаждение или меньшая мощность. Если постоянная мощность, скорость вырастет, когда вы её поднимете."
+msgstr "CPU speed always runs into one of the limits. Here you see which one, and how often in the last hour. If it is mostly temperature, better cooling or less power will help. If it is sustained power, raising it will add speed."
+
+msgid "Скорость указана в процентах от наибольшей. После долгой работы температура может быть на несколько градусов выше. Поменяется только мощность, остальные настройки профилей останутся."
+msgstr "Speed is a percentage of the top speed. After a long run the temperature may be a few degrees higher. Only the power will change, the other profile settings stay."
+
+msgid "Слежу за нагревом"
+msgstr "Watching the heat"
+
+msgid "Сначала выберите профиль на главной странице"
+msgstr "First choose a profile on the main page"
+
+msgid "Снижайте по 10 мВ и каждый раз запускайте тест: при слишком низком напряжении компьютер зависает. Если это случится, программа при следующем запуске сама вернёт заводское."
+msgstr "Go down 10 mV at a time and run the test each time: if the voltage is too low, the computer freezes. If that happens, the program restores the factory value the next time it starts."
+
+msgid "Снизить напряжение (Core и Cache)"
+msgstr "Lower the voltage (Core and Cache)"
+
+msgid "Собираю отчёт, это несколько секунд…"
+msgstr "Making the report, this takes a few seconds…"
+
+msgid "Сообщить об ошибке"
+msgstr "Report a problem"
+
+msgid "Сохранить"
+msgstr "Save"
+
+msgid "Сохранить и применить"
+msgstr "Save and apply"
+
+msgid "Сразу после включения компьютера, ещё на экране входа, программа запускается без окна и ставит выбранный профиль. После входа её сменяет обычная. Напряжение до входа всегда заводское, чтобы неудачное значение не мешало загрузке."
+msgstr "Right after the computer turns on, while the sign-in screen is still showing, the program starts without a window and sets the chosen profile. After you sign in, the usual one takes over. Before sign-in the voltage is always factory, so that a bad value cannot stop Windows from starting."
+
+msgid "Ставлю новую версию"
+msgstr "Installing the new version"
+
+msgid "Стоит последняя версия"
+msgstr "You have the latest version"
+
+msgid "Столько ватт процессор может тратить сколько угодно долго: в игре, при рендере, при сборке. От этого числа сильнее всего зависят температура и шум. У AMD это STAPM и Slow PPT, у Intel PL1."
+msgstr "The CPU can use this many watts for as long as it likes: in a game, a render, a build. This number affects temperature and noise the most. AMD calls it STAPM and Slow PPT, Intel calls it PL1."
+
+msgid "Страница на GitHub"
+msgstr "GitHub page"
+
+msgid "Схема питания Windows не изменилась: {}, ошибка {}"
+msgstr "The Windows power plan did not change: {}, error {}"
+
+msgid "Схема питания Windows: {}"
+msgstr "Windows power plan: {}"
+
+msgid "Температура"
+msgstr "Temperature"
+
+msgid "Температура вместо значка в трее"
+msgstr "Temperature instead of the tray icon"
+
+msgid "Тест"
+msgstr "Test"
+
+msgid "Тест на минуту загружает все ядра и записывает скорость, температуру и мощность. Запустите его на одном профиле, потом на другом и сравните."
+msgstr "The test loads all cores for a minute and records speed, temperature and power. Run it with one profile, then with another, and compare."
+
+msgid "Тихий"
+msgstr "Quiet"
+
+msgid "Турбо"
+msgstr "Turbo"
+
+msgid "Удалить RustyThrottle вместе с профилями и настройками?\n\nПроцессор вернётся к заводским лимитам."
+msgstr "Remove RustyThrottle together with its profiles and settings?\n\nThe CPU will return to factory limits."
+
+msgid "Удалить правило"
+msgstr "Delete the rule"
+
+msgid "Удерживать лимиты"
+msgstr "Keep the limits"
+
+msgid "Установщик PawnIO не запустился: {}"
+msgstr "The PawnIO installer did not start: {}"
+
+msgid "Файл настроек был испорчен. Профили созданы заново, прежний файл лежит рядом."
+msgstr "The settings file was damaged. Profiles were created again, the old file is next to it."
+
+msgid "Функция новая и проверена не на всех Ryzen. AMD открыла Curve Optimizer только на части моделей, на остальных процессор откажется или значение ничего не изменит."
+msgstr "This feature is new and has not been tested on every Ryzen. AMD opened Curve Optimizer only on some models. On the others the CPU will refuse, or the value will change nothing."
+
+msgid "Характер работы"
+msgstr "Responsiveness"
+
+msgid "Частота"
+msgstr "Frequency"
+
+msgid "Что нового"
+msgstr "What’s new"
+
+msgid "Что ограничивало процессор за последний час"
+msgstr "What limited the CPU in the last hour"
+
+msgid "Шаг {} из {}: пробую {} Вт. Осталось не больше {}:{}."
+msgstr "Step {} of {}: trying {} W. No more than {}:{} left."
+
+msgid "Это несколько секунд, потом можно выйти."
+msgstr "This takes a few seconds, then you can quit."
+
+msgid "Этот процессор не принимает Curve Optimizer: AMD закрыла его на вашей модели. Напряжение осталось заводским."
+msgstr "This CPU does not accept Curve Optimizer: AMD locked it on your model. The voltage stays factory."
+
+msgid "Ядра и графики"
+msgstr "Cores and charts"
+
+msgid "Ядро"
+msgstr "Core"
+
+msgid "Язык"
+msgstr "Language"
+
+msgid "Янтарный"
+msgstr "Amber"
+
+msgid "без ограничения"
+msgstr "no limit"
+
+msgid "включение"
+msgstr "switching on"
+
+msgid "датчики процессора перестали отвечать"
+msgstr "the CPU sensors stopped responding"
+
+msgid "держит {}°"
+msgstr "holds {}°"
+
+msgid "до {} °C"
+msgstr "up to {} °C"
+
+msgid "до {} Вт"
+msgstr "up to {} W"
+
+msgid "до {} ГГц"
+msgstr "up to {} GHz"
+
+msgid "до {}°"
+msgstr "max {}°"
+
+msgid "заводское"
+msgstr "factory"
+
+msgid "загрузка {} %"
+msgstr "load {}%"
+
+msgid "запрос"
+msgstr "request"
+
+msgid "ищу…"
+msgstr "searching…"
+
+msgid "любая частота"
+msgstr "any frequency"
+
+msgid "мощность"
+msgstr "power"
+
+msgid "нагрев"
+msgstr "heat"
+
+msgid "не вышло"
+msgstr "failed"
+
+msgid "непонятные единицы счётчика энергии"
+msgstr "unknown units of the energy counter"
+
+msgid "непонятный ответ GitHub"
+msgstr "unclear answer from GitHub"
+
+msgid "нет доступа к общей блокировке шины"
+msgstr "no access to the shared bus lock"
+
+msgid "нет ответа GitHub"
+msgstr "no answer from GitHub"
+
+msgid "нет связи с GitHub"
+msgstr "no connection to GitHub"
+
+msgid "новых нет"
+msgstr "up to date"
+
+msgid "обрыв загрузки"
+msgstr "the download was interrupted"
+
+msgid "от батареи"
+msgstr "on battery"
+
+msgid "от сети"
+msgstr "plugged in"
+
+msgid "прежняя версия осталась в {}: {}"
+msgstr "the previous version stayed in {}: {}"
+
+msgid "профиль"
+msgstr "profile"
+
+msgid "профиль не выбран"
+msgstr "no profile"
+
+msgid "процессор занят, попробую ещё"
+msgstr "the CPU is busy, will try again"
+
+msgid "процессор не ответил"
+msgstr "the CPU did not respond"
+
+msgid "процессор не принял значение"
+msgstr "the CPU did not accept the value"
+
+msgid "процессор оставил {} и {} Вт"
+msgstr "the CPU kept {} and {} W"
+
+msgid "процессор отдал пустую таблицу датчиков"
+msgstr "the CPU returned an empty sensor table"
+
+msgid "процессор отказал"
+msgstr "the CPU refused"
+
+msgid "процессор отказал (код {})"
+msgstr "the CPU refused (code {})"
+
+msgid "реестр: {}"
+msgstr "registry: {}"
+
+msgid "слишком большой ответ сервера"
+msgstr "the server answer is too large"
+
+msgid "соединение"
+msgstr "connection"
+
+msgid "таймаут WinHTTP"
+msgstr "WinHTTP timeout"
+
+msgid "только https"
+msgstr "https only"
+
+msgid "частота"
+msgstr "frequency"
+
+msgid "чтение схемы"
+msgstr "reading the plan"
+
+msgid "шину занимает другая программа, попробую ещё"
+msgstr "the bus is in use by another program, will try again"
+
+msgid "этот процессор не принимает Curve Optimizer"
+msgstr "this CPU does not accept Curve Optimizer"
+
+msgid "−{} мВ"
+msgstr "−{} mV"
+
+msgid "Время;Температура, °C;Мощность, Вт;Частота, ГГц;Занято, %;Профиль;Что сдерживает"
+msgstr "Time;Temperature, °C;Power, W;Frequency, GHz;Busy, %;Profile;Limited by"
+
+msgid "Измерения {}.csv"
+msgstr "Measurements {}.csv"
+
+msgid "процессор не ответил на команду напряжения"
+msgstr "the CPU did not respond to the voltage command"
+
+msgid "напряжение закрыто в BIOS (код {})"
+msgstr "voltage is locked in the BIOS (code {})"
+
+msgid "процессор оставил {} мВ вместо {}"
+msgstr "the CPU kept {} mV instead of {}"

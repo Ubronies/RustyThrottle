@@ -15,6 +15,7 @@ use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::icon::{self, Look};
+use crate::lang::t;
 use crate::win::wide;
 
 const CLASS: &str = "RustyThrottleShell";
@@ -182,7 +183,7 @@ pub fn set_icon(look: Look, tip: String) {
 }
 
 pub fn notify(title: &str, text: &str) {
-    want(|w| w.note = Some((title.into(), text.into())));
+    want(|w| w.note = Some((t(title), t(text))));
 }
 
 /// Ctrl+Alt+1, 2, 3 — профили.

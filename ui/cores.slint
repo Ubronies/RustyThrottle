@@ -1,4 +1,4 @@
-import { Bar, Button, Card, Header, Label, Line, Link, Note, Option, PageLayout, Segments, Theme } from "parts.slint";
+import { Ask, Bar, Button, Card, Header, Label, Line, Link, Note, Option, PageLayout, Segments, Theme } from "parts.slint";
 import { App, Page } from "state.slint";
 
 component Cell inherits Label {
@@ -16,11 +16,20 @@ component Now inherits VerticalLayout {
             padding-right: 20px;
             HorizontalLayout {
                 height: 36px;
-                Cell { head: true; text: "Ядро"; width: 64px; horizontal-alignment: left; }
-                Cell { head: true; text: "Загрузка"; horizontal-stretch: 1; horizontal-alignment: left; }
-                Cell { head: true; text: "Частота"; width: 90px; }
-                Cell { head: true; text: "Простой"; width: 84px; }
-                if App.has-core-temps: Cell { head: true; text: "Нагрев"; width: 84px; }
+                Cell { head: true; text: @tr("Ядро"); width: 64px; horizontal-alignment: left; }
+                Cell { head: true; text: @tr("Загрузка"); horizontal-stretch: 1; horizontal-alignment: left; }
+                Cell { head: true; text: @tr("Частота"); width: 90px; }
+                HorizontalLayout {
+                    width: 84px;
+                    alignment: end;
+                    spacing: 6px;
+                    VerticalLayout {
+                        alignment: center;
+                        Ask { text: App.sleep-help; }
+                    }
+                    Cell { head: true; text: @tr("Простой"); }
+                }
+                if App.has-core-temps: Cell { head: true; text: @tr("Нагрев"); width: 84px; }
             }
             for c[i] in App.cores: VerticalLayout {
                 Line { }
@@ -45,6 +54,16 @@ component Now inherits VerticalLayout {
             padding: 8px;
             padding-left: 20px;
             padding-right: 20px;
+            HorizontalLayout {
+                height: 30px;
+                alignment: start;
+                spacing: 8px;
+                Label { text: @tr("Что ограничивало процессор за последний час"); font-size: 13px; color: Theme.muted; }
+                VerticalLayout {
+                    alignment: center;
+                    Ask { text: App.reasons-help; }
+                }
+            }
             for r in App.reasons: HorizontalLayout {
                 height: 30px;
                 spacing: 12px;
@@ -58,7 +77,7 @@ component Now inherits VerticalLayout {
             }
         }
     }
-    Note { text: App.reason + " Выше видно, какую часть последнего часа работал каждый лимит."; }
+    Note { text: App.reason; }
 }
 
 component Charts inherits VerticalLayout {
@@ -95,13 +114,13 @@ component Charts inherits VerticalLayout {
         VerticalLayout {
             padding-left: 20px;
             padding-right: 20px;
-            Option { text: "Записывать измерения в файл для Excel"; on: App.logging; toggled => { App.toggle("logging"); } }
+            Option { text: @tr("Записывать измерения в файл для Excel"); on: App.logging; toggled => { App.toggle("logging"); } }
         }
     }
     HorizontalLayout {
         alignment: space-between;
-        Note { text: "Последние 10 минут."; }
-        Link { text: "Папка с журналами"; clicked => { App.visit("logs"); } }
+        Note { text: @tr("Последние 10 минут."); }
+        Link { text: @tr("Папка с журналами"); clicked => { App.visit("logs"); } }
     }
 }
 
@@ -113,7 +132,7 @@ export component TestProgress inherits VerticalLayout {
 
 component Test inherits VerticalLayout {
     spacing: 12px;
-    Note { text: "Тест на минуту загружает все ядра и записывает скорость, температуру и мощность. Запустите его на одном профиле, потом на другом и сравните."; }
+    Note { text: @tr("Тест на минуту загружает все ядра и записывает скорость, температуру и мощность. Запустите его на одном профиле, потом на другом и сравните."); }
     Card {
         VerticalLayout {
             padding-left: 20px;
@@ -121,8 +140,8 @@ component Test inherits VerticalLayout {
             HorizontalLayout {
                 height: 36px;
                 Cell { head: true; horizontal-stretch: 1; }
-                Cell { head: true; text: "Прошлый тест"; width: 150px; }
-                Cell { head: true; text: "Последний тест"; width: 150px; }
+                Cell { head: true; text: @tr("Прошлый тест"); width: 150px; }
+                Cell { head: true; text: @tr("Последний тест"); width: 150px; }
             }
             for r in App.test: VerticalLayout {
                 Line { }
@@ -138,20 +157,66 @@ component Test inherits VerticalLayout {
     TestProgress { }
     Rectangle { vertical-stretch: 1; }
     Button {
-        text: App.test-share >= 0 ? "Остановить тест" : "Запустить тест на 1 минуту";
+        text: App.test-share >= 0 ? @tr("Остановить тест") : @tr("Запустить тест на 1 минуту");
         primary: App.test-share < 0;
         fill: Theme.accent(App.accent);
         clicked => { if App.test-share >= 0 { App.stop-test(); } else { App.run-test(false); } }
     }
 }
 
+component Tune inherits VerticalLayout {
+    spacing: 12px;
+    if App.tuned.length == 0: Note { text: @tr("Программа до 3 минут нагружает процессор на разной мощности и ищет место, где лишние ватты дают уже не скорость, а только нагрев. Потом она предложит мощность для всех трёх профилей, а вы решите, применять ли её."); }
+    if App.tuned.length == 0: Note { text: @tr("Закройте игры и тяжёлые программы, а ноутбук подключите к зарядке. Вентилятор будет шуметь, это нормально."); }
+    if App.tuned.length > 0: Card {
+        VerticalLayout {
+            padding-left: 20px;
+            padding-right: 20px;
+            HorizontalLayout {
+                height: 36px;
+                Cell { head: true; text: @tr("Профиль"); horizontal-stretch: 1; horizontal-alignment: left; }
+                Cell { head: true; text: @tr("Было"); width: 80px; }
+                Cell { head: true; text: @tr("Предлагаю"); width: 100px; }
+                Cell { head: true; text: @tr("Скорость"); width: 100px; }
+                Cell { head: true; text: @tr("Нагрев"); width: 90px; }
+            }
+            for r in App.tuned: VerticalLayout {
+                Line { }
+                HorizontalLayout {
+                    height: 40px;
+                    Cell { text: r.name; horizontal-stretch: 1; horizontal-alignment: left; font-weight: 600; }
+                    Cell { text: r.was; width: 80px; color: Theme.muted; }
+                    Cell { text: r.will; width: 100px; font-weight: 600; color: Theme.accent(App.accent); }
+                    Cell { text: r.speed; width: 100px; }
+                    Cell { text: r.temp; width: 90px; }
+                }
+            }
+        }
+    }
+    if App.tuned.length > 0: Note { text: @tr("Скорость указана в процентах от наибольшей. После долгой работы температура может быть на несколько градусов выше. Поменяется только мощность, остальные настройки профилей останутся."); }
+    if App.tune-share >= 0: Bar { share: App.tune-share; ink: Theme.blue; }
+    if App.tune-note != "": Note { text: App.tune-note; color: Theme.fg; }
+    Rectangle { vertical-stretch: 1; }
+    if App.tuned.length == 0: Button {
+        text: App.tune-share >= 0 ? @tr("Остановить подбор") : @tr("Подобрать профили");
+        primary: App.tune-share < 0;
+        fill: Theme.accent(App.accent);
+        clicked => { if App.tune-share >= 0 { App.stop-tune(); } else { App.run-tune(); } }
+    }
+    if App.tuned.length > 0: HorizontalLayout {
+        spacing: 12px;
+        Button { text: @tr("Не менять"); horizontal-stretch: 1; preferred-width: 0; clicked => { App.end-tune(false); } }
+        Button { text: @tr("Записать в профили"); primary: true; fill: Theme.accent(App.accent); horizontal-stretch: 2; preferred-width: 0; clicked => { App.end-tune(true); } }
+    }
+}
+
 export component CoresPage inherits PageLayout {
     Header {
-        title: "Ядра и графики";
-        go-back => { App.open(Page.main); }
+        title: @tr("Ядра и графики");
+        go-back => { App.open(App.home); }
     }
     Segments {
-        options: ["Сейчас", "Графики", "Тест"];
+        options: [@tr("Сейчас"), @tr("Графики"), @tr("Тест"), @tr("Подбор")];
         current: App.tab;
         picked(i) => {
             App.tab = i;
@@ -161,4 +226,5 @@ export component CoresPage inherits PageLayout {
     if App.tab == 0: Now { vertical-stretch: 1; }
     if App.tab == 1: Charts { vertical-stretch: 1; }
     if App.tab == 2: Test { vertical-stretch: 1; }
+    if App.tab == 3: Tune { vertical-stretch: 1; }
 }
