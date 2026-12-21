@@ -291,10 +291,10 @@ impl Amd {
         };
         // пик не ниже долгой мощности, поэтому сначала он
         let steps = [
-            ("Короткий пик", c.fast, l.pl2.map(|w| w * 1000)),
-            ("Долгая мощность", c.slow, l.pl1.map(|w| w * 1000)),
-            ("Долгая мощность", c.stapm, l.pl1.map(|w| w * 1000)),
-            ("Потолок температуры", c.tctl, l.temp.map(u32::from)),
+            ("Кратковременный пик", c.fast, l.pl2.map(|w| w * 1000)),
+            ("Постоянная мощность", c.slow, l.pl1.map(|w| w * 1000)),
+            ("Постоянная мощность", c.stapm, l.pl1.map(|w| w * 1000)),
+            ("Предел температуры", c.tctl, l.temp.map(u32::from)),
         ];
         let mut errors: Vec<String> = Vec::new();
         for (what, msg, arg) in steps {

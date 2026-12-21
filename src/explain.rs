@@ -33,56 +33,56 @@ impl Limit {
 /// Для плашки наверху окна, до ~20 букв.
 pub fn short(r: Reason, l: &Limit) -> String {
     match (r, l) {
-        (Reason::Nothing, _) => "Без ограничений".into(),
-        (Reason::Long, Limit { pl1: Some(w), .. }) => format!("Упёрся в {w} Вт"),
-        (Reason::Peak, Limit { pl2: Some(w), .. }) => format!("Пик до {w} Вт"),
-        (Reason::Temp, Limit { temp: Some(t), .. }) => format!("Упёрся в {t} °C"),
+        (Reason::Nothing, _) => "В пределах лимитов".into(),
+        (Reason::Long, Limit { pl1: Some(w), .. }) => format!("Ограничен: {w} Вт"),
+        (Reason::Peak, Limit { pl2: Some(w), .. }) => format!("Ограничен: пик {w} Вт"),
+        (Reason::Temp, Limit { temp: Some(t), .. }) => format!("Ограничен: {t} °C"),
         (
             Reason::Freq,
             Limit {
                 freq_mhz: Some(f), ..
             },
-        ) => format!("Держу {} ГГц", ghz(*f)),
-        (Reason::Board, _) => "Сбрасывает плата".into(),
-        (Reason::Temp, _) => "Упёрся в нагрев".into(),
-        (Reason::Freq, _) => "Держу частоту".into(),
-        _ => "Упёрся в мощность".into(),
+        ) => format!("Ограничен: {} ГГц", ghz(*f)),
+        (Reason::Board, _) => "Ограничен платой".into(),
+        (Reason::Temp, _) => "Ограничен нагревом".into(),
+        (Reason::Freq, _) => "Ограничен частотой".into(),
+        _ => "Ограничен мощностью".into(),
     }
 }
 
-/// Полная фраза для страницы «Ядра и пределы».
+/// Полная фраза для страницы «Ядра и графики».
 pub fn full(r: Reason, l: &Limit) -> String {
     let mut text = now(r, l);
     if l.refused {
-        text += " Выше процессор не пускает.";
+        text += " Выше сам процессор не разрешает.";
     }
     text
 }
 
 fn now(r: Reason, l: &Limit) -> String {
     match (r, l) {
-        (Reason::Nothing, _) => "Сейчас процессор ничем не ограничен.".into(),
+        (Reason::Nothing, _) => "Сейчас процессор не доходит до лимитов.".into(),
         (Reason::Long, Limit { pl1: Some(w), .. }) => {
-            format!("Сейчас сдерживает долгая мощность, предел {w} Вт.")
+            format!("Сейчас действует лимит постоянной мощности, {w} Вт.")
         }
-        (Reason::Long, _) => "Сейчас сдерживает заводской предел долгой мощности.".into(),
+        (Reason::Long, _) => "Сейчас действует заводской лимит мощности.".into(),
         (Reason::Peak, Limit { pl2: Some(w), .. }) => {
-            format!("Сейчас короткий пик, предел {w} Вт.")
+            format!("Сейчас действует лимит кратковременного пика, {w} Вт.")
         }
-        (Reason::Peak, _) => "Сейчас короткий пик до заводского предела.".into(),
+        (Reason::Peak, _) => "Сейчас действует заводской лимит кратковременного пика.".into(),
         (Reason::Temp, Limit { temp: Some(t), .. }) => {
-            format!("Сейчас сдерживает нагрев, потолок {t} °C.")
+            format!("Сейчас действует лимит температуры, {t} °C.")
         }
-        (Reason::Temp, _) => "Сейчас сдерживает нагрев до заводского потолка.".into(),
+        (Reason::Temp, _) => "Сейчас действует заводской лимит температуры.".into(),
         (
             Reason::Freq,
             Limit {
                 freq_mhz: Some(f), ..
             },
-        ) => format!("Сейчас сдерживает потолок частоты {} ГГц.", ghz(*f)),
-        (Reason::Freq, _) => "Сейчас сдерживает потолок частоты.".into(),
+        ) => format!("Сейчас действует лимит частоты, {} ГГц.", ghz(*f)),
+        (Reason::Freq, _) => "Сейчас действует лимит частоты.".into(),
         (Reason::Board, _) => {
-            "Сейчас частоту сбрасывает плата: питание, ток или её датчик. Лимиты тут не помогут."
+            "Сейчас частоту снижает материнская плата: питание, ток или датчик. Лимиты тут не помогут."
                 .into()
         }
     }
@@ -91,12 +91,12 @@ fn now(r: Reason, l: &Limit) -> String {
 /// Название причины в таблице долей и в журнале.
 pub fn name(r: Reason) -> &'static str {
     match r {
-        Reason::Nothing => "Ничего",
-        Reason::Long => "Долгая мощность",
-        Reason::Peak => "Короткий пик",
+        Reason::Nothing => "Без ограничений",
+        Reason::Long => "Постоянная мощность",
+        Reason::Peak => "Кратковременный пик",
         Reason::Temp => "Температура",
         Reason::Freq => "Частота",
-        Reason::Board => "Плата",
+        Reason::Board => "Материнская плата",
     }
 }
 
@@ -112,8 +112,8 @@ mod tests {
             ..Default::default()
         };
         l.correct(Reason::Temp, Some(85.001));
-        assert_eq!(short(Reason::Temp, &l), "Упёрся в 85 °C");
-        assert!(full(Reason::Temp, &l).contains("не пускает"));
+        assert_eq!(short(Reason::Temp, &l), "Ограничен: 85 °C");
+        assert!(full(Reason::Temp, &l).contains("не разрешает"));
         l.correct(Reason::Long, Some(54.000004));
         assert_eq!((l.pl1, l.refused), (Some(54), false));
     }
@@ -127,8 +127,8 @@ mod tests {
             freq_mhz: Some(3800),
             refused: false,
         };
-        assert_eq!(short(Reason::Long, &l), "Упёрся в 35 Вт");
-        assert_eq!(short(Reason::Freq, &l), "Держу 3,8 ГГц");
+        assert_eq!(short(Reason::Long, &l), "Ограничен: 35 Вт");
+        assert_eq!(short(Reason::Freq, &l), "Ограничен: 3,8 ГГц");
         for r in [
             Reason::Nothing,
             Reason::Long,

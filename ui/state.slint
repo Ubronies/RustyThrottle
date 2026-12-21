@@ -1,6 +1,8 @@
 // Всё, чем окно обменивается с программой. Заполняет src/app.rs.
 
 export struct PresetCard { name: string, sub: string, accent: int }
+// подпись «до 75 °C», доля полоски и цвет: 0 спокойно, 1 много, 2 предел
+export struct Gauge { limit: string, share: float, level: int }
 export struct CoreRow { share: float, load: string, mhz: string, sleep: string, temp: string }
 export struct ReasonRow { name: string, share: float, text: string }
 export struct ChartRow { name: string, now: string, top: string, bottom: string, line: string }
@@ -11,13 +13,13 @@ export struct RuleRow { pieces: [Piece], on: bool, removable: bool }
 export struct AppRow { title: string, exe: string }
 // 0 ждёт, 1 идёт, 2 готово, 3 не вышло
 export struct StepRow { text: string, state: int }
-export struct Draft { name: string, accent: int, pl1: int, pl2: int, temp: int, hold: bool, freq: int, epp: int }
+export struct Draft { name: string, accent: int, pl1: int, pl2: int, temp: int, hold: bool, freq: int, epp: int, no-boost: bool }
 
 export enum Page { main, profile, cores, voltage, rules, apps, program, update }
 
 export global App {
     in-out property <Page> page: main;
-    in property <length> height: 664px;
+    in property <length> height: 776px;
     in property <string> cpu;
     in property <string> status;
     // 0 спокойно, 1 работает лимит, 2 нагрев, 3 беда, 4 ничего не выбрано
@@ -25,10 +27,15 @@ export global App {
     in property <string> temp: "—";
     in property <string> watts: "—";
     in property <string> mhz: "—";
-    in property <float> temp-now: -1;
-    in property <float> watts-now: -1;
-    in property <float> freq-now: -1;
+    // насколько занято железо
+    in property <Gauge> temp-gauge;
+    in property <Gauge> watts-gauge;
+    in property <Gauge> load-gauge;
     // что умеет процессор; частота в сотнях МГц, правый край — «любая»
+    in property <bool> amd;
+    // есть что отключать: наибольшая частота выше базовой
+    in property <bool> has-boost;
+    in property <string> base;
     in property <bool> has-watts;
     in property <bool> has-temp;
     in property <bool> has-voltage;
@@ -48,6 +55,8 @@ export global App {
     in property <Draft> live;
     // копия, которую правит страница «Профиль» до сохранения
     in-out property <Draft> draft;
+    // его номер: править можно и профиль, который сейчас не включён
+    in property <int> editing: -1;
     // насколько снижено напряжение, мВ
     in property <int> voltage;
 
@@ -87,6 +96,7 @@ export global App {
 
     callback open(Page);
     callback pick(int);
+    callback edit-profile(int);
     // поле, значение
     callback edit(string, int);
     callback draft-edit(string, int);
@@ -112,6 +122,24 @@ export global App {
     callback quit();
 
     public pure function freq-text(v: int) -> string {
-        v >= freq-max ? "любая" : "\{floor(v / 10)},\{mod(v, 10)} ГГц"
+        v >= freq-max ? "без ограничения" : "\{floor(v / 10)},\{mod(v, 10)} ГГц"
     }
+
+    // названия и пояснения ползунков: одни на главной и в профиле
+    public pure function pl1-name(hold: bool) -> string {
+        hold ? "Начальная мощность" : amd ? "Постоянная мощность (STAPM / Slow PPT)" : "Постоянная мощность (PL1)"
+    }
+    public pure function pl1-hint(hold: bool) -> string {
+        hold ? "С неё программа начинает, дальше подбирает ватты сама" : "Сколько ватт тратить под долгой нагрузкой. Меньше ватт: тише и холоднее"
+    }
+    out property <string> pl2-name: amd ? "Кратковременный пик (Fast PPT)" : "Кратковременный пик (PL2)";
+    out property <string> pl2-hint: "Сколько ватт можно на несколько секунд, чтобы программы открывались быстро";
+    public pure function temp-name(hold: bool) -> string {
+        hold ? "Держать температуру" : "Предел температуры (троттлинг)"
+    }
+    public pure function temp-hint(hold: bool) -> string {
+        hold ? "Программа меняет мощность так, чтобы процессор был около этой температуры" : "Дойдя до неё, процессор сам сбросит частоту и не перегреется"
+    }
+    out property <string> freq-name: "Максимальная частота";
+    out property <string> freq-hint: "Выше неё процессор не разгонится даже под нагрузкой";
 }

@@ -17,9 +17,9 @@ component Now inherits VerticalLayout {
             HorizontalLayout {
                 height: 36px;
                 Cell { head: true; text: "Ядро"; width: 64px; horizontal-alignment: left; }
-                Cell { head: true; text: "Занято"; horizontal-stretch: 1; horizontal-alignment: left; }
+                Cell { head: true; text: "Загрузка"; horizontal-stretch: 1; horizontal-alignment: left; }
                 Cell { head: true; text: "Частота"; width: 90px; }
-                Cell { head: true; text: "Спит"; width: 84px; }
+                Cell { head: true; text: "Простой"; width: 84px; }
                 if App.has-core-temps: Cell { head: true; text: "Нагрев"; width: 84px; }
             }
             for c[i] in App.cores: VerticalLayout {
@@ -58,7 +58,7 @@ component Now inherits VerticalLayout {
             }
         }
     }
-    Note { text: App.reason + " Таблица показывает, что сдерживало процессор за последний час."; }
+    Note { text: App.reason + " Выше видно, какую часть последнего часа работал каждый лимит."; }
 }
 
 component Charts inherits VerticalLayout {
@@ -113,7 +113,7 @@ export component TestProgress inherits VerticalLayout {
 
 component Test inherits VerticalLayout {
     spacing: 12px;
-    Note { text: "Все ядра считают минуту, а программа записывает скорость, нагрев и мощность. Проверьте один профиль, потом другой: таблица покажет, что изменилось."; }
+    Note { text: "Тест на минуту загружает все ядра и записывает скорость, температуру и мощность. Запустите его на одном профиле, потом на другом и сравните."; }
     Card {
         VerticalLayout {
             padding-left: 20px;
@@ -121,8 +121,8 @@ component Test inherits VerticalLayout {
             HorizontalLayout {
                 height: 36px;
                 Cell { head: true; horizontal-stretch: 1; }
-                Cell { head: true; text: "До"; width: 150px; }
-                Cell { head: true; text: "После"; width: 150px; }
+                Cell { head: true; text: "Прошлый тест"; width: 150px; }
+                Cell { head: true; text: "Последний тест"; width: 150px; }
             }
             for r in App.test: VerticalLayout {
                 Line { }
@@ -138,7 +138,7 @@ component Test inherits VerticalLayout {
     TestProgress { }
     Rectangle { vertical-stretch: 1; }
     Button {
-        text: App.test-share >= 0 ? "Остановить" : "Проверить минуту";
+        text: App.test-share >= 0 ? "Остановить тест" : "Запустить тест на 1 минуту";
         primary: App.test-share < 0;
         fill: Theme.accent(App.accent);
         clicked => { if App.test-share >= 0 { App.stop-test(); } else { App.run-test(false); } }
@@ -147,11 +147,11 @@ component Test inherits VerticalLayout {
 
 export component CoresPage inherits PageLayout {
     Header {
-        title: "Ядра и пределы";
+        title: "Ядра и графики";
         go-back => { App.open(Page.main); }
     }
     Segments {
-        options: ["Сейчас", "10 минут", "Проверка"];
+        options: ["Сейчас", "Графики", "Тест"];
         current: App.tab;
         picked(i) => {
             App.tab = i;

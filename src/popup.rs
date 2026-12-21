@@ -15,7 +15,7 @@ use crate::ui::{App as Ui, Popup};
 use crate::{shell, win};
 
 /// Размер из popup в app.slint, логические точки.
-const SIZE: (f32, f32) = (320.0, 310.0);
+pub const SIZE: (f32, f32) = (264.0, 335.0);
 
 thread_local! {
     static WINDOW: RefCell<Option<Popup>> = const { RefCell::new(None) };

@@ -22,6 +22,10 @@ export global Theme {
     public pure function accent(i: int) -> color {
         i == 1 ? #34D399 : i == 2 ? #FBBF24 : i == 3 ? #F87171 : #38BDF8
     }
+    // насколько занято железо: 0 спокойно, 1 много, 2 предел
+    public pure function heat(level: int, calm: color) -> color {
+        level == 2 ? #F87171 : level == 1 ? #FBBF24 : calm
+    }
     public pure function shade(i: int) -> color {
         i == 1 ? #15403A : i == 2 ? #443815 : i == 3 ? #47201F : #1E3A5F
     }
@@ -48,6 +52,13 @@ export component Note inherits Text {
     font-size: 14px;
     color: Theme.muted;
     wrap: word-wrap;
+}
+
+// Пояснение под названием: что это даёт
+export component Hint inherits Label {
+    height: 17px;
+    font-size: 12px;
+    color: Theme.muted;
 }
 
 // Нажимаемое: мышь, Tab, пробел и Enter, экранный диктор
@@ -196,17 +207,22 @@ export component Switch inherits Rectangle {
 // Строка «подпись — переключатель»: нажимается целиком
 export component Option inherits Rectangle {
     in property <string> text;
+    in property <string> hint;
     in property <bool> on;
     callback toggled();
-    height: 48px;
+    height: root.hint == "" ? 48px : 56px;
     TouchArea {
         mouse-cursor: pointer;
         clicked => { root.toggled(); }
     }
     HorizontalLayout {
         alignment: space-between;
-        spacing: 16px;
-        Label { text: root.text; }
+        spacing: 12px;
+        VerticalLayout {
+            alignment: center;
+            Label { height: 20px; text: root.text; font-weight: root.hint == "" ? 400 : 600; }
+            if root.hint != "": Hint { text: root.hint; }
+        }
         VerticalLayout {
             alignment: center;
             Switch {
@@ -232,14 +248,14 @@ export component Bar inherits Rectangle {
     }
 }
 
-// Ползунок с подписью и значением; под дорожкой риска: сколько сейчас на самом деле
+// Ползунок: название, пояснение и значение
 export component Slider inherits Rectangle {
     in property <string> text;
+    in property <string> hint;
     in property <string> value-text;
     in property <int> value;
     in property <int> minimum;
     in property <int> maximum: 100;
-    in property <float> live: -1;
     in property <color> ink: Theme.ok;
     callback moved(int);
     private property <int> span: max(1, root.maximum - root.minimum);
@@ -251,9 +267,10 @@ export component Slider inherits Rectangle {
             root.moved(v);
         }
     }
-    height: 72px;
+    height: 76px;
     accessible-role: slider;
     accessible-label: root.text;
+    accessible-description: root.hint;
     accessible-value: root.value;
     accessible-value-minimum: root.minimum;
     accessible-value-maximum: root.maximum;
@@ -262,14 +279,15 @@ export component Slider inherits Rectangle {
     accessible-action-decrement => { root.set(root.value - 1); }
     Label {
         x: 0;
-        y: 12px;
+        y: 9px;
         height: 20px;
         text: root.text;
         font-weight: 600;
     }
+    Hint { x: 0; y: 29px; width: parent.width; text: root.hint; }
     Label {
         x: parent.width - self.width;
-        y: 12px;
+        y: 9px;
         height: 20px;
         text: root.value-text;
         font-size: 15px;
@@ -277,7 +295,7 @@ export component Slider inherits Rectangle {
         color: root.ink;
     }
     track := Rectangle {
-        y: 45px;
+        y: 57px;
         height: 4px;
         border-radius: 2px;
         background: Theme.track;
@@ -288,16 +306,9 @@ export component Slider inherits Rectangle {
             background: root.ink;
         }
     }
-    if root.live >= root.minimum && root.live <= root.maximum: Rectangle {
-        x: root.at(root.live) - 1px;
-        y: 53px;
-        width: 2px;
-        height: 7px;
-        background: Theme.muted;
-    }
     Rectangle {
         x: root.at(root.value) - 9px;
-        y: 38px;
+        y: 50px;
         width: 18px;
         height: 18px;
         border-radius: 9px;
@@ -330,9 +341,9 @@ export component Slider inherits Rectangle {
     }
     t := TouchArea {
         x: -9px;
-        y: 32px;
+        y: 46px;
         width: parent.width + 18px;
-        height: 32px;
+        height: 28px;
         mouse-cursor: pointer;
         function follow() {
             root.set(clamp(round(root.minimum + (self.mouse-x - 9px) / track.width * root.span), root.minimum, root.maximum));
@@ -376,36 +387,28 @@ export component Segments inherits Rectangle {
     }
 }
 
+// Показание: число красится, а полоска растёт по мере загрузки
 export component Metric inherits Rectangle {
     in property <string> name;
     in property <string> value;
+    in property <string> limit;
+    in property <float> share;
+    in property <color> ink;
     in property <bool> divider;
-    in property <bool> small;
     horizontal-stretch: 1;
     preferred-width: 0;
+    accessible-role: text;
+    accessible-label: root.name + ": " + root.value + ", " + root.limit;
     if root.divider: Rectangle {
         x: 0;
         width: 1px;
-        height: root.height - (root.small ? 28px : 40px);
+        height: root.height - 32px;
         background: Theme.line;
     }
-    VerticalLayout {
-        padding-left: root.small ? 14px : 20px;
-        padding-top: root.small ? 10px : 15px;
-        alignment: start;
-        Label {
-            height: root.small ? 16px : 18px;
-            text: root.name;
-            font-size: root.small ? 12px : 13px;
-            color: Theme.muted;
-        }
-        Label {
-            height: root.small ? 28px : 38px;
-            text: root.value;
-            font-size: root.small ? 19px : 28px;
-            font-weight: 600;
-        }
-    }
+    Label { x: 20px; y: 13px; height: 18px; text: root.name; font-size: 13px; color: Theme.muted; }
+    Label { x: parent.width - self.width - 16px; y: 13px; height: 18px; text: root.limit; font-size: 12px; color: Theme.muted; }
+    Label { x: 20px; y: 32px; height: 36px; text: root.value; font-size: 28px; font-weight: 600; color: root.ink; }
+    Bar { x: 20px; y: 76px; width: parent.width - 36px; height: 4px; share: root.share; ink: root.ink; }
 }
 
 export component PresetIcon inherits Path {
@@ -422,6 +425,19 @@ export component PresetIcon inherits Path {
     commands: root.kind == 0 ? "M12 3v18M4.2 7.5l15.6 9M19.8 7.5l-15.6 9M12 6l-2-2M12 6l2-2M12 18l-2 2M12 18l2 2"
         : root.kind == 1 ? "M4 18a9 9 0 1 1 16 0M12 14l4-5"
         : "M13 3L5 14h6l-1 7 8-11h-6z";
+}
+
+export component Gear inherits Path {
+    in property <color> ink: Theme.muted;
+    width: 16px;
+    height: 16px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke: root.ink;
+    stroke-width: 1.4px;
+    stroke-line-cap: round;
+    stroke-line-join: round;
+    commands: "M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0z M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z";
 }
 
 export component Cross inherits Path {

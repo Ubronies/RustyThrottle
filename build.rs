@@ -21,7 +21,7 @@ fn main() {
     dir.write(std::fs::File::create(out.join("app.ico")).unwrap())
         .unwrap();
 
-    // значок в шапке (16 точек) и на странице «Программа» (64) при масштабе 100, 125, 150 и 200 %
+    // значок в шапке (16 точек) и в настройках (64) при масштабе 100, 125, 150 и 200 %
     for size in [16, 20, 24, 32, 64, 80, 96, 128] {
         std::fs::write(out.join(format!("icon-{size}.rgba")), render(&svg, size)).unwrap();
     }

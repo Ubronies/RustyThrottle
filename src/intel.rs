@@ -121,7 +121,7 @@ impl Intel {
         let note = match (locked, temp) {
             (true, true) => "BIOS закрыл лимиты мощности, температура и частота работают.",
             (true, false) => "Лимиты мощности и температуры закрыты, частота работает.",
-            (false, false) => "Потолок температуры закрыт, мощность и частота работают.",
+            (false, false) => "Предел температуры закрыт, мощность и частота работают.",
             (false, true) => "",
         };
         let info = Info {
@@ -291,7 +291,7 @@ impl Hardware for Intel {
         }
         if let (Some(t), true) = (l.temp, self.info.temp) {
             if let Err(e) = self.write_temp(t) {
-                errors.push(format!("Потолок температуры не изменился: {e}"));
+                errors.push(format!("Предел температуры не изменился: {e}"));
             }
         }
         self.freq_held = self.write_ratios(l.freq_mhz);
