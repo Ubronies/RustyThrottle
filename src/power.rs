@@ -1,173 +1,235 @@
-//! Ограничение максимальной частоты через схему электропитания Windows
-//! (PROCFREQMAX) — фоллбэк для CPU, где запись множителей недоступна
-//! (Alder Lake-N и др.: 0x1AD нет физически, 0x774 закрыт подписанным модулем).
-//! Работает без драйвера: powrprof.dll, значения AC и DC, применяется сразу
-//! (PowerSetActiveScheme). 0 = без ограничения.
+//! Схема электропитания Windows: потолок частоты, буст и «скорость или экономия» (EPP).
+//! Это работает и без драйвера, одинаково для Intel и AMD.
+//!
+//! Прежние значения каждой тронутой схемы записываются на диск до первой правки. Даже если Windows
+//! упадёт с синим экраном, следующий запуск знает, что вернуть.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::ptr::null_mut;
 
 use windows_sys::core::GUID;
-use windows_sys::Win32::System::Power::{
-    PowerGetActiveScheme, PowerReadACValueIndex, PowerReadDCValueIndex, PowerSetActiveScheme,
-    PowerWriteACValueIndex, PowerWriteDCValueIndex,
-};
+use windows_sys::Win32::Foundation::LocalFree;
+use windows_sys::Win32::System::Power::*;
 
-const SUB_PROCESSOR: &str = "54533251-82be-4824-96c1-47b60b740d00";
-const PROCFREQMAX: &str = "75b0ae3f-bce0-45a7-8c89-c9611c25e100";
+const SUB_PROCESSOR: u128 = 0x54533251_82be_4824_96c1_47b60b740d00;
+/// Потолок частоты, МГц; 0 — любая. Второй — для производительных ядер гибридных Intel.
+const FREQ_MAX: [u128; 2] = [
+    0x75b0ae3f_bce0_45a7_8c89_c9611c25e100,
+    0x75b0ae3f_bce0_45a7_8c89_c9611c25e101,
+];
+/// 0 — скорость, 100 — экономия.
+const EPP: [u128; 2] = [
+    0x36687f9e_e3a5_4dbf_b1dc_15eb381c6863,
+    0x36687f9e_e3a5_4dbf_b1dc_15eb381c6864,
+];
+/// 0 — без буста.
+const BOOST: u128 = 0xbe337238_0d82_4146_a960_4f3749d470c7;
 
-const PERFBOOSTMODE: &str = "be337238-0d82-4146-a960-4f3749d470c7";
-
-// Явный выбор режима всегда активирует схему. Watchdog проверяет реальные AC/DC.
-static POLICY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-static EXITING: AtomicBool = AtomicBool::new(false);
-static USED: AtomicBool = AtomicBool::new(false);
-static AMD_BOOST_OFF: AtomicBool = AtomicBool::new(false);
-// Исходные значения AC/DC, сохраняются при ПЕРВОЙ записи каждого ключа:
-// restore при выходе возвращает именно их, а не константы (сток Windows
-// часто PerfBoostMode = 2 «Aggressive», раньше писали 1 «Enabled»).
-static ORIG_FREQ: std::sync::Mutex<Option<(u32, u32)>> = std::sync::Mutex::new(None);
-static ORIG_BOOST: std::sync::Mutex<Option<(u32, u32)>> = std::sync::Mutex::new(None);
-
-/// После завершения клиентской сессии служба продолжает обслуживать входы.
-pub fn reset_session() {
-    reset_on_exit();
-    USED.store(false, Ordering::Relaxed);
-    EXITING.store(false, Ordering::Relaxed);
-    force_next();
+/// Что держать в схеме; None — вернуть, как было до нас.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct Wanted {
+    pub freq_mhz: Option<u32>,
+    pub no_boost: bool,
+    pub epp: Option<u8>,
 }
 
-pub fn reset_on_exit() {
-    let _guard = POLICY_LOCK.lock().unwrap();
-    EXITING.store(true, Ordering::Relaxed);
-    if USED.load(Ordering::Relaxed) {
-        let freq = ORIG_FREQ.lock().unwrap().take();
-        let boost = ORIG_BOOST.lock().unwrap().take();
-        if freq.is_some() || boost.is_some() {
-            let _ = restore_policy(freq, boost);
-        }
+/// Схема → настройка → (от сети, от батареи) до первой нашей правки.
+type Saved = BTreeMap<String, BTreeMap<String, (u32, u32)>>;
+
+/// Доступ к схемам; в тестах вместо Windows подставляется карта в памяти.
+trait Store {
+    fn active(&self) -> Result<u128, String>;
+    fn read(&self, scheme: u128, key: u128) -> Option<(u32, u32)>;
+    fn write(&mut self, scheme: u128, key: u128, v: (u32, u32)) -> Result<(), String>;
+    /// Windows перечитывает значения, только когда схему включают заново.
+    fn activate(&mut self, scheme: u128) -> Result<(), String>;
+}
+
+pub struct PowerPlan(Plan<Windows>);
+
+struct Plan<S> {
+    store: S,
+    saved: Saved,
+    file: PathBuf,
+}
+
+impl PowerPlan {
+    pub fn open() -> Self {
+        Self(Plan::open(
+            Windows,
+            crate::setup::data_dir().join("power-plan.json"),
+        ))
+    }
+    pub fn apply(&mut self, w: &Wanted) -> Result<(), String> {
+        self.0.apply(w)
+    }
+    pub fn restore(&mut self) -> Result<(), String> {
+        self.0.restore()
     }
 }
 
-static FORCE: AtomicBool = AtomicBool::new(true);
+impl<S: Store> Plan<S> {
+    fn open(store: S, file: PathBuf) -> Self {
+        let saved = std::fs::read(&file)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        Self { store, saved, file }
+    }
 
-pub fn force_next() {
-    FORCE.store(true, Ordering::Relaxed);
+    /// Проверяет и правит только то, что отличается: звать можно каждые пару секунд.
+    fn apply(&mut self, w: &Wanted) -> Result<(), String> {
+        let scheme = self.store.active()?;
+        let mut changed = false;
+        let freq = w.freq_mhz.unwrap_or(0);
+        let values = [
+            (FREQ_MAX[0], w.freq_mhz.map(|_| freq)),
+            (FREQ_MAX[1], w.freq_mhz.map(|_| freq)),
+            (BOOST, w.no_boost.then_some(0)),
+            (EPP[0], w.epp.map(u32::from)),
+            (EPP[1], w.epp.map(u32::from)),
+        ];
+        for (key, want) in values {
+            // нет такой настройки в этой Windows — пропускаем
+            let Some(now) = self.store.read(scheme, key) else {
+                continue;
+            };
+            let was = self
+                .saved
+                .get(&hex(scheme))
+                .and_then(|m| m.get(&hex(key)))
+                .copied();
+            let target = match (want, was) {
+                (Some(v), _) => (v, v),
+                (None, Some(was)) => was,
+                (None, None) => continue,
+            };
+            if now == target {
+                continue;
+            }
+            if was.is_none() {
+                self.saved
+                    .entry(hex(scheme))
+                    .or_default()
+                    .insert(hex(key), now);
+                self.save()?;
+            }
+            self.store.write(scheme, key, target)?;
+            changed = true;
+        }
+        if changed {
+            self.store.activate(scheme)?;
+        }
+        Ok(())
+    }
+
+    /// Вернуть всё, что было до нас, во всех тронутых схемах.
+    fn restore(&mut self) -> Result<(), String> {
+        let mut result = Ok(());
+        for (scheme, keys) in &self.saved {
+            for (key, was) in keys {
+                let (Some(s), Some(k)) = (unhex(scheme), unhex(key)) else {
+                    continue;
+                };
+                // схему успели удалить — возвращать некуда
+                if self.store.read(s, k).is_none() {
+                    continue;
+                }
+                if let Err(e) = self.store.write(s, k, *was) {
+                    result = Err(e);
+                }
+            }
+        }
+        if self.saved.is_empty() || result.is_err() {
+            return result;
+        }
+        let active = self.store.active()?;
+        self.store.activate(active)?;
+        self.saved.clear();
+        let _ = std::fs::remove_file(&self.file);
+        Ok(())
+    }
+
+    fn save(&self) -> Result<(), String> {
+        let text = serde_json::to_vec_pretty(&self.saved).map_err(|e| e.to_string())?;
+        crate::win::write_atomic(&self.file, &text)
+    }
 }
 
-/// GUID из канонической строки (раскладка байтов — как windows-core GUID).
-fn guid(s: &str) -> Result<GUID, String> {
-    let v = u128::from_str_radix(&s.replace('-', ""), 16).map_err(|e| format!("GUID {s}: {e}"))?;
-    Ok(GUID {
-        data1: (v >> 96) as u32,
-        data2: ((v >> 80) & 0xffff) as u16,
-        data3: ((v >> 64) & 0xffff) as u16,
-        data4: (v as u64).to_be_bytes(),
-    })
+fn hex(v: u128) -> String {
+    format!("{v:032x}")
+}
+fn unhex(s: &str) -> Option<u128> {
+    u128::from_str_radix(s, 16).ok()
 }
 
-fn check(name: &str, code: u32) -> Result<(), String> {
+struct Windows;
+
+fn check(what: &str, code: u32) -> Result<(), String> {
     if code == 0 {
         Ok(())
     } else {
-        Err(format!("{name}: ошибка {code}"))
+        Err(format!(
+            "Схема питания Windows не изменилась: {what}, ошибка {code}"
+        ))
     }
 }
 
-pub fn set_max_mhz(mhz: u32) -> Result<(), String> {
-    apply_policy(mhz, None)
-}
-
-/// None оставляет политику буста Windows как есть (управление через Intel MSR).
-pub fn apply_policy(mhz: u32, boost: Option<bool>) -> Result<(), String> {
-    let _guard = POLICY_LOCK.lock().unwrap();
-    if EXITING.load(Ordering::Relaxed) {
-        // Честный отказ вместо «Ok»: watchdog не логирует фиктивное «применено»
-        return Err("программа завершается".into());
+impl Store for Windows {
+    fn active(&self) -> Result<u128, String> {
+        let mut p: *mut GUID = null_mut();
+        // SAFETY: GUID выделяет powrprof, освобождаем LocalFree
+        unsafe {
+            check("чтение схемы", PowerGetActiveScheme(null_mut(), &mut p))?;
+            let g = *p;
+            LocalFree(p.cast());
+            Ok(u128::from(g.data1) << 96
+                | u128::from(g.data2) << 80
+                | u128::from(g.data3) << 64
+                | u128::from(u64::from_be_bytes(g.data4)))
+        }
     }
-    write_policy(mhz, boost)
-}
 
-fn write_policy(mhz: u32, boost: Option<bool>) -> Result<(), String> {
-    let subgroup = guid(SUB_PROCESSOR)?;
-    let freq = guid(PROCFREQMAX)?;
-    let mode = guid(PERFBOOSTMODE)?;
-    let mut scheme = std::ptr::null_mut();
-    unsafe {
-        let root = std::ptr::null_mut();
-        check(
-            "PowerGetActiveScheme",
-            PowerGetActiveScheme(root, &mut scheme),
-        )?;
-        let force = FORCE.swap(false, Ordering::Relaxed);
-        let result = (|| {
-            let mut changed = false;
-            for (key, value, orig_slot) in [
-                (&freq, Some(mhz), &ORIG_FREQ),
-                (&mode, boost.map(u32::from), &ORIG_BOOST),
-            ] {
-                let Some(value) = value else { continue };
-                let (mut ac, mut dc) = (0, 0);
-                let read_ok = PowerReadACValueIndex(root, scheme, &subgroup, key, &mut ac) == 0
-                    && PowerReadDCValueIndex(root, scheme, &subgroup, key, &mut dc) == 0;
-                // первый раз видим этот ключ — запоминаем исходные AC/DC
-                if read_ok && orig_slot.lock().unwrap().is_none() {
-                    *orig_slot.lock().unwrap() = Some((ac, dc));
-                }
-                if !force && read_ok && ac == value && dc == value {
-                    continue;
-                }
-                check(
-                    "AC",
-                    PowerWriteACValueIndex(root, scheme, &subgroup, key, value),
-                )?;
-                check(
-                    "DC",
-                    PowerWriteDCValueIndex(root, scheme, &subgroup, key, value),
-                )?;
-                changed = true;
-            }
-            if changed {
-                check("PowerSetActiveScheme", PowerSetActiveScheme(root, scheme))?;
-            }
-            Ok(())
-        })();
-        windows_sys::Win32::Foundation::LocalFree(scheme.cast());
-        if result.is_err() {
-            force_next();
-        } else {
-            USED.store(true, Ordering::Relaxed);
-            AMD_BOOST_OFF.store(boost == Some(false), Ordering::Relaxed);
+    fn read(&self, scheme: u128, key: u128) -> Option<(u32, u32)> {
+        let (s, sub, k) = (
+            GUID::from_u128(scheme),
+            GUID::from_u128(SUB_PROCESSOR),
+            GUID::from_u128(key),
+        );
+        let (mut ac, mut dc) = (0, 0);
+        // SAFETY: указатели на локальные значения
+        unsafe {
+            (PowerReadACValueIndex(null_mut(), &s, &sub, &k, &mut ac) == 0
+                && PowerReadDCValueIndex(null_mut(), &s, &sub, &k, &mut dc) == 0)
+                .then_some((ac, dc))
         }
-        result
     }
-}
 
-/// Вернуть исходные AC/DC значения (могли различаться между AC и DC —
-/// write_policy писал одно и то же, restore восстанавливает по отдельности).
-fn restore_policy(freq: Option<(u32, u32)>, boost: Option<(u32, u32)>) -> Result<(), String> {
-    let subgroup = guid(SUB_PROCESSOR)?;
-    let freq_guid = guid(PROCFREQMAX)?;
-    let mode = guid(PERFBOOSTMODE)?;
-    unsafe {
-        let root = std::ptr::null_mut();
-        let mut scheme = std::ptr::null_mut();
-        check("PowerGetActiveScheme", PowerGetActiveScheme(root, &mut scheme))?;
-        let mut r = Ok(());
-        if let Some((ac, dc)) = freq {
-            r = check("AC", PowerWriteACValueIndex(root, scheme, &subgroup, &freq_guid, ac))
-                .and_then(|_| check("DC", PowerWriteDCValueIndex(root, scheme, &subgroup, &freq_guid, dc)));
+    fn write(&mut self, scheme: u128, key: u128, (ac, dc): (u32, u32)) -> Result<(), String> {
+        let (s, sub, k) = (
+            GUID::from_u128(scheme),
+            GUID::from_u128(SUB_PROCESSOR),
+            GUID::from_u128(key),
+        );
+        // SAFETY: указатели на локальные значения
+        unsafe {
+            check(
+                "от сети",
+                PowerWriteACValueIndex(null_mut(), &s, &sub, &k, ac),
+            )?;
+            check(
+                "от батареи",
+                PowerWriteDCValueIndex(null_mut(), &s, &sub, &k, dc),
+            )
         }
-        if r.is_ok() {
-            if let Some((ac, dc)) = boost {
-                r = check("AC", PowerWriteACValueIndex(root, scheme, &subgroup, &mode, ac))
-                    .and_then(|_| check("DC", PowerWriteDCValueIndex(root, scheme, &subgroup, &mode, dc)));
-            }
-        }
-        if r.is_ok() {
-            r = check("PowerSetActiveScheme", PowerSetActiveScheme(root, scheme));
-        }
-        windows_sys::Win32::Foundation::LocalFree(scheme.cast());
-        r
+    }
+
+    fn activate(&mut self, scheme: u128) -> Result<(), String> {
+        // SAFETY: указатель на локальное значение
+        check("включение", unsafe {
+            PowerSetActiveScheme(null_mut(), &GUID::from_u128(scheme))
+        })
     }
 }
 
@@ -175,9 +237,116 @@ fn restore_policy(freq: Option<(u32, u32)>, boost: Option<(u32, u32)>) -> Result
 mod tests {
     use super::*;
 
+    #[derive(Default)]
+    struct Fake {
+        active: u128,
+        values: BTreeMap<(u128, u128), (u32, u32)>,
+        writes: usize,
+        activations: usize,
+    }
+    impl Store for Fake {
+        fn active(&self) -> Result<u128, String> {
+            Ok(self.active)
+        }
+        fn read(&self, s: u128, k: u128) -> Option<(u32, u32)> {
+            self.values.get(&(s, k)).copied()
+        }
+        fn write(&mut self, s: u128, k: u128, v: (u32, u32)) -> Result<(), String> {
+            self.writes += 1;
+            self.values.insert((s, k), v);
+            Ok(())
+        }
+        fn activate(&mut self, _: u128) -> Result<(), String> {
+            self.activations += 1;
+            Ok(())
+        }
+    }
+
+    fn plan(name: &str) -> Plan<Fake> {
+        let file =
+            std::env::temp_dir().join(format!("rt-power-{name}-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let mut f = Fake {
+            active: 1,
+            ..Default::default()
+        };
+        for s in [1, 2] {
+            f.values.insert((s, FREQ_MAX[0]), (0, 0));
+            f.values.insert((s, BOOST), (2, 1));
+            f.values.insert((s, EPP[0]), (33, 50));
+        }
+        Plan::open(f, file)
+    }
+
     #[test]
-    fn guids_are_valid() {
-        assert!(guid(SUB_PROCESSOR).is_ok());
-        assert!(guid(PROCFREQMAX).is_ok());
+    fn writes_once_and_restores_every_scheme() {
+        let mut p = plan("restore");
+        let w = Wanted {
+            freq_mhz: Some(3000),
+            no_boost: true,
+            epp: Some(80),
+        };
+        p.apply(&w).unwrap();
+        assert_eq!(p.store.values[&(1, FREQ_MAX[0])], (3000, 3000));
+        let n = p.store.writes;
+        p.apply(&w).unwrap();
+        assert_eq!(
+            (p.store.writes, p.store.activations),
+            (n, 1),
+            "без изменений не пишем"
+        );
+        p.store.active = 2;
+        p.apply(&w).unwrap();
+        p.restore().unwrap();
+        for s in [1, 2] {
+            assert_eq!(p.store.values[&(s, FREQ_MAX[0])], (0, 0));
+            assert_eq!(p.store.values[&(s, BOOST)], (2, 1));
+            assert_eq!(p.store.values[&(s, EPP[0])], (33, 50));
+        }
+        assert!(!p.file.exists());
+    }
+
+    #[test]
+    fn originals_survive_a_crash() {
+        let mut p = plan("crash");
+        p.apply(&Wanted {
+            freq_mhz: Some(2000),
+            ..Default::default()
+        })
+        .unwrap();
+        // «синий экран»: программа поднялась заново, в схеме стоит наша правка
+        let mut q = Plan::open(std::mem::take(&mut p.store), p.file.clone());
+        q.apply(&Wanted {
+            freq_mhz: Some(2500),
+            ..Default::default()
+        })
+        .unwrap();
+        q.restore().unwrap();
+        assert_eq!(q.store.values[&(1, FREQ_MAX[0])], (0, 0));
+    }
+
+    #[test]
+    fn dropping_one_wish_returns_only_it() {
+        let mut p = plan("drop");
+        p.apply(&Wanted {
+            freq_mhz: Some(2000),
+            no_boost: true,
+            epp: None,
+        })
+        .unwrap();
+        p.apply(&Wanted {
+            freq_mhz: Some(2000),
+            no_boost: false,
+            epp: None,
+        })
+        .unwrap();
+        assert_eq!(p.store.values[&(1, BOOST)], (2, 1));
+        assert_eq!(p.store.values[&(1, FREQ_MAX[0])], (2000, 2000));
+        p.restore().unwrap();
+    }
+
+    #[test]
+    fn active_scheme_is_readable() {
+        assert_ne!(Windows.active().unwrap(), 0);
     }
 }

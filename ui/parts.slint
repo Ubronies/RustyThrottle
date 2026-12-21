@@ -1,0 +1,481 @@
+// Цвета, размеры и кирпичики окна. Все числа — из выбранного макета «по линейке»:
+// поля 24, промежутки 12, строки 72 и 48, кнопки 44.
+
+export global Theme {
+    out property <color> bg: #121417;
+    out property <color> card: #1A1D23;
+    out property <color> line: #2A2F3A;
+    out property <color> hover: #232833;
+    out property <color> fg: #F8FAFC;
+    out property <color> mid: #D5DDE8;
+    out property <color> muted: #8D9AAC;
+    out property <color> track: #39414E;
+    out property <color> blue: #38BDF8;
+    out property <color> ok: #34D399;
+    out property <color> warn: #FBBF24;
+    out property <color> bad: #F87171;
+    out property <string> font: "Segoe UI";
+
+    // цвет профиля и его тёмная подложка
+    public pure function accent(i: int) -> color {
+        i == 1 ? #34D399 : i == 2 ? #FBBF24 : i == 3 ? #F87171 : #38BDF8
+    }
+    public pure function shade(i: int) -> color {
+        i == 1 ? #15403A : i == 2 ? #443815 : i == 3 ? #47201F : #1E3A5F
+    }
+}
+
+// Страница окна: поля и шаг сетки
+export component PageLayout inherits VerticalLayout {
+    padding: 24px;
+    padding-top: 16px;
+    padding-bottom: 20px;
+    spacing: 12px;
+}
+
+export component Label inherits Text {
+    font-family: Theme.font;
+    font-size: 14px;
+    color: Theme.fg;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+export component Note inherits Text {
+    font-family: Theme.font;
+    font-size: 14px;
+    color: Theme.muted;
+    wrap: word-wrap;
+}
+
+// Нажимаемое: мышь, Tab, пробел и Enter, экранный диктор
+export component Press inherits Rectangle {
+    in property <string> label;
+    in property <bool> enabled: true;
+    in property <length> ring: root.border-radius + 3px;
+    out property <bool> hovered: t.has-hover && root.enabled;
+    out property <bool> down: t.pressed;
+    callback clicked();
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    t := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+    f := FocusScope {
+        enabled: root.enabled;
+        focus-on-click: false;
+        key-pressed(e) => {
+            if e.text == " " || e.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+    if f.has-focus: Rectangle {
+        x: -3px;
+        y: -3px;
+        width: root.width + 6px;
+        height: root.height + 6px;
+        border-radius: root.ring;
+        border-width: 2px;
+        border-color: Theme.fg;
+    }
+    @children
+}
+
+export component Button inherits Press {
+    in property <string> text;
+    in property <bool> primary;
+    in property <bool> bold: true;
+    in property <color> fill: Theme.ok;
+    label: root.text;
+    height: 44px;
+    border-radius: 10px;
+    border-width: 1px;
+    border-color: root.primary && root.enabled ? root.fill : Theme.line;
+    background: !root.enabled ? Theme.card
+        : root.primary ? (root.down ? root.fill.darker(0.15) : root.hovered ? root.fill.brighter(0.08) : root.fill)
+        : root.down ? Theme.line : root.hovered ? Theme.hover : Theme.card;
+    Label {
+        width: 100%;
+        text: root.text;
+        horizontal-alignment: center;
+        font-weight: root.bold ? 600 : 400;
+        color: !root.enabled ? Theme.muted : root.primary ? Theme.bg : root.bold ? Theme.fg : Theme.mid;
+    }
+}
+
+export component Link inherits Press {
+    in property <string> text;
+    in property <color> ink: Theme.blue;
+    in property <bool> underline: true;
+    label: root.text;
+    ring: 4px;
+    width: name.preferred-width;
+    height: 22px;
+    name := Label {
+        text: root.text;
+        color: root.hovered ? root.ink.brighter(0.25) : root.ink;
+    }
+    if root.underline: Rectangle {
+        y: root.height - 1px;
+        height: 1px;
+        background: name.color;
+    }
+}
+
+export component Card inherits Rectangle {
+    background: Theme.card;
+    border-width: 1px;
+    border-color: Theme.line;
+    border-radius: 12px;
+}
+
+export component Line inherits Rectangle {
+    height: 1px;
+    vertical-stretch: 0;
+    background: Theme.line;
+}
+
+export component Switch inherits Rectangle {
+    in property <string> label;
+    in property <bool> on;
+    callback toggled();
+    width: 40px;
+    height: 22px;
+    border-radius: 11px;
+    border-width: 2px;
+    border-color: root.on ? Theme.blue : Theme.muted;
+    background: root.on ? Theme.blue : transparent;
+    accessible-role: switch;
+    accessible-label: root.label;
+    accessible-checkable: true;
+    accessible-checked: root.on;
+    accessible-action-default => { root.toggled(); }
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.toggled(); }
+    }
+    Rectangle {
+        x: root.on ? 23px : 5px;
+        y: 5px;
+        width: 12px;
+        height: 12px;
+        border-radius: 6px;
+        background: root.on ? Theme.bg : Theme.muted;
+        animate x { duration: 120ms; easing: ease-out; }
+    }
+    f := FocusScope {
+        focus-on-click: false;
+        key-pressed(e) => {
+            if e.text == " " || e.text == Key.Return {
+                root.toggled();
+                return accept;
+            }
+            reject
+        }
+    }
+    if f.has-focus: Rectangle {
+        x: -4px;
+        y: -4px;
+        width: root.width + 8px;
+        height: root.height + 8px;
+        border-radius: 15px;
+        border-width: 2px;
+        border-color: Theme.fg;
+    }
+}
+
+// Строка «подпись — переключатель»: нажимается целиком
+export component Option inherits Rectangle {
+    in property <string> text;
+    in property <bool> on;
+    callback toggled();
+    height: 48px;
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.toggled(); }
+    }
+    HorizontalLayout {
+        alignment: space-between;
+        spacing: 16px;
+        Label { text: root.text; }
+        VerticalLayout {
+            alignment: center;
+            Switch {
+                label: root.text;
+                on: root.on;
+                toggled => { root.toggled(); }
+            }
+        }
+    }
+}
+
+export component Bar inherits Rectangle {
+    in property <float> share;
+    in property <color> ink: Theme.ok;
+    height: 6px;
+    border-radius: 3px;
+    background: Theme.track;
+    Rectangle {
+        x: 0;
+        width: parent.width * clamp(root.share, 0, 1);
+        border-radius: 3px;
+        background: root.ink;
+    }
+}
+
+// Ползунок с подписью и значением; под дорожкой риска: сколько сейчас на самом деле
+export component Slider inherits Rectangle {
+    in property <string> text;
+    in property <string> value-text;
+    in property <int> value;
+    in property <int> minimum;
+    in property <int> maximum: 100;
+    in property <float> live: -1;
+    in property <color> ink: Theme.ok;
+    callback moved(int);
+    private property <int> span: max(1, root.maximum - root.minimum);
+    pure function at(v: float) -> length {
+        track.width * clamp((v - root.minimum) / root.span, 0, 1)
+    }
+    function set(v: int) {
+        if v != root.value && v >= root.minimum && v <= root.maximum {
+            root.moved(v);
+        }
+    }
+    height: 72px;
+    accessible-role: slider;
+    accessible-label: root.text;
+    accessible-value: root.value;
+    accessible-value-minimum: root.minimum;
+    accessible-value-maximum: root.maximum;
+    accessible-value-step: 1;
+    accessible-action-increment => { root.set(root.value + 1); }
+    accessible-action-decrement => { root.set(root.value - 1); }
+    Label {
+        x: 0;
+        y: 12px;
+        height: 20px;
+        text: root.text;
+        font-weight: 600;
+    }
+    Label {
+        x: parent.width - self.width;
+        y: 12px;
+        height: 20px;
+        text: root.value-text;
+        font-size: 15px;
+        font-weight: 600;
+        color: root.ink;
+    }
+    track := Rectangle {
+        y: 45px;
+        height: 4px;
+        border-radius: 2px;
+        background: Theme.track;
+        Rectangle {
+            x: 0;
+            width: root.at(root.value);
+            border-radius: 2px;
+            background: root.ink;
+        }
+    }
+    if root.live >= root.minimum && root.live <= root.maximum: Rectangle {
+        x: root.at(root.live) - 1px;
+        y: 53px;
+        width: 2px;
+        height: 7px;
+        background: Theme.muted;
+    }
+    Rectangle {
+        x: root.at(root.value) - 9px;
+        y: 38px;
+        width: 18px;
+        height: 18px;
+        border-radius: 9px;
+        border-width: t.pressed ? 5px : 4px;
+        border-color: Theme.fg;
+        background: root.ink;
+        if f.has-focus: Rectangle {
+            x: -4px;
+            y: -4px;
+            width: 26px;
+            height: 26px;
+            border-radius: 13px;
+            border-width: 2px;
+            border-color: Theme.fg;
+        }
+    }
+    f := FocusScope {
+        focus-on-click: false;
+        key-pressed(e) => {
+            if e.text == Key.LeftArrow || e.text == Key.DownArrow {
+                root.set(root.value - 1);
+                return accept;
+            }
+            if e.text == Key.RightArrow || e.text == Key.UpArrow {
+                root.set(root.value + 1);
+                return accept;
+            }
+            reject
+        }
+    }
+    t := TouchArea {
+        x: -9px;
+        y: 32px;
+        width: parent.width + 18px;
+        height: 32px;
+        mouse-cursor: pointer;
+        function follow() {
+            root.set(clamp(round(root.minimum + (self.mouse-x - 9px) / track.width * root.span), root.minimum, root.maximum));
+        }
+        changed pressed => { if self.pressed { self.follow(); } }
+        moved => { if self.pressed { self.follow(); } }
+    }
+}
+
+// Выбор одного из нескольких слов
+export component Segments inherits Rectangle {
+    in property <[string]> options;
+    in property <int> current;
+    callback picked(int);
+    height: 36px;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: Theme.line;
+    background: Theme.bg;
+    HorizontalLayout {
+        padding: 3px;
+        spacing: 3px;
+        for text[i] in root.options: Press {
+            label: text;
+            accessible-checkable: true;
+            accessible-checked: i == root.current;
+            horizontal-stretch: 1;
+            preferred-width: 0;
+            border-radius: 6px;
+            background: i == root.current ? Theme.line : self.hovered ? Theme.hover : transparent;
+            clicked => { root.picked(i); }
+            Label {
+                width: 100%;
+                text: text;
+                horizontal-alignment: center;
+                font-size: 13px;
+                font-weight: i == root.current ? 600 : 400;
+                color: i == root.current ? Theme.fg : Theme.muted;
+            }
+        }
+    }
+}
+
+export component Metric inherits Rectangle {
+    in property <string> name;
+    in property <string> value;
+    in property <bool> divider;
+    in property <bool> small;
+    horizontal-stretch: 1;
+    preferred-width: 0;
+    if root.divider: Rectangle {
+        x: 0;
+        width: 1px;
+        height: root.height - (root.small ? 28px : 40px);
+        background: Theme.line;
+    }
+    VerticalLayout {
+        padding-left: root.small ? 14px : 20px;
+        padding-top: root.small ? 10px : 15px;
+        alignment: start;
+        Label {
+            height: root.small ? 16px : 18px;
+            text: root.name;
+            font-size: root.small ? 12px : 13px;
+            color: Theme.muted;
+        }
+        Label {
+            height: root.small ? 28px : 38px;
+            text: root.value;
+            font-size: root.small ? 19px : 28px;
+            font-weight: 600;
+        }
+    }
+}
+
+export component PresetIcon inherits Path {
+    in property <int> kind;
+    in property <color> ink;
+    width: 22px;
+    height: 22px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke: root.ink;
+    stroke-width: 1.8px;
+    stroke-line-cap: round;
+    stroke-line-join: round;
+    commands: root.kind == 0 ? "M12 3v18M4.2 7.5l15.6 9M19.8 7.5l-15.6 9M12 6l-2-2M12 6l2-2M12 18l-2 2M12 18l2 2"
+        : root.kind == 1 ? "M4 18a9 9 0 1 1 16 0M12 14l4-5"
+        : "M13 3L5 14h6l-1 7 8-11h-6z";
+}
+
+export component Cross inherits Path {
+    width: 10px;
+    height: 10px;
+    viewbox-width: 10;
+    viewbox-height: 10;
+    stroke: Theme.muted;
+    stroke-width: 1.5px;
+    commands: "M0 0L10 10M10 0L0 10";
+}
+
+export component Header inherits HorizontalLayout {
+    in property <string> title;
+    in property <string> sub;
+    in property <bool> back: true;
+    callback go-back();
+    height: 48px;
+    spacing: 14px;
+    if root.back: VerticalLayout {
+        alignment: center;
+        Press {
+            label: "Назад";
+            width: 36px;
+            height: 36px;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Theme.line;
+            background: self.hovered ? Theme.hover : Theme.card;
+            clicked => { root.go-back(); }
+            Path {
+                width: 11px;
+                height: 16px;
+                viewbox-width: 12;
+                viewbox-height: 18;
+                stroke: Theme.mid;
+                stroke-width: 2px;
+                commands: "M10 2L3 9l7 7";
+            }
+        }
+    }
+    VerticalLayout {
+        alignment: center;
+        horizontal-stretch: 1;
+        Label {
+            height: 26px;
+            text: root.title;
+            font-size: 20px;
+            font-weight: 600;
+        }
+        if root.sub != "": Label {
+            height: 20px;
+            text: root.sub;
+            font-size: 13px;
+            color: Theme.muted;
+        }
+    }
+    @children
+}

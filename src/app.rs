@@ -1,0 +1,1687 @@
+//! Программа целиком: принимает измерения и щелчки, решает, что держать, и показывает.
+//! Всё здесь работает в потоке окна; долгое (драйвер, сеть, планировщик) — в других потоках.
+
+use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel};
+
+use crate::config::{self, AppRule, Config, Loaded, Preset};
+use crate::engine::{self, Engine, Event, Sample, Watch};
+use crate::explain::{self, Limit};
+use crate::history::{self, History, Point};
+use crate::hw::{Info, Reason};
+use crate::icon::Look;
+use crate::rules::{self, Auto};
+use crate::shell::{self, Msg};
+use crate::start::Args;
+use crate::stress::{Outcome, Test};
+use crate::ui::{self, App as Ui, MainWindow, Page};
+use crate::updater::{self, Release};
+use crate::{popup, presets, setup, win};
+
+/// Высота окна из макета.
+const HEIGHT: f32 = 664.0;
+
+pub struct App {
+    window: MainWindow,
+    engine: Engine,
+    state: RefCell<State>,
+    /// Ползунок двигают: применяем и сохраняем, когда он остановится.
+    settle: Timer,
+    visible: Cell<bool>,
+}
+
+thread_local! {
+    static APP: RefCell<Option<std::rc::Rc<App>>> = const { RefCell::new(None) };
+}
+
+/// Позвать приложение из любого обратного вызова этого потока.
+pub fn with<T>(f: impl FnOnce(&App) -> T) -> Option<T> {
+    let app = APP.with(|a| a.borrow().clone())?;
+    Some(f(&app))
+}
+
+/// То же, когда ответ не нужен.
+fn act(f: impl FnOnce(&App)) {
+    with(f);
+}
+
+/// То же из другого потока.
+fn post(f: impl FnOnce(&App) + Send + 'static) {
+    let _ = slint::invoke_from_event_loop(move || {
+        with(f);
+    });
+}
+
+/// Всё, что программа знает; окно рисуется только отсюда.
+pub struct State {
+    pub cfg: Config,
+    /// Настройки не прочитались: не затираем их своими.
+    read_only: bool,
+    /// Профили придуманы без драйвера и только на время.
+    temporary: bool,
+    pub info: Info,
+    pub online: bool,
+    pub offline: String,
+    pub last: Sample,
+    pub history: History,
+    pub auto: Auto,
+    pub autostart: bool,
+    log: Option<PathBuf>,
+    pub test: Option<Test>,
+    voltage_test: bool,
+    pub before: Option<Outcome>,
+    pub after: Option<Outcome>,
+    pub test_note: String,
+    release: Option<Release>,
+    update: Update,
+    pub notice: Option<(String, bool)>,
+}
+
+#[derive(Clone, PartialEq, Default)]
+enum Update {
+    #[default]
+    Unknown,
+    Checking,
+    Latest,
+    Available,
+    Installing {
+        share: f32,
+        step: usize,
+    },
+    Failed(String),
+}
+
+impl State {
+    pub fn new(cfg: Config) -> Self {
+        Self {
+            cfg,
+            read_only: false,
+            temporary: false,
+            info: Info::default(),
+            online: false,
+            offline: String::new(),
+            last: Sample::default(),
+            history: History::default(),
+            auto: Auto::default(),
+            autostart: false,
+            log: None,
+            test: None,
+            voltage_test: false,
+            before: None,
+            after: None,
+            test_note: String::new(),
+            release: None,
+            update: Update::Unknown,
+            notice: None,
+        }
+    }
+
+    pub fn active(&self) -> Option<&Preset> {
+        self.cfg.presets.get(self.cfg.active?)
+    }
+
+    fn save(&mut self) {
+        if self.read_only || self.temporary {
+            return;
+        }
+        if let Err(e) = config::save(&config::path(), &self.cfg) {
+            win::log(&format!("настройки не сохранились: {e}"));
+            self.notice = Some((
+                "Настройки не сохранились: диск переполнен или закрыт для записи.".into(),
+                true,
+            ));
+        }
+    }
+}
+
+// --- Запуск и выход ---
+
+pub fn run(args: Args) {
+    let window = match popup::select_backend().and_then(|_| MainWindow::new()) {
+        Ok(w) => w,
+        Err(e) => {
+            win::log(&format!("окно не создалось: {e}"));
+            win::message(&format!("RustyThrottle не смог создать окно.\n\n{e}"), 0x10);
+            return;
+        }
+    };
+    if args.after_update {
+        updater::tell_ready();
+        crate::start::part_with(args.old_pid);
+    }
+    let Some(_only) = crate::start::claim(&args) else {
+        return;
+    };
+    win::log(&format!("запуск {}", env!("CARGO_PKG_VERSION")));
+    setup::sweep();
+
+    let mut state = State::new(Config::default());
+    match config::load(&config::path()) {
+        Loaded::Fresh => {}
+        Loaded::Ok(c) => state.cfg = c,
+        Loaded::Broken => {
+            state.notice = Some((
+                "Файл настроек был испорчен. Профили созданы заново, прежний файл лежит рядом."
+                    .into(),
+                true,
+            ))
+        }
+        Loaded::Unreadable(e) => {
+            state.read_only = true;
+            state.notice = Some((
+                format!("Настройки не прочитались, изменения не сохранятся: {e}"),
+                true,
+            ));
+        }
+    }
+    if args.moved {
+        state.notice = Some((
+            "Программа переехала в Program Files, профили на месте, старые копии удалены.".into(),
+            false,
+        ));
+    }
+    if engine::voltage::crashed() {
+        win::log("Windows упала при сниженном напряжении, возвращаю заводское");
+        state
+            .cfg
+            .presets
+            .iter_mut()
+            .for_each(|p| p.voltage_mv = None);
+        state.save();
+        engine::voltage::settled();
+        state.notice = Some((
+            "Windows упала при сниженном напряжении, поэтому программа вернула заводское.".into(),
+            true,
+        ));
+    }
+
+    let engine = Engine::start(|e| post(move |a| a.on_event(e)));
+    engine.send(engine::Cmd::Keep(state.cfg.keep));
+    let app = std::rc::Rc::new(App {
+        window,
+        engine: engine.clone(),
+        state: RefCell::new(state),
+        settle: Timer::default(),
+        visible: Cell::new(false),
+    });
+    APP.with(|a| *a.borrow_mut() = Some(app.clone()));
+    app.connect();
+    app.apply();
+    shell::start(
+        |m| post(move |a| a.on_shell(m)),
+        move || {
+            // Windows выключается: следующая загрузка должна начаться с заводских значений
+            if !engine.stop(true, Duration::from_secs(3)) {
+                let _ = engine::restore_power_plan();
+            }
+            engine::voltage::settled();
+        },
+    );
+    shell::set_hotkeys(app.state.borrow().cfg.rules.hotkeys);
+    app.refresh_tray();
+    if !args.minimized {
+        app.show();
+    }
+
+    let beat = Timer::default();
+    beat.start(TimerMode::Repeated, Duration::from_secs(3), shell::beat);
+    let daily = Timer::default();
+    daily.start(TimerMode::Repeated, Duration::from_secs(24 * 3600), || {
+        with(|a| a.check_update(false));
+    });
+    app.check_update(false);
+    std::thread::spawn(move || {
+        if args.moved {
+            crate::start::part_with(args.old_pid);
+            setup::remove_old();
+        }
+        setup::refresh_registration();
+        let on = setup::autostart::enabled();
+        post(move |a| {
+            a.state.borrow_mut().autostart = on;
+            a.redraw();
+        });
+    });
+    if let Err(e) = slint::run_event_loop_until_quit() {
+        win::log(&format!("цикл окна закончился ошибкой: {e}"));
+    }
+    app.quit(true);
+    // выход идёт в своём потоке: он и завершит процесс
+    std::thread::sleep(Duration::from_secs(30));
+}
+
+/// Завершить процесс немедленно. Обычный выход ждал бы поток, застрявший в драйвере, — именно так
+/// старые версии оставались висеть в диспетчере задач.
+fn end_process() -> ! {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+    // SAFETY: свой процесс, все данные уже на диске
+    unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+    std::process::abort()
+}
+
+impl App {
+    /// Выйти. `restore` — вернуть заводские лимиты (нет — когда нас сменяет новая версия).
+    fn quit(&self, restore: bool) {
+        static LEAVING: AtomicBool = AtomicBool::new(false);
+        if LEAVING.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.flush();
+        popup::close();
+        let _ = self.window.hide();
+        let engine = self.engine.clone();
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(9));
+            win::log("выход затянулся, завершаю принудительно");
+            end_process();
+        });
+        std::thread::spawn(move || {
+            shell::leave();
+            if !engine.stop(restore, Duration::from_secs(6)) {
+                win::log("драйвер не отпустил рабочий поток");
+                if restore {
+                    let _ = engine::restore_power_plan();
+                }
+            }
+            win::log("выход");
+            end_process();
+        });
+    }
+
+    fn on_shell(&self, m: Msg) {
+        match m {
+            Msg::Popup => popup::toggle(self),
+            Msg::Open => self.show(),
+            Msg::Hotkey(i) => {
+                if self.choose(i) {
+                    let s = self.state.borrow();
+                    if let Some(p) = s.active() {
+                        shell::notify(&p.name, &presets::subtitle(p, &s.info));
+                    }
+                }
+            }
+            Msg::Exit { restore } => self.quit(restore),
+            Msg::HotkeysBusy => self.say(
+                "Ctrl+Alt+1, 2 или 3 уже занято другой программой: часть сочетаний не сработает.",
+                true,
+            ),
+        }
+    }
+
+    // --- Окно ---
+
+    pub fn show(&self) {
+        popup::close();
+        let (_, work, scale) = popup::anchor();
+        // заголовок окна занимает ещё около 40 точек
+        let room = (work.bottom - work.top) as f32 / scale - 40.0;
+        self.window
+            .global::<Ui>()
+            .set_height(HEIGHT.min(room.max(320.0)));
+        let first = !self.visible.replace(true);
+        self.redraw();
+        if let Err(e) = self.window.show() {
+            win::log(&format!("окно не показалось: {e}"));
+        }
+        self.window.window().set_minimized(false);
+        popup::to_front(self.window.window());
+        if first {
+            self.watch();
+        }
+    }
+
+    fn hide(&self) {
+        self.flush();
+        let _ = self.window.hide();
+        self.visible.set(false);
+        self.open(Page::Main);
+    }
+
+    /// Сказать рабочему потоку, насколько подробно измерять.
+    pub fn watch(&self) {
+        let g = self.window.global::<Ui>();
+        let cores = self.visible.get() && g.get_page() == Page::Cores && g.get_tab() == 0;
+        let w = match (cores, self.visible.get() || popup::is_open()) {
+            (true, _) => Watch::Cores,
+            (_, true) => Watch::Window,
+            _ => Watch::Hidden,
+        };
+        self.engine.send(engine::Cmd::Watch(w));
+    }
+
+    fn say(&self, text: &str, bad: bool) {
+        self.state.borrow_mut().notice = Some((text.into(), bad));
+        self.redraw();
+    }
+
+    /// Перерисовать всё, что сейчас на экране.
+    pub fn redraw(&self) {
+        let s = self.state.borrow();
+        if self.visible.get() && !self.window.window().is_minimized() {
+            fill(&self.window.global::<Ui>(), &s);
+        }
+        popup::fill_with(|g| fill(g, &s));
+    }
+
+    fn open(&self, page: Page) {
+        self.flush();
+        let g = self.window.global::<Ui>();
+        match page {
+            Page::Profile => {
+                let s = self.state.borrow();
+                if let Some(p) = s.active() {
+                    g.set_draft(draft(p, &s.info));
+                }
+            }
+            Page::Rules => self.show_rules(),
+            Page::Apps => {
+                let rows = rules::windowed_apps()
+                    .into_iter()
+                    .map(|(exe, title)| ui::AppRow {
+                        title: title.into(),
+                        exe: exe.into(),
+                    });
+                g.set_apps(ModelRc::new(VecModel::from_iter(rows)));
+            }
+            _ => {}
+        }
+        g.set_page(page);
+        self.window.invoke_scroll_top();
+        self.redraw();
+        self.watch();
+    }
+
+    fn show_rules(&self) {
+        let rows = rule_rows(&self.state.borrow(), rules::on_battery().is_some());
+        let rows = rows.into_iter().map(|(_, r)| r);
+        self.window
+            .global::<Ui>()
+            .set_rules(ModelRc::new(VecModel::from_iter(rows)));
+    }
+
+    fn connect(&self) {
+        let g = self.window.global::<Ui>();
+        g.set_version(env!("CARGO_PKG_VERSION").into());
+        connect_common(&g);
+        g.on_open(|p| act(|a| a.open(p)));
+        g.on_edit(|field, v| {
+            with(|a| {
+                a.change(|p, i| edit(p, i, &field, v));
+            });
+        });
+        g.on_voltage_edit(|v| {
+            with(|a| a.change(|p, _| p.voltage_mv = (v > 0).then_some(-(v as i16))));
+        });
+        g.on_draft_edit(|field, v| act(|a| a.edit_draft(&field, v)));
+        g.on_draft_reset(|| {
+            with(|a| {
+                let s = a.state.borrow();
+                let fresh = presets::defaults(&s.info);
+                if let Some(p) = s.cfg.active.and_then(|i| fresh.get(i)) {
+                    a.window.global::<Ui>().set_draft(draft(p, &s.info));
+                }
+            });
+        });
+        g.on_draft_save(|| act(App::save_draft));
+        g.on_toggle(|what| act(|a| a.toggle(&what)));
+        g.on_rule_link(|row, link| act(|a| a.edit_rule(row, |s, kind| turn(s, kind, link))));
+        g.on_rule_toggle(|row| act(|a| a.edit_rule(row, toggle_rule)));
+        g.on_rule_remove(|row| {
+            with(|a| {
+                a.edit_rule(row, |s, kind| {
+                    if let RuleKind::App(i) = kind {
+                        s.cfg.rules.apps.remove(i);
+                    }
+                })
+            });
+        });
+        g.on_app_pick(|exe| {
+            with(|a| {
+                {
+                    let mut s = a.state.borrow_mut();
+                    let title = rules::title(&exe);
+                    let rule = AppRule {
+                        exe: exe.into(),
+                        title,
+                        preset: 2,
+                        on: true,
+                    };
+                    if !s.cfg.rules.apps.iter().any(|r| r.exe == rule.exe) {
+                        s.cfg.rules.apps.push(rule);
+                        s.save();
+                    }
+                }
+                a.open(Page::Rules);
+            });
+        });
+        g.on_run_test(|voltage| act(|a| a.start_test(voltage)));
+        g.on_stop_test(|| {
+            with(|a| {
+                let mut s = a.state.borrow_mut();
+                (s.test, s.test_note) = (None, "Проверка остановлена.".into());
+                drop(s);
+                a.redraw();
+            });
+        });
+        g.on_check_update(|| act(|a| a.check_update(true)));
+        g.on_run_update(|| act(App::install_update));
+        g.on_visit(|what| {
+            let to = match what.as_str() {
+                "logs" => setup::data_dir().display().to_string(),
+                "releases" => format!("{}/releases", updater::PAGE),
+                _ => updater::PAGE.into(),
+            };
+            win::open(&to);
+        });
+        g.on_close_notice(|| {
+            with(|a| {
+                a.state.borrow_mut().notice = None;
+                a.redraw();
+            });
+        });
+        self.window.window().on_close_requested(|| {
+            with(|a| {
+                if a.state.borrow().cfg.close_to_tray {
+                    a.hide();
+                } else {
+                    a.quit(true);
+                }
+            });
+            slint::CloseRequestResponse::KeepWindowShown
+        });
+    }
+
+    // --- Профили ---
+
+    /// Отдать действующий профиль рабочему потоку.
+    fn apply(&self) {
+        let p = self.state.borrow().active().cloned();
+        self.engine.send(engine::Cmd::Apply(p));
+    }
+
+    /// Включить профиль руками. false — он уже включён.
+    pub fn choose(&self, i: usize) -> bool {
+        self.flush();
+        {
+            let mut s = self.state.borrow_mut();
+            if i >= s.cfg.presets.len() || s.cfg.active == Some(i) {
+                return false;
+            }
+            s.cfg.active = Some(i);
+            s.auto.chosen_by_hand(i);
+            s.save();
+        }
+        self.after_switch();
+        true
+    }
+
+    fn after_switch(&self) {
+        self.apply();
+        self.refresh_tray();
+        self.redraw();
+    }
+
+    /// Поправить действующий профиль; применится, когда ползунок остановится.
+    fn change(&self, f: impl FnOnce(&mut Preset, &Info)) {
+        {
+            let mut s = self.state.borrow_mut();
+            let (Some(i), info) = (s.cfg.active, s.info.clone()) else {
+                return;
+            };
+            let Some(p) = s.cfg.presets.get_mut(i) else {
+                return;
+            };
+            f(p, &info);
+        }
+        self.settle
+            .start(TimerMode::SingleShot, Duration::from_millis(250), || {
+                with(|a| {
+                    a.apply();
+                    a.state.borrow_mut().save();
+                });
+            });
+        self.redraw();
+    }
+
+    /// Не ждать таймера: страница закрывается или программа выходит.
+    fn flush(&self) {
+        if self.settle.running() {
+            self.settle.stop();
+            self.apply();
+            self.state.borrow_mut().save();
+        }
+    }
+
+    fn edit_draft(&self, field: &str, v: i32) {
+        let g = self.window.global::<Ui>();
+        let s = self.state.borrow();
+        let Some(mut p) = s.active().cloned() else {
+            return;
+        };
+        read_draft(&mut p, &g.get_draft(), &s.info);
+        match field {
+            "accent" => p.accent = v as u8,
+            "hold" => p.hold_temp = v != 0,
+            "epp" => p.epp = epp_from(v, p.epp),
+            _ => edit(&mut p, &s.info, field, v),
+        }
+        let name = g.get_draft().name;
+        g.set_draft(ui::Draft {
+            name,
+            ..draft(&p, &s.info)
+        });
+    }
+
+    fn save_draft(&self) {
+        let d = self.window.global::<Ui>().get_draft();
+        {
+            let mut s = self.state.borrow_mut();
+            let info = s.info.clone();
+            let Some(p) = s.cfg.active.and_then(|i| s.cfg.presets.get_mut(i)) else {
+                return;
+            };
+            read_draft(p, &d, &info);
+            presets::fit(p, &info);
+            s.save();
+        }
+        self.after_switch();
+        self.open(Page::Main);
+    }
+
+    fn toggle(&self, what: &str) {
+        let mut s = self.state.borrow_mut();
+        let c = &mut s.cfg;
+        match what {
+            "close-to-tray" => c.close_to_tray = !c.close_to_tray,
+            "digits" => c.tray_digits = !c.tray_digits,
+            "keep" => {
+                c.keep = !c.keep;
+                self.engine.send(engine::Cmd::Keep(c.keep));
+            }
+            "autostart" => {
+                s.autostart = !s.autostart;
+                let on = s.autostart;
+                std::thread::spawn(move || {
+                    let r = setup::autostart::set(on);
+                    let now = setup::autostart::enabled();
+                    post(move |a| {
+                        a.state.borrow_mut().autostart = now;
+                        match r {
+                            Err(e) => a.say(&format!("Автозапуск не переключился: {e}"), true),
+                            Ok(()) => a.redraw(),
+                        }
+                    });
+                });
+            }
+            "logging" => {
+                s.log = match s.log.take() {
+                    Some(_) => None,
+                    None => Some(
+                        setup::data_dir().join(format!("Измерения {}.csv", &win::now_text()[..10])),
+                    ),
+                }
+            }
+            _ => return,
+        }
+        s.save();
+        drop(s);
+        self.refresh_tray();
+        self.redraw();
+    }
+
+    // --- Автоматика ---
+
+    fn edit_rule(&self, row: i32, f: impl FnOnce(&mut State, RuleKind)) {
+        {
+            let mut s = self.state.borrow_mut();
+            let rows = rule_rows(&s, rules::on_battery().is_some());
+            let Some((kind, _)) = rows.into_iter().nth(row as usize) else {
+                return;
+            };
+            f(&mut s, kind);
+            s.save();
+            shell::set_hotkeys(s.cfg.rules.hotkeys);
+        }
+        self.show_rules();
+    }
+
+    fn follow_rules(&self) {
+        let mut s = self.state.borrow_mut();
+        let s = &mut *s;
+        if s.cfg.presets.is_empty() {
+            return;
+        }
+        let r = &s.cfg.rules;
+        let running = if r.apps.iter().any(|a| a.on) {
+            rules::running()
+        } else {
+            Vec::new()
+        };
+        let now = rules::Now {
+            at: Instant::now(),
+            temp: s.last.temp,
+            on_battery: rules::on_battery(),
+            running: &running,
+        };
+        if s.auto.should_warn(r, &now) {
+            let t = s.last.temp.unwrap_or(0.0);
+            shell::notify(
+                "Процессор горячий",
+                &format!("{t:.0} °C. Проверьте вентилятор или включите профиль потише."),
+            );
+        }
+        let Some(i) = s.auto.step(r, s.cfg.active, &now) else {
+            return;
+        };
+        win::log(&format!(
+            "правило включило профиль «{}»",
+            s.cfg.presets[i].name
+        ));
+        s.cfg.active = Some(i);
+        s.save();
+        self.engine.send(engine::Cmd::Apply(s.active().cloned()));
+    }
+
+    // --- Измерения ---
+
+    fn on_event(&self, e: Event) {
+        match e {
+            Event::Ready { info, online } => {
+                let mut s = self.state.borrow_mut();
+                (s.info, s.online) = (info, online);
+                if online {
+                    s.offline.clear();
+                    if s.temporary {
+                        (s.temporary, s.cfg.presets, s.cfg.active) = (false, Vec::new(), None);
+                    }
+                    let info = s.info.clone();
+                    if s.cfg.fit(&info) {
+                        s.save();
+                    }
+                    drop(s);
+                    self.apply();
+                }
+            }
+            Event::Offline(why) => {
+                let mut s = self.state.borrow_mut();
+                (s.online, s.offline) = (false, why);
+                if s.cfg.presets.is_empty() {
+                    s.cfg.presets = presets::defaults(&s.info);
+                    s.temporary = true;
+                }
+            }
+            Event::Errors(list) => {
+                self.state.borrow_mut().notice =
+                    (!list.is_empty()).then(|| (list.join(". "), true));
+            }
+            Event::Sample(x) => self.on_sample(x),
+        }
+        self.refresh_tray();
+        self.redraw();
+    }
+
+    fn on_sample(&self, x: Sample) {
+        let point = Point {
+            at: Instant::now(),
+            temp: x.temp,
+            watts: x.watts,
+            mhz: x.mhz,
+            reason: x.reason,
+        };
+        let mut spoiled = false;
+        {
+            let mut s = self.state.borrow_mut();
+            s.history.push(point);
+            if let Some(path) = s.log.clone() {
+                let name = s.active().map_or("", |p| &p.name);
+                let line = history::csv_line(
+                    &win::now_text(),
+                    &point,
+                    x.load,
+                    name,
+                    explain::name(x.reason),
+                );
+                if let Err(e) = append(&path, &line) {
+                    s.log = None;
+                    s.notice = Some((format!("Журнал измерений остановлен: {e}"), true));
+                }
+            }
+            if let Some(done) = s
+                .test
+                .as_mut()
+                .and_then(|t| t.sample(x.temp, x.watts, x.mhz))
+            {
+                spoiled = s.finish_test(done);
+            }
+            s.last = x;
+        }
+        if spoiled {
+            self.change(|p, _| p.voltage_mv = None);
+        }
+        self.follow_rules();
+    }
+
+    fn start_test(&self, voltage: bool) {
+        self.flush();
+        let mut s = self.state.borrow_mut();
+        let name = s.active().map_or("Без профиля".into(), |p| p.name.clone());
+        let length = Duration::from_secs(if voltage { 600 } else { 60 });
+        s.test = Some(Test::start(name, length));
+        s.voltage_test = voltage;
+        s.test_note.clear();
+        drop(s);
+        self.redraw();
+    }
+
+    pub fn refresh_tray(&self) {
+        let s = self.state.borrow();
+        let hot = s.last.reason == Reason::Temp;
+        let look = match (s.cfg.tray_digits, s.last.temp) {
+            (true, Some(t)) => Look::Digits {
+                temp: t.round() as u32,
+                hot,
+                light_taskbar: win::light_taskbar(),
+            },
+            _ => {
+                let accent = s.active().map(|p| p.accent).filter(|_| s.online);
+                Look::Chip {
+                    accent,
+                    level: (s.last.load / 20.0).round() as u8,
+                    hot,
+                }
+            }
+        };
+        let name = s.active().map_or("профиль не выбран", |p| &p.name);
+        let tip = format!(
+            "RustyThrottle, {name}\n{}\n{}",
+            numbers(&s.last),
+            status(&s).0
+        );
+        shell::set_icon(look, tip);
+    }
+
+    // --- Обновление ---
+
+    fn check_update(&self, by_hand: bool) {
+        if matches!(
+            self.state.borrow().update,
+            Update::Checking | Update::Installing { .. }
+        ) {
+            return;
+        }
+        self.state.borrow_mut().update = Update::Checking;
+        self.redraw();
+        std::thread::spawn(move || {
+            let mut r = updater::latest();
+            // сразу после входа в Windows сети ещё нет
+            for _ in 0..4 {
+                if by_hand || r.is_ok() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_secs(60));
+                r = updater::latest();
+            }
+            post(move |a| a.on_release(r, by_hand));
+        });
+    }
+
+    fn on_release(&self, r: Result<Option<Release>, String>, by_hand: bool) {
+        {
+            let mut s = self.state.borrow_mut();
+            s.update = match r {
+                Ok(Some(r)) if updater::is_newer(&r.version, env!("CARGO_PKG_VERSION")) => {
+                    if s.cfg.told_version != r.version {
+                        shell::notify(
+                            &format!("Вышла версия {}", r.version),
+                            "Откройте RustyThrottle, чтобы обновить.",
+                        );
+                        s.cfg.told_version = r.version.clone();
+                        s.save();
+                    }
+                    s.release = Some(r);
+                    Update::Available
+                }
+                Ok(_) => Update::Latest,
+                Err(e) if by_hand => Update::Failed(e),
+                Err(e) => {
+                    win::log(&format!("обновления не проверились: {e}"));
+                    Update::Unknown
+                }
+            };
+        }
+        self.redraw();
+    }
+
+    fn install_update(&self) {
+        let Some(release) = self.state.borrow().release.clone() else {
+            return;
+        };
+        self.state.borrow_mut().update = Update::Installing {
+            share: 0.0,
+            step: 0,
+        };
+        self.open(Page::Update);
+        let visible = self.visible.get();
+        std::thread::spawn(move || {
+            let tell = |share: f32, step| {
+                post(move |a| {
+                    a.state.borrow_mut().update = Update::Installing { share, step };
+                    a.redraw();
+                });
+            };
+            let percent = Cell::new(0);
+            let progress = |share: f32| {
+                let p = (share * 100.0) as u32;
+                if percent.replace(p) != p {
+                    tell(share, 0);
+                }
+            };
+            let r = updater::install(&release, progress, || tell(1.0, 1)).and_then(|_| {
+                tell(1.0, 2);
+                updater::launch_new(!visible)
+            });
+            post(move |a| match r {
+                // новая версия уже открыла окно и ждёт, когда мы выйдем; лимиты остаются как есть
+                Ok(()) => a.quit(false),
+                Err(e) => {
+                    win::log(&format!("обновление не удалось: {e}"));
+                    a.state.borrow_mut().update = Update::Failed(e);
+                    a.redraw();
+                }
+            });
+        });
+    }
+}
+
+/// Общие для окна и всплывающего окна действия.
+pub fn connect_common(g: &Ui) {
+    g.on_pick(|i| {
+        with(|a| a.choose(i as usize));
+    });
+    g.on_show_main(|| act(App::show));
+    g.on_quit(|| act(|a| a.quit(true)));
+}
+
+fn append(path: &std::path::Path, line: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(path)?;
+    if f.metadata()?.len() == 0 {
+        f.write_all(history::CSV_HEAD.as_bytes())?;
+    }
+    f.write_all(line.as_bytes())
+}
+
+impl State {
+    /// Записать итог проверки. true — процессор ошибался, напряжение нужно вернуть.
+    fn finish_test(&mut self, r: Outcome) -> bool {
+        self.test = None;
+        if r.errors > 0 {
+            let lowered = self.active().is_some_and(|p| p.voltage_mv.is_some());
+            self.test_note = if lowered {
+                "Процессор ошибся в расчётах: напряжение слишком низкое. Вернул заводское.".into()
+            } else {
+                "Процессор ошибся в расчётах, хотя напряжение заводское. Проверьте охлаждение и память.".into()
+            };
+            return lowered;
+        }
+        if self.voltage_test {
+            self.test_note = "10 минут без ошибок: такое напряжение процессору подходит.".into();
+            return false;
+        }
+        self.test_note.clear();
+        self.before = self.after.take();
+        self.after = Some(r);
+        false
+    }
+}
+
+// --- Правка профиля ---
+
+/// Поле профиля из ползунка. Пик не бывает ниже долгой мощности, поэтому они тянут друг друга.
+fn edit(p: &mut Preset, i: &Info, field: &str, v: i32) {
+    let v = v.max(0) as u32;
+    match field {
+        "pl1" => (p.pl1, p.pl2) = (v, p.pl2.max(v)),
+        "pl2" => (p.pl1, p.pl2) = (p.pl1.min(v), v),
+        "temp" => p.max_temp_c = v as u8,
+        "freq" => p.freq_mhz = (v < freq_max(i)).then_some(v * 100),
+        _ => {}
+    }
+}
+
+/// Правый край ползунка частоты, сотни МГц: на шаг правее наибольшей — «любая».
+fn freq_max(i: &Info) -> u32 {
+    i.max_mhz.max(i.base_mhz).max(1000) / 100
+}
+
+fn draft(p: &Preset, i: &Info) -> ui::Draft {
+    ui::Draft {
+        name: p.name.as_str().into(),
+        accent: p.accent.into(),
+        pl1: p.pl1 as i32,
+        pl2: p.pl2 as i32,
+        temp: p.max_temp_c.into(),
+        hold: p.hold_temp,
+        freq: p
+            .freq_mhz
+            .map_or(freq_max(i), |f| (f / 100).min(freq_max(i))) as i32,
+        epp: epp_index(p.epp),
+    }
+}
+
+fn read_draft(p: &mut Preset, d: &ui::Draft, i: &Info) {
+    p.name = d.name.to_string();
+    p.accent = d.accent as u8;
+    (p.pl1, p.pl2) = (d.pl1 as u32, d.pl2 as u32);
+    p.max_temp_c = d.temp as u8;
+    p.hold_temp = d.hold;
+    // точное значение вроде 4060 МГц не округляем, если ползунок не трогали
+    if draft(p, i).freq != d.freq {
+        edit(p, i, "freq", d.freq);
+    }
+    p.epp = epp_from(d.epp, p.epp);
+}
+
+/// «Как в Windows», «Экономия», «Поровну», «Скорость».
+fn epp_index(e: Option<u8>) -> i32 {
+    match e {
+        None => 0,
+        Some(65..) => 1,
+        Some(30..) => 2,
+        Some(_) => 3,
+    }
+}
+
+fn epp_from(index: i32, now: Option<u8>) -> Option<u8> {
+    if epp_index(now) == index {
+        return now;
+    }
+    [None, Some(80), Some(50), Some(10)]
+        .get(index as usize)
+        .copied()
+        .flatten()
+}
+
+// --- Правила словами ---
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum RuleKind {
+    Power,
+    App(usize),
+    Hot,
+    Warn,
+    Hotkeys,
+}
+
+/// Предложения страницы «Автоматика». Подчёркнутые слова — значения, которые меняет щелчок.
+fn rule_rows(s: &State, battery: bool) -> Vec<(RuleKind, ui::RuleRow)> {
+    let r = &s.cfg.rules;
+    let name = |i: usize| {
+        s.cfg
+            .presets
+            .get(i)
+            .map_or("профиль", |p| p.name.as_str())
+            .to_string()
+    };
+    let row = |pieces: Vec<(String, i32)>, on, removable| ui::RuleRow {
+        pieces: ModelRc::new(VecModel::from_iter(pieces.into_iter().map(
+            |(text, link)| ui::Piece {
+                text: text.into(),
+                link,
+            },
+        ))),
+        on,
+        removable,
+    };
+    let t = |s: &str| (s.to_string(), -1);
+    let mut v = Vec::new();
+    if battery {
+        let p = vec![
+            t("От батареи включать "),
+            (name(r.on_battery), 0),
+            t(", от сети "),
+            (name(r.on_ac), 1),
+        ];
+        v.push((RuleKind::Power, row(p, r.power, false)));
+    }
+    for (i, a) in r.apps.iter().enumerate() {
+        let title: String = a.title.chars().take(24).collect();
+        let p = vec![
+            t(&format!("Пока работает {title}, включать ")),
+            (name(a.preset), 0),
+        ];
+        v.push((RuleKind::App(i), row(p, a.on, true)));
+    }
+    let hot = vec![
+        t("Горячее "),
+        (format!("{}°", r.hot_temp), 0),
+        t(" дольше "),
+        (format!("{} секунд", r.hot_secs), 1),
+        t(": включить "),
+        (name(r.hot_preset), 2),
+    ];
+    v.push((RuleKind::Hot, row(hot, r.hot, false)));
+    let warn = vec![
+        t("Предупредить, когда горячее "),
+        (format!("{}°", r.warn_temp), 0),
+    ];
+    v.push((RuleKind::Warn, row(warn, r.warn, false)));
+    v.push((
+        RuleKind::Hotkeys,
+        row(
+            vec![t("Менять профиль клавишами Ctrl+Alt+1, 2 и 3")],
+            r.hotkeys,
+            false,
+        ),
+    ));
+    v
+}
+
+fn toggle_rule(s: &mut State, kind: RuleKind) {
+    let r = &mut s.cfg.rules;
+    let on = match kind {
+        RuleKind::Power => &mut r.power,
+        RuleKind::App(i) => &mut r.apps[i].on,
+        RuleKind::Hot => &mut r.hot,
+        RuleKind::Warn => &mut r.warn,
+        RuleKind::Hotkeys => &mut r.hotkeys,
+    };
+    *on = !*on;
+}
+
+/// Щелчок по подчёркнутому слову: следующее значение по кругу.
+fn turn(s: &mut State, kind: RuleKind, link: i32) {
+    fn next<T: PartialOrd + Copy>(v: &mut T, list: &[T]) {
+        *v = list.iter().copied().find(|x| *x > *v).unwrap_or(list[0]);
+    }
+    let top = if s.info.temp_max > 0 {
+        s.info.temp_max
+    } else {
+        100
+    };
+    let temps: Vec<u8> = (70..=top).step_by(5).collect();
+    let r = &mut s.cfg.rules;
+    let preset = |p: &mut usize| *p = (*p + 1) % 3;
+    match (kind, link) {
+        (RuleKind::Power, 0) => preset(&mut r.on_battery),
+        (RuleKind::Power, _) => preset(&mut r.on_ac),
+        (RuleKind::App(i), _) => preset(&mut r.apps[i].preset),
+        (RuleKind::Hot, 0) => next(&mut r.hot_temp, &temps),
+        (RuleKind::Hot, 1) => next(&mut r.hot_secs, &[10, 30, 60, 120]),
+        (RuleKind::Hot, _) => preset(&mut r.hot_preset),
+        (RuleKind::Warn, _) => next(&mut r.warn_temp, &temps),
+        (RuleKind::Hotkeys, _) => {}
+    }
+}
+
+// --- Рисование ---
+
+/// Плашка наверху: слова и цвет (0 спокойно, 1 работает лимит, 2 нагрев, 3 беда, 4 ничего не выбрано).
+fn status(s: &State) -> (String, i32) {
+    if !s.online {
+        return if s.offline.is_empty() {
+            ("Определяю процессор".into(), 4)
+        } else {
+            ("Драйвер не отвечает".into(), 3)
+        };
+    }
+    if s.active().is_none() {
+        return ("Профиль не выбран".into(), 4);
+    }
+    let kind = match s.last.reason {
+        Reason::Nothing => 0,
+        Reason::Long | Reason::Peak | Reason::Freq => 1,
+        Reason::Temp | Reason::Board => 2,
+    };
+    (explain::short(s.last.reason, &s.last.limit), kind)
+}
+
+fn numbers(x: &Sample) -> String {
+    let mut v = Vec::new();
+    v.extend(x.temp.map(|t| format!("{t:.0} °C")));
+    v.extend(x.watts.map(|w| format!("{w:.0} Вт")));
+    if x.mhz > 0 {
+        v.push(format!("{} ГГц", presets::ghz(x.mhz)));
+    }
+    v.join(", ")
+}
+
+/// Обновить строки на месте: пересозданные теряют нажатие и выделение.
+fn sync<T: Clone + PartialEq + 'static>(
+    now: ModelRc<T>,
+    rows: Vec<T>,
+    set: impl FnOnce(ModelRc<T>),
+) {
+    match now.as_any().downcast_ref::<VecModel<T>>() {
+        Some(m) if m.row_count() == rows.len() => {
+            for (i, r) in rows.into_iter().enumerate() {
+                if m.row_data(i).as_ref() != Some(&r) {
+                    m.set_row_data(i, r);
+                }
+            }
+        }
+        _ => set(ModelRc::new(VecModel::from(rows))),
+    }
+}
+
+pub fn fill(g: &Ui, s: &State) {
+    let (x, i) = (&s.last, &s.info);
+    let dash = || "—".to_string();
+    g.set_temp(x.temp.map_or_else(dash, |t| format!("{t:.0} °C")).into());
+    g.set_watts(x.watts.map_or_else(dash, |w| format!("{w:.0} Вт")).into());
+    g.set_mhz(
+        if x.mhz > 0 {
+            format!("{} ГГц", presets::ghz(x.mhz))
+        } else {
+            dash()
+        }
+        .into(),
+    );
+    g.set_temp_now(x.temp.unwrap_or(-1.0));
+    g.set_watts_now(x.watts.unwrap_or(-1.0));
+    g.set_freq_now(x.mhz as f32 / 100.0);
+    let (text, kind) = status(s);
+    g.set_status(text.into());
+    g.set_status_kind(kind);
+    g.set_cpu(
+        if i.tdp > 0 {
+            format!("{}, {} Вт", i.cpu, i.tdp)
+        } else {
+            i.cpu.clone()
+        }
+        .into(),
+    );
+
+    let cards = s.cfg.presets.iter().map(|p| ui::PresetCard {
+        name: p.name.as_str().into(),
+        sub: presets::subtitle(p, i).into(),
+        accent: p.accent.into(),
+    });
+    sync(g.get_presets(), cards.collect(), |m| g.set_presets(m));
+    g.set_active(
+        s.cfg
+            .active
+            .filter(|a| *a < s.cfg.presets.len())
+            .map_or(-1, |a| a as i32),
+    );
+    if let Some(p) = s.active() {
+        g.set_accent(p.accent.into());
+        g.set_live(draft(p, i));
+        g.set_voltage(p.voltage_mv.map_or(0, |v| -i32::from(v)));
+    }
+
+    g.set_has_watts(i.watts);
+    g.set_has_temp(i.temp);
+    g.set_has_voltage(i.voltage);
+    g.set_has_core_temps(i.core_temps);
+    g.set_pl_min(i.pl_min as i32);
+    g.set_pl_max(i.pl_max as i32);
+    g.set_temp_min(i.temp_min.into());
+    g.set_temp_max(i.temp_max.into());
+    g.set_freq_min((presets::freq_min(i) / 100) as i32);
+    g.set_freq_max(freq_max(i) as i32);
+    let note = match (s.online, s.offline.as_str()) {
+        (true, _) => i.note.clone(),
+        (false, "") => String::new(),
+        (false, why) => {
+            format!("{why}. Пока работают только частота и режим, повторяю попытку сама.")
+        }
+    };
+    g.set_note(note.into());
+
+    g.set_autostart(s.autostart);
+    g.set_close_to_tray(s.cfg.close_to_tray);
+    g.set_keep(s.cfg.keep);
+    g.set_digits(s.cfg.tray_digits);
+    g.set_logging(s.log.is_some());
+    let (notice, bad) = s.notice.clone().unwrap_or_default();
+    g.set_notice(notice.into());
+    g.set_notice_bad(bad);
+
+    match g.get_page() {
+        Page::Cores => fill_cores(g, s),
+        Page::Voltage => fill_test(g, s),
+        Page::Update | Page::Program | Page::Main => fill_update(g, s),
+        _ => {}
+    }
+}
+
+fn fill_cores(g: &Ui, s: &State) {
+    match g.get_tab() {
+        0 => {
+            let rows = s.last.cores.iter().map(|c| ui::CoreRow {
+                share: c.load / 100.0,
+                load: format!("{:.0} %", c.load).into(),
+                mhz: format!("{} ГГц", presets::ghz(c.mhz)).into(),
+                sleep: format!("{:.0} %", c.sleep).into(),
+                temp: c.temp.map_or("—".into(), |t| format!("{t}°")).into(),
+            });
+            let rows: Vec<_> = rows.collect();
+            // между открытием страницы и первым измерением таблица не должна пропадать
+            if !rows.is_empty() {
+                sync(g.get_cores(), rows, |m| g.set_cores(m));
+            }
+            let mut reasons = vec![Reason::Long, Reason::Peak, Reason::Temp, Reason::Freq];
+            if !s.info.amd {
+                reasons.push(Reason::Board);
+            }
+            reasons.push(Reason::Nothing);
+            let rows = reasons.into_iter().map(|r| {
+                let share = s.history.share(r);
+                ui::ReasonRow {
+                    name: explain::name(r).into(),
+                    share,
+                    text: format!("{:.0} %", share * 100.0).into(),
+                }
+            });
+            sync(g.get_reasons(), rows.collect(), |m| g.set_reasons(m));
+            g.set_reason(explain::full(s.last.reason, &s.last.limit).into());
+        }
+        1 => {
+            sync(g.get_charts(), charts(s), |m| g.set_charts(m));
+        }
+        _ => fill_test(g, s),
+    }
+}
+
+fn charts(s: &State) -> Vec<ui::ChartRow> {
+    let now = Instant::now();
+    // верх шкалы — предел процессора, а если измеренное выше, то круглое число над ним
+    let above = |limit: f32, top: Option<f32>, step: f32| {
+        limit.max((top.unwrap_or(0.0) / step).ceil() * step)
+    };
+    let (h, i, x) = (&s.history, &s.info, &s.last);
+    let temp_top = above(i.temp_max.max(90).into(), h.top(now, |p| p.temp), 5.0);
+    let watt_top = above(
+        s.active().map_or(30.0, |p| p.pl2 as f32),
+        h.top(now, |p| p.watts),
+        5.0,
+    );
+    let ghz_top = above(1.0, h.top(now, |p| Some(p.mhz as f32 / 1000.0)), 1.0);
+    vec![
+        ui::ChartRow {
+            name: "Температура".into(),
+            now: x
+                .temp
+                .map_or(String::new(), |t| format!("{t:.0} °C"))
+                .into(),
+            top: format!("{temp_top:.0}°").into(),
+            bottom: "20°".into(),
+            line: h.line(now, (20.0, temp_top), |p| p.temp).into(),
+        },
+        ui::ChartRow {
+            name: "Мощность".into(),
+            now: x
+                .watts
+                .map_or(String::new(), |w| format!("{w:.0} Вт"))
+                .into(),
+            top: format!("{watt_top:.0} Вт").into(),
+            bottom: "0".into(),
+            line: h.line(now, (0.0, watt_top), |p| p.watts).into(),
+        },
+        ui::ChartRow {
+            name: "Частота".into(),
+            now: format!("{} ГГц", presets::ghz(x.mhz)).into(),
+            top: format!("{ghz_top:.0} ГГц").into(),
+            bottom: "0".into(),
+            line: h
+                .line(now, (0.0, ghz_top), |p| Some(p.mhz as f32 / 1000.0))
+                .into(),
+        },
+    ]
+}
+
+fn fill_test(g: &Ui, s: &State) {
+    let (b, a) = (s.before.as_ref(), s.after.as_ref());
+    let cell =
+        |o: Option<&Outcome>, f: &dyn Fn(&Outcome) -> String| o.map_or("—".to_string(), f).into();
+    let speed = |o: &Outcome| format!("{:.0}", o.speed * 10.0);
+    let faster = |o: &Outcome| match b {
+        Some(b) if b.speed > 0.0 => {
+            let d = (o.speed / b.speed - 1.0) * 100.0;
+            format!(
+                "{} ({}{:.0} %)",
+                speed(o),
+                if d < 0.0 { "−" } else { "+" },
+                d.abs()
+            )
+        }
+        _ => speed(o),
+    };
+    let row = |name: &str, f: &dyn Fn(&Outcome) -> String| ui::TestRow {
+        name: name.into(),
+        before: cell(b, f),
+        after: cell(a, f),
+    };
+    let mut rows = vec![
+        row("Профиль", &|o| o.preset.clone()),
+        row("Скорость", &speed),
+    ];
+    rows[1].after = cell(a, &faster);
+    rows.push(row("Температура", &|o| {
+        format!("{:.0} °C", o.temp)
+    }));
+    rows.push(row("Мощность", &|o| format!("{:.0} Вт", o.watts)));
+    rows.push(row("Частота", &|o| {
+        format!("{} ГГц", presets::ghz(o.mhz as u32))
+    }));
+    sync(g.get_test(), rows, |m| g.set_test(m));
+    g.set_test_share(s.test.as_ref().map_or(-1.0, |t| t.progress()));
+    let note = match &s.test {
+        Some(t) => {
+            let left = t.left().as_secs();
+            format!(
+                "Осталось {}:{:02}. Компьютером можно пользоваться, но результат будет ниже.",
+                left / 60,
+                left % 60
+            )
+        }
+        None => s.test_note.clone(),
+    };
+    g.set_test_note(note.into());
+}
+
+fn fill_update(g: &Ui, s: &State) {
+    let version = s.release.as_ref().map_or("", |r| &r.version);
+    g.set_update_version(version.into());
+    let (state, text, share, step) = match &s.update {
+        Update::Unknown => (0, "", 0.0, 0),
+        Update::Checking => (1, "", 0.0, 0),
+        Update::Latest => (2, "", 0.0, 0),
+        Update::Available => (3, "", 0.0, 0),
+        Update::Installing { share, step } => (4, "", *share, *step),
+        Update::Failed(e) => (5, e.as_str(), 0.0, 9),
+    };
+    g.set_update_state(state);
+    g.set_update_text(text.into());
+    g.set_update_share(share);
+    if state == 4 {
+        let names = [
+            "Скачиваю",
+            "Проверяю подпись файла и ставлю на место",
+            "Запускаю новую версию",
+        ];
+        let rows = names.iter().enumerate().map(|(i, n)| ui::StepRow {
+            text: (*n).into(),
+            state: match i.cmp(&step) {
+                std::cmp::Ordering::Less => 2,
+                std::cmp::Ordering::Equal => 1,
+                std::cmp::Ordering::Greater => 0,
+            },
+        });
+        sync(g.get_steps(), rows.collect(), |m| g.set_steps(m));
+    } else if state == 5 {
+        // шаг, на котором остановились, помечаем крестиком
+        let m = g.get_steps();
+        for i in 0..m.row_count() {
+            if let Some(mut r) = m.row_data(i).filter(|r| r.state == 1) {
+                r.state = 3;
+                m.set_row_data(i, r);
+            }
+        }
+    }
+}
+
+/// Пределы профиля для подсказок, пока измерений ещё не было.
+impl From<(&Preset, &Info)> for Limit {
+    fn from((p, i): (&Preset, &Info)) -> Self {
+        let l = presets::limits(p, i);
+        Self {
+            pl1: l.pl1,
+            pl2: l.pl2,
+            temp: l.temp,
+            freq_mhz: l.freq_mhz,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cores::Core;
+
+    pub fn sample_state() -> State {
+        let info = Info {
+            cpu: "AMD Ryzen 7 8745HS".into(),
+            ..crate::presets::tests::ryzen()
+        };
+        let mut cfg = Config::default();
+        cfg.fit(&info);
+        cfg.active = Some(1);
+        cfg.rules.power = true;
+        cfg.rules.apps = vec![AppRule {
+            exe: "blender.exe".into(),
+            title: "Blender".into(),
+            preset: 2,
+            on: true,
+        }];
+        let mut s = State::new(cfg);
+        (s.info, s.online, s.autostart) = (info, true, true);
+        let t0 = Instant::now() - Duration::from_secs(620);
+        for n in 0..310u64 {
+            let k = n as f32;
+            let wave = (k / 23.0).sin() * 0.5 + (k / 7.0).sin() * 0.2;
+            let busy = if (90..220).contains(&n) { 1.0 } else { 0.25 };
+            let reason = if busy == 1.0 && n % 9 != 0 {
+                Reason::Long
+            } else {
+                Reason::Nothing
+            };
+            s.history.push(Point {
+                at: t0 + Duration::from_secs(2 * n),
+                temp: Some(48.0 + 26.0 * busy + 5.0 * wave),
+                watts: Some(6.0 + 27.0 * busy + 3.0 * wave),
+                mhz: (2200.0 + 1900.0 * busy + 300.0 * wave) as u32,
+                reason,
+            });
+        }
+        let core = |load: f32, mhz| Core {
+            load,
+            mhz,
+            sleep: (100.0 - load) * 0.9,
+            temp: None,
+        };
+        s.last = Sample {
+            temp: Some(70.4),
+            watts: Some(19.8),
+            mhz: 3480,
+            load: 42.0,
+            reason: Reason::Long,
+            limit: Limit::from((s.active().unwrap(), &s.info)),
+            cores: vec![
+                core(61.0, 4120),
+                core(16.0, 2710),
+                core(52.0, 3830),
+                core(45.0, 3620),
+                core(20.0, 2840),
+                core(64.0, 4210),
+                core(23.0, 2920),
+                core(40.0, 3410),
+            ],
+        };
+        let out = |preset: &str, speed, temp, watts, mhz| Outcome {
+            preset: preset.into(),
+            speed,
+            temp,
+            top_temp: temp,
+            watts,
+            mhz,
+            errors: 0,
+        };
+        s.before = Some(out("Тихий", 101.2, 64.0, 20.0, 2900.0));
+        s.after = Some(out("Баланс", 128.7, 78.0, 35.0, 3700.0));
+        s
+    }
+
+    #[test]
+    fn sliders_pull_each_other() {
+        let i = crate::presets::tests::ryzen();
+        let mut p = presets::defaults(&i).remove(1);
+        edit(&mut p, &i, "pl1", 50);
+        assert_eq!((p.pl1, p.pl2), (50, 50));
+        edit(&mut p, &i, "pl2", 20);
+        assert_eq!((p.pl1, p.pl2), (20, 20));
+        edit(&mut p, &i, "freq", 41);
+        assert_eq!(p.freq_mhz, Some(4100));
+        edit(&mut p, &i, "freq", 49);
+        assert_eq!(p.freq_mhz, None, "правый край — любая");
+    }
+
+    #[test]
+    fn untouched_draft_changes_nothing() {
+        let i = crate::presets::tests::ryzen();
+        for mut p in presets::defaults(&i) {
+            p.freq_mhz = p.freq_mhz.map(|_| 4060);
+            let mut q = p.clone();
+            read_draft(&mut q, &draft(&p, &i), &i);
+            assert_eq!(p, q);
+        }
+        assert_eq!(epp_from(1, Some(75)), Some(75));
+        assert_eq!(epp_from(3, Some(75)), Some(10));
+        assert_eq!(epp_from(0, Some(75)), None);
+    }
+
+    #[test]
+    fn rules_turn_in_circles() {
+        let mut s = sample_state();
+        let kinds: Vec<_> = rule_rows(&s, true).into_iter().map(|r| r.0).collect();
+        assert_eq!(
+            kinds,
+            [
+                RuleKind::Power,
+                RuleKind::App(0),
+                RuleKind::Hot,
+                RuleKind::Warn,
+                RuleKind::Hotkeys
+            ]
+        );
+        assert_eq!(
+            rule_rows(&s, false).len(),
+            4,
+            "без батареи нет и правила про неё"
+        );
+        for _ in 0..3 {
+            turn(&mut s, RuleKind::App(0), 0);
+        }
+        assert_eq!(s.cfg.rules.apps[0].preset, 2);
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..12 {
+            turn(&mut s, RuleKind::Hot, 0);
+            seen.insert(s.cfg.rules.hot_temp);
+        }
+        assert_eq!(
+            seen.into_iter().collect::<Vec<_>>(),
+            [70, 75, 80, 85, 90, 95]
+        );
+        toggle_rule(&mut s, RuleKind::Hot);
+        assert!(s.cfg.rules.hot);
+    }
+
+    #[test]
+    fn failed_voltage_test_asks_for_factory_voltage() {
+        let mut s = sample_state();
+        s.voltage_test = true;
+        let bad = Outcome {
+            errors: 1,
+            ..Default::default()
+        };
+        assert!(!s.finish_test(bad.clone()), "напряжение и так заводское");
+        s.cfg.presets[1].voltage_mv = Some(-90);
+        assert!(s.finish_test(bad));
+        assert!(!s.finish_test(Outcome::default()));
+        assert!(s.test_note.contains("без ошибок"));
+    }
+
+    /// Все страницы программным рендером без окон: `cargo test screens -- --ignored` → target/screens/*.ppm.
+    #[test]
+    #[ignore]
+    fn screens() {
+        crate::test_ui::init();
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/target/screens");
+        std::fs::create_dir_all(dir).unwrap();
+        let mut s = sample_state();
+        let w = MainWindow::new().unwrap();
+        let g = w.global::<Ui>();
+        g.set_version("0.3.0".into());
+        let rows = rule_rows(&s, true).into_iter().map(|r| r.1);
+        g.set_rules(ModelRc::new(VecModel::from_iter(rows)));
+        let apps = [
+            ("Blender", "blender.exe"),
+            ("Chrome", "chrome.exe"),
+            ("Telegram", "telegram.exe"),
+        ];
+        let apps = apps.map(|(t, e)| ui::AppRow {
+            title: t.into(),
+            exe: e.into(),
+        });
+        g.set_apps(ModelRc::new(VecModel::from_iter(apps)));
+        g.set_draft(draft(s.active().unwrap(), &s.info));
+        let height = HEIGHT as u32;
+        w.show().unwrap();
+        w.window().set_size(slint::PhysicalSize::new(600, height));
+        let shot = |name: &str| crate::test_ui::save(&format!("{dir}/{name}.ppm"), 600, height);
+        for (name, page, tab) in [
+            ("main", Page::Main, 0),
+            ("profile", Page::Profile, 0),
+            ("cores", Page::Cores, 0),
+            ("charts", Page::Cores, 1),
+            ("test", Page::Cores, 2),
+            ("voltage", Page::Voltage, 0),
+            ("rules", Page::Rules, 0),
+            ("apps", Page::Apps, 0),
+            ("program", Page::Program, 0),
+        ] {
+            g.set_tab(tab);
+            g.set_page(page);
+            fill(&g, &s);
+            shot(name);
+        }
+        s.release = Some(Release {
+            version: "0.3.1".into(),
+            exe_url: None,
+            digest: None,
+        });
+        s.update = Update::Installing {
+            share: 0.6,
+            step: 0,
+        };
+        g.set_page(Page::Update);
+        fill(&g, &s);
+        shot("update");
+        s.update = Update::Failed(
+            "Новая версия сразу закрылась (exit code: 1). Прежняя версия на месте.".into(),
+        );
+        fill(&g, &s);
+        shot("update-failed");
+        // первый запуск и беда с драйвером
+        s.update = Update::Available;
+        s.cfg.active = None;
+        s.notice = Some((
+            "Программа переехала в Program Files, профили на месте, старые копии удалены.".into(),
+            false,
+        ));
+        g.set_page(Page::Main);
+        fill(&g, &s);
+        shot("first-run");
+        s.cfg.active = Some(2);
+        s.notice = None;
+        (s.online, s.offline) = (false, "Драйвер PawnIO не установился (код 1)".into());
+        (s.info.watts, s.info.temp) = (false, false);
+        fill(&g, &s);
+        shot("offline");
+        let mut s = sample_state();
+        s.cfg.active = Some(0);
+        let p = crate::ui::Popup::new().unwrap();
+        fill(&p.global::<Ui>(), &s);
+        p.show().unwrap();
+        p.window().set_size(slint::PhysicalSize::new(320, 310));
+        crate::test_ui::save(&format!("{dir}/popup.ppm"), 320, 310);
+    }
+}

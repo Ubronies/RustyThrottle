@@ -1,0 +1,110 @@
+// Всё, чем окно обменивается с программой. Заполняет src/app.rs.
+
+export struct PresetCard { name: string, sub: string, accent: int }
+export struct CoreRow { share: float, load: string, mhz: string, sleep: string, temp: string }
+export struct ReasonRow { name: string, share: float, text: string }
+export struct ChartRow { name: string, now: string, top: string, bottom: string, line: string }
+export struct TestRow { name: string, before: string, after: string }
+// кусок предложения: link < 0 — просто слова, иначе номер значения, которое меняется щелчком
+export struct Piece { text: string, link: int }
+export struct RuleRow { pieces: [Piece], on: bool, removable: bool }
+export struct AppRow { title: string, exe: string }
+// 0 ждёт, 1 идёт, 2 готово, 3 не вышло
+export struct StepRow { text: string, state: int }
+export struct Draft { name: string, accent: int, pl1: int, pl2: int, temp: int, hold: bool, freq: int, epp: int }
+
+export enum Page { main, profile, cores, voltage, rules, apps, program, update }
+
+export global App {
+    in-out property <Page> page: main;
+    in property <length> height: 664px;
+    in property <string> cpu;
+    in property <string> status;
+    // 0 спокойно, 1 работает лимит, 2 нагрев, 3 беда, 4 ничего не выбрано
+    in property <int> status-kind: 4;
+    in property <string> temp: "—";
+    in property <string> watts: "—";
+    in property <string> mhz: "—";
+    in property <float> temp-now: -1;
+    in property <float> watts-now: -1;
+    in property <float> freq-now: -1;
+    // что умеет процессор; частота в сотнях МГц, правый край — «любая»
+    in property <bool> has-watts;
+    in property <bool> has-temp;
+    in property <bool> has-voltage;
+    in property <bool> has-core-temps;
+    in property <int> pl-min: 5;
+    in property <int> pl-max: 65;
+    in property <int> temp-min: 60;
+    in property <int> temp-max: 95;
+    in property <int> freq-min: 10;
+    in property <int> freq-max: 50;
+    in property <string> note;
+
+    in property <[PresetCard]> presets;
+    in property <int> active: -1;
+    in property <int> accent;
+    // действующий профиль: его правит главная страница
+    in property <Draft> live;
+    // копия, которую правит страница «Профиль» до сохранения
+    in-out property <Draft> draft;
+    // насколько снижено напряжение, мВ
+    in property <int> voltage;
+
+    in property <bool> autostart;
+    in property <bool> close-to-tray;
+    in property <bool> keep;
+    in property <bool> digits;
+    in property <bool> logging;
+
+    in-out property <int> tab;
+    in property <[CoreRow]> cores;
+    in property <string> reason;
+    in property <[ReasonRow]> reasons;
+    in property <[ChartRow]> charts;
+    in property <[TestRow]> test;
+    // доля пройденного; меньше нуля — проверка не идёт
+    in property <float> test-share: -1;
+    in property <string> test-note;
+
+    in property <[RuleRow]> rules;
+    in property <[AppRow]> apps;
+
+    in property <string> version;
+    // 0 не проверяли, 1 проверяю, 2 последняя, 3 есть новая, 4 ставится, 5 ошибка
+    in property <int> update-state;
+    in property <string> update-text;
+    in property <string> update-version;
+    in property <float> update-share;
+    in property <[StepRow]> steps;
+
+    in property <string> notice;
+    in property <bool> notice-bad;
+
+    callback open(Page);
+    callback pick(int);
+    // поле, значение
+    callback edit(string, int);
+    callback draft-edit(string, int);
+    callback draft-save();
+    callback draft-reset();
+    callback voltage-edit(int);
+    callback toggle(string);
+    callback rule-link(int, int);
+    callback rule-toggle(int);
+    callback rule-remove(int);
+    callback app-pick(string);
+    // true — долгая проверка напряжения
+    callback run-test(bool);
+    callback stop-test();
+    callback check-update();
+    callback run-update();
+    callback visit(string);
+    callback close-notice();
+    callback show-main();
+    callback quit();
+
+    public pure function freq-text(v: int) -> string {
+        v >= freq-max ? "любая" : "\{floor(v / 10)},\{mod(v, 10)} ГГц"
+    }
+}

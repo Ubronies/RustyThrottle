@@ -1,85 +1,85 @@
-//! Сборка: Slint UI + UAC-манифест + иконки.
-//! app.ico (16/32/48/256) рендерится из assets/icon.svg; из того же SVG
-//! готовятся 4 цветных RGBA-варианта 32×32 для трея (цвет делится в tray.rs).
+//! Окно на Slint, значок app.ico из assets/icon.svg, манифест и сведения о версии в exe.
 
 use std::path::PathBuf;
 
 fn main() {
-    slint_build::compile("ui/app.slint").unwrap();
+    println!("cargo::rerun-if-changed=assets/icon.svg");
+    println!("cargo::rerun-if-changed=app.manifest");
+    let cfg = slint_build::CompilerConfiguration::new()
+        .with_edition((1, 19))
+        .with_style("fluent-dark".into());
+    slint_build::compile_with_config("ui/app.slint", cfg).unwrap();
 
-    // Интерфейс работает в профиле пользователя. Повышение только для установки службы.
-    let manifest = manifest_dir().join("app.manifest");
+    let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
-
-    let svg = std::fs::read_to_string(manifest_dir().join("assets/icon.svg")).unwrap();
-    let icon = render(&svg, 256, 256);
-
-    // app.ico: мультиразмерный (Проводник/панель задач/Alt-Tab)
+    let svg = std::fs::read_to_string(root.join("assets/icon.svg")).unwrap();
     let mut dir = ico::IconDir::new(ico::ResourceType::Icon);
-    for size in [16u32, 32, 48, 256] {
-        let px = if size == 256 { icon.clone() } else { render(&svg, size, size) };
-        dir.add_entry(ico::IconDirEntry::encode(&ico::IconImage::from_rgba_data(size, size, unpremultiply(&px))).unwrap());
+    for size in [16, 20, 24, 32, 40, 48, 64, 256] {
+        let image = ico::IconImage::from_rgba_data(size, size, render(&svg, size));
+        dir.add_entry(ico::IconDirEntry::encode(&image).unwrap());
     }
-    let ico_path = out.join("app.ico");
-    dir.write(std::fs::File::create(&ico_path).unwrap()).unwrap();
+    dir.write(std::fs::File::create(out.join("app.ico")).unwrap())
+        .unwrap();
 
-    // Ресурсный файл: манифест + иконка + VERSIONINFO. Эвристики антивирусов
-    // смотрят метаданные exe: системная утилита без VersionInfo — само по
-    // себе подозрение (Behavior:Win32/Execution.Aim по поведению + пустые
-    // свойства файла). Строки ASCII-only: rc-компилятор читает файл в ANSI.
-    let ver = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".into());
-    let ver_csv = ver.replace('.', ",");
+    let version = std::env::var("CARGO_PKG_VERSION").unwrap();
+    let manifest = std::fs::read_to_string(root.join("app.manifest"))
+        .unwrap()
+        .replace("0.0.0.0", &format!("{version}.0"));
+    std::fs::write(out.join("app.manifest"), manifest).unwrap();
+    // без сведений о версии антивирусы считают такую программу подозрительной; компилятор ресурсов
+    // читает файл в ANSI, поэтому только латиница
+    let numbers = version.replace('.', ",");
     let rc = out.join("app.rc");
     std::fs::write(
         &rc,
         format!(
-            "1 24 \"{}\"\n1 ICON \"app.ico\"\n1 VERSIONINFO\nFILEVERSION {ver_csv},0\nPRODUCTVERSION {ver_csv},0\nFILEOS 0x40004\nFILETYPE 0x1\nBEGIN\n  BLOCK \"StringFileInfo\"\n  BEGIN\n    BLOCK \"040904B0\"\n    BEGIN\n      VALUE \"CompanyName\", \"Ubronies\"\n      VALUE \"ProductName\", \"RustyThrottle\"\n      VALUE \"FileDescription\", \"RustyThrottle CPU power control\"\n      VALUE \"FileVersion\", \"{ver}.0\"\n      VALUE \"ProductVersion\", \"{ver}.0\"\n      VALUE \"OriginalFilename\", \"RustyThrottle.exe\"\n      VALUE \"LegalCopyright\", \"MIT License\"\n    END\n  END\n  BLOCK \"VarFileInfo\"\n  BEGIN\n    VALUE \"Translation\", 0x409, 0x4B0\n  END\nEND\n",
-            manifest.to_string_lossy().replace('\\', "/")
+            r#"1 24 "app.manifest"
+1 ICON "app.ico"
+1 VERSIONINFO
+FILEVERSION {numbers},0
+PRODUCTVERSION {numbers},0
+FILEOS 0x40004
+FILETYPE 0x1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "Rusty Inc"
+      VALUE "ProductName", "RustyThrottle"
+      VALUE "FileDescription", "RustyThrottle"
+      VALUE "FileVersion", "{version}"
+      VALUE "ProductVersion", "{version}"
+      VALUE "OriginalFilename", "RustyThrottle.exe"
+      VALUE "LegalCopyright", "Made by Arronax, MIT License"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 0x4B0
+  END
+END
+"#
         ),
     )
     .unwrap();
-    // Манифест обязателен для предсказуемого режима запуска.
-    embed_resource::compile(&rc, embed_resource::NONE).manifest_required().unwrap();
-
-    // Цветные варианты для трея: подложку убираем, акценты перекрашиваем
-    for (name, hex) in [
-        ("quiet", "#34D399"),
-        ("balance", "#38BDF8"),
-        ("stock", "#FACC15"),
-        ("alarm", "#EF4444"),
-    ] {
-        let variant = svg
-            .replace("fill=\"#1A1D23\"", "fill=\"none\"")
-            .replace("#38BDF8", hex)
-            .replace("#34D399", hex);
-        let px = render(&variant, 32, 32);
-        std::fs::write(out.join(format!("tray-{name}.bin")), unpremultiply(&px)).unwrap();
-    }
+    embed_resource::compile_for(&rc, ["rusty-throttle"], embed_resource::NONE)
+        .manifest_required()
+        .unwrap();
+    // DLL — только из System32, даже те, что нужны до первой строки программы
+    println!("cargo::rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
 }
 
-fn manifest_dir() -> PathBuf {
-    PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap())
-}
-
-/// Рендер SVG в RGBA (premultiplied, как отдаёт tiny-skia).
-fn render(svg: &str, w: u32, h: u32) -> Vec<u8> {
-    let tree = resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default()).unwrap();
-    let mut pixmap = resvg::tiny_skia::Pixmap::new(w, h).unwrap();
-    let s = w as f32 / tree.size().width();
-    resvg::render(&tree, resvg::usvg::Transform::from_scale(s, s), &mut pixmap.as_mut());
-    pixmap.data().to_vec()
-}
-
-/// Из premultiplied RGBA в прямое (straight) alpha — для ico и tray-icon.
-fn unpremultiply(px: &[u8]) -> Vec<u8> {
-    px.chunks_exact(4)
-        .flat_map(|c| {
-            let (r, g, b, a) = (c[0] as u32, c[1] as u32, c[2] as u32, c[3] as u32);
-            if a == 0 {
-                [0, 0, 0, 0]
-            } else {
-                [(r * 255 / a) as u8, (g * 255 / a) as u8, (b * 255 / a) as u8, a as u8]
-            }
-        })
-        .collect()
+/// SVG в точки RGBA с обычной, не умноженной прозрачностью.
+fn render(svg: &str, size: u32) -> Vec<u8> {
+    use resvg::{tiny_skia, usvg};
+    let tree = usvg::Tree::from_str(svg, &usvg::Options::default()).unwrap();
+    let mut map = tiny_skia::Pixmap::new(size, size).unwrap();
+    let k = size as f32 / tree.size().width();
+    resvg::render(&tree, usvg::Transform::from_scale(k, k), &mut map.as_mut());
+    let straight = |p: &tiny_skia::PremultipliedColorU8| {
+        let c = p.demultiply();
+        [c.red(), c.green(), c.blue(), c.alpha()]
+    };
+    map.pixels().iter().flat_map(straight).collect()
 }

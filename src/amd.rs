@@ -1,0 +1,627 @@
+//! AMD Ryzen: лимиты через почтовый ящик MP1 блока SMU, датчики через таблицу PM и SMN.
+//! Адреса ящиков, номера команд и смещения таблицы — факты из RyzenAdj (lib/api.c, lib/nb_smu_ops.c)
+//! и открытых модулей PawnIO. Модуль RyzenSMU требует общий мьютекс Access_PCI на каждое обращение.
+
+use std::time::{Duration, Instant};
+
+use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
+
+use crate::driver::{self, Driver};
+use crate::hw::{Factory, Hardware, Info, Limits, Reading, Reason};
+use crate::msr;
+
+#[derive(Clone, Copy, Debug)]
+struct Mailbox {
+    msg: u32,
+    rsp: u32,
+    args: u32,
+}
+const MP1_1: Mailbox = Mailbox {
+    msg: 0x3B10528,
+    rsp: 0x3B10564,
+    args: 0x3B10998,
+};
+const MP1_2: Mailbox = Mailbox {
+    msg: 0x3B10528,
+    rsp: 0x3B10578,
+    args: 0x3B10998,
+};
+const MP1_3: Mailbox = Mailbox {
+    msg: 0x3B10928,
+    rsp: 0x3B10978,
+    args: 0x3B10998,
+};
+const MP1_4: Mailbox = Mailbox {
+    msg: 0x3B10530,
+    rsp: 0x3B1057C,
+    args: 0x3B109C4,
+};
+
+/// Номера команд: STAPM (долгая мощность с учётом нагрева корпуса), короткий и долгий пик, потолок Tctl.
+#[derive(Clone, Copy, Debug)]
+struct Commands {
+    stapm: u32,
+    fast: u32,
+    slow: u32,
+    tctl: u32,
+}
+const MODERN: Commands = Commands {
+    stapm: 0x14,
+    fast: 0x15,
+    slow: 0x16,
+    tctl: 0x19,
+};
+const ZEN1: Commands = Commands {
+    stapm: 0x1A,
+    fast: 0x1B,
+    slow: 0x1C,
+    tctl: 0x1F,
+};
+const DRAGON: Commands = Commands {
+    stapm: 0x4F,
+    fast: 0x3E,
+    slow: 0x5F,
+    tctl: 0x3F,
+};
+
+/// Семейство по номеру из модуля RyzenSMU: имя и чем управлять. Без ящика — только датчики
+/// (настольные и серверные чипы: их команд в RyzenAdj нет).
+fn family(code: u32) -> (&'static str, Option<(Mailbox, Commands)>) {
+    match code {
+        1 => ("Renoir", Some((MP1_1, MODERN))),
+        22 => ("Lucienne", Some((MP1_1, MODERN))),
+        13 => ("Cezanne", Some((MP1_1, MODERN))),
+        10 => ("Rembrandt", Some((MP1_2, MODERN))),
+        12 => ("Van Gogh", Some((MP1_2, MODERN))),
+        23 => ("Phoenix", Some((MP1_2, MODERN))),
+        24 => ("Phoenix 2", Some((MP1_2, MODERN))),
+        25 => ("Mendocino", Some((MP1_2, MODERN))),
+        29 => ("Mero", Some((MP1_2, MODERN))),
+        30 => ("Hawk Point", Some((MP1_2, MODERN))),
+        31 => ("Strix Point", Some((MP1_3, MODERN))),
+        32 => ("Strix Halo", Some((MP1_3, MODERN))),
+        33 | 34 => ("Krackan Point", Some((MP1_3, MODERN))),
+        2 => ("Picasso", Some((MP1_1, ZEN1))),
+        6 | 7 => ("Raven Ridge", Some((MP1_1, ZEN1))),
+        15 => ("Dali", Some((MP1_1, ZEN1))),
+        19 => ("FireFlight", Some((MP1_1, ZEN1))),
+        28 => ("Dragon Range", Some((MP1_4, DRAGON))),
+        _ => ("", None),
+    }
+}
+
+/// Смещение предела Tctl в таблице PM (сама температура — следующее поле).
+fn tctl_offset(version: u32) -> Option<usize> {
+    match version {
+        0x1E0001..=0x1E000A | 0x1E0101 | 0x64020C => Some(0x58),
+        0x540208 => Some(0x28),
+        0x370000..=0x370005
+        | 0x3F0000
+        | 0x400001..=0x400005
+        | 0x450004
+        | 0x450005
+        | 0x4C0003..=0x4C0009
+        | 0x5D0008..=0x5D000B
+        | 0x650005 => Some(0x40),
+        _ => None,
+    }
+}
+
+/// Начало таблицы PM: пары «предел, сейчас».
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Table {
+    stapm: (f32, f32),
+    fast: (f32, f32),
+    slow: (f32, f32),
+    tctl: (f32, f32),
+}
+
+impl Table {
+    fn parse(cells: &[u64], tctl_at: usize) -> Option<Self> {
+        let bytes: Vec<u8> = cells.iter().flat_map(|c| c.to_le_bytes()).collect();
+        let f = |at: usize| Some(f32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
+        let pair = |at: usize| Some((f(at)?, f(at + 4)?));
+        let t = Self {
+            stapm: pair(0)?,
+            fast: pair(8)?,
+            slow: pair(16)?,
+            tctl: pair(tctl_at)?,
+        };
+        // чужая раскладка узнаётся по невозможным пределам
+        let watts = [t.stapm.0, t.fast.0, t.slow.0]
+            .iter()
+            .all(|w| (1.0..=400.0).contains(w));
+        (watts && (40.0..=125.0).contains(&t.tctl.0)).then_some(t)
+    }
+
+    fn factory(&self) -> Factory {
+        Factory::Amd {
+            stapm: self.stapm.0,
+            fast: self.fast.0,
+            slow: self.slow.0,
+            tctl: self.tctl.0,
+        }
+    }
+
+    /// Стоят ли в процессоре нужные пределы.
+    fn holds(&self, want: &Limits) -> bool {
+        let near =
+            |have: f32, want: Option<u32>| want.is_none_or(|w| (have - w as f32).abs() <= 0.6);
+        near(self.stapm.0, want.pl1)
+            && near(self.slow.0, want.pl1)
+            && near(self.fast.0, want.pl2)
+            && near(self.tctl.0, want.temp.map(u32::from))
+    }
+
+    fn reason(&self) -> Reason {
+        let full = |(limit, now): (f32, f32)| now >= limit * 0.97;
+        if self.tctl.1 >= self.tctl.0 - 1.5 {
+            Reason::Temp
+        } else if full(self.fast) {
+            Reason::Peak
+        } else if full(self.slow) || full(self.stapm) {
+            Reason::Long
+        } else {
+            Reason::Nothing
+        }
+    }
+}
+
+struct Energy {
+    d: Driver,
+    unit: f64,
+    prev: (u32, Instant),
+}
+
+impl Energy {
+    fn open() -> Result<Self, String> {
+        let d = Driver::amd_msr()?;
+        let unit = msr::energy_unit(d.read_msr(0xC001_0299)?)
+            .ok_or("непонятные единицы счётчика энергии")?;
+        let prev = (d.read_msr(0xC001_029B)? as u32, Instant::now());
+        Ok(Self { d, unit, prev })
+    }
+    fn watts(&mut self) -> Option<f32> {
+        let now = (self.d.read_msr(0xC001_029B).ok()? as u32, Instant::now());
+        let (old, at) = std::mem::replace(&mut self.prev, now);
+        crate::hw::watts(
+            old,
+            now.0,
+            self.unit,
+            now.1.duration_since(at).as_secs_f64(),
+        )
+    }
+}
+
+pub struct Amd {
+    d: Driver,
+    info: Info,
+    name: &'static str,
+    code: u32,
+    version: u32,
+    control: Option<(Mailbox, Commands)>,
+    tctl_at: Option<usize>,
+    energy: Option<Energy>,
+    factory: Option<Factory>,
+    table: Option<Table>,
+    /// Таблица подтверждала записанное: по ней видно, сбросил ли кто-то лимиты.
+    table_tells: bool,
+    /// Последняя запись вслепую, когда таблица непонятна.
+    blind: Option<(Limits, Instant)>,
+}
+
+impl Amd {
+    pub fn open() -> Result<Self, String> {
+        let d = Driver::ryzen_smu()?;
+        let mut out = [0u64; 1];
+        pci(|| d.call("ioctl_get_code_name", &[], &mut out))?;
+        let code = out[0] as u32;
+        let mut resolved = [0u64; 2];
+        // нет таблицы — не беда: температура есть через SMN, мощность через счётчик энергии
+        let version = pci(|| d.call("ioctl_resolve_pm_table", &[], &mut resolved))
+            .map_or(0, |_| resolved[0] as u32);
+        let (name, control) = family(code);
+        let tctl_at = tctl_offset(version);
+        // шина занята — ошибка и повтор позже: иначе «заводские неизвестны» осталось бы до перезагрузки
+        let mut table = None;
+        for _ in 0..10 {
+            let Some(at) = tctl_at else { break };
+            table = read_table(&d, at)?;
+            if table.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let factory = crate::hw::factory(table.map(|t| t.factory()));
+        let (stapm, fast, tctl) = match factory {
+            Some(Factory::Amd {
+                stapm, fast, tctl, ..
+            }) => (Some(stapm), fast, tctl),
+            _ => (None, 0.0, 0.0),
+        };
+        let tdp = tdp(stapm, control.is_some());
+        let base_mhz = crate::cores::registry_mhz().unwrap_or(0) / 100 * 100;
+        let info = Info {
+            amd: true,
+            cpu: short_name(&driver::cpu_name()),
+            base_mhz,
+            max_mhz: crate::hw::bios_max_mhz()
+                .filter(|&m| m > base_mhz)
+                .unwrap_or(5500)
+                .div_ceil(100)
+                * 100,
+            tdp,
+            tjmax: 95,
+            watts: control.is_some(),
+            pl_min: 5.min(tdp.max(4)),
+            pl_max: pl_max(tdp, fast),
+            temp: control.is_some(),
+            temp_min: 60,
+            temp_max: if tctl >= 99.5 { 100 } else { 95 },
+            voltage: false,
+            core_temps: false,
+            note: if control.is_none() {
+                "Лимиты мощности этого процессора программа менять не умеет, частота и экономия работают.".into()
+            } else {
+                String::new()
+            },
+        };
+        Ok(Self {
+            energy: Energy::open().ok(),
+            d,
+            info,
+            name,
+            code,
+            version,
+            control,
+            tctl_at,
+            factory,
+            table,
+            table_tells: false,
+            blind: None,
+        })
+    }
+
+    fn refresh(&mut self) -> Option<Table> {
+        self.table = self
+            .tctl_at
+            .and_then(|at| read_table(&self.d, at).ok().flatten());
+        self.table
+    }
+
+    fn send(&self, l: &Limits) -> Vec<String> {
+        let Some((mb, c)) = self.control else {
+            return Vec::new();
+        };
+        // пик не ниже долгой мощности, поэтому сначала он
+        let steps = [
+            ("Короткий пик", c.fast, l.pl2.map(|w| w * 1000)),
+            ("Долгая мощность", c.slow, l.pl1.map(|w| w * 1000)),
+            ("Долгая мощность", c.stapm, l.pl1.map(|w| w * 1000)),
+            ("Потолок температуры", c.tctl, l.temp.map(u32::from)),
+        ];
+        let mut errors: Vec<String> = Vec::new();
+        for (what, msg, arg) in steps {
+            let Some(arg) = arg else { continue };
+            if let Err(e) = smu_send(&self.d, &mb, msg, arg) {
+                errors.push(format!("{what}: {e}"));
+            }
+        }
+        errors.dedup();
+        errors
+    }
+}
+
+impl Hardware for Amd {
+    fn info(&self) -> &Info {
+        &self.info
+    }
+
+    fn read(&mut self) -> Reading {
+        let table = self.refresh();
+        let temp = pci(|| reg_read(&self.d, 0x0005_9800))
+            .ok()
+            .and_then(decode_tctl);
+        let watts = self.energy.as_mut().and_then(Energy::watts);
+        Reading {
+            temp: temp.or(table.map(|t| t.tctl.1).filter(|t| (5.0..125.0).contains(t))),
+            watts: watts.or(table
+                .map(|t| t.stapm.1)
+                .filter(|w| (0.1..400.0).contains(w))),
+            reason: table.map(|t| t.reason()).unwrap_or_default(),
+        }
+    }
+
+    fn write(&mut self, l: &Limits, force: bool) -> Vec<String> {
+        // shortcut: вслепую повторяем раз в 10 с; для новой таблицы PM нужно её смещение в tctl_offset
+        const BLIND: Duration = Duration::from_secs(10);
+        if !force {
+            let still = match self.table {
+                Some(t) if self.table_tells => t.holds(l),
+                _ => self
+                    .blind
+                    .is_some_and(|(was, at)| was == *l && at.elapsed() < BLIND),
+            };
+            if still {
+                return Vec::new();
+            }
+        }
+        let errors = self.send(l);
+        self.blind = Some((*l, Instant::now()));
+        if errors.is_empty() {
+            std::thread::sleep(Duration::from_millis(30));
+            self.table_tells = self.refresh().is_some_and(|t| t.holds(l));
+        }
+        errors
+    }
+
+    fn restore(&mut self) -> bool {
+        let Some(Factory::Amd {
+            stapm,
+            fast,
+            slow,
+            tctl,
+        }) = self.factory
+        else {
+            return false;
+        };
+        let Some((mb, c)) = self.control else {
+            return true;
+        };
+        let mw = |w: f32| (w * 1000.0).round() as u32;
+        [
+            (c.fast, mw(fast)),
+            (c.slow, mw(slow)),
+            (c.stapm, mw(stapm)),
+            (c.tctl, tctl.round() as u32),
+        ]
+        .into_iter()
+        .fold(true, |ok, (msg, arg)| {
+            smu_send(&self.d, &mb, msg, arg).is_ok() && ok
+        })
+    }
+
+    fn details(&mut self) -> Vec<String> {
+        let table = self.refresh();
+        vec![
+            format!("семейство: {} (номер {})", self.name, self.code),
+            format!(
+                "таблица PM: версия {:#x}, понятна: {}",
+                self.version,
+                table.is_some()
+            ),
+            format!("пределы и сейчас: {table:?}"),
+            format!("управление: {:?}", self.control),
+            format!("счётчик энергии: {}", self.energy.is_some()),
+            format!("заводские значения: {:?}", self.factory),
+        ]
+    }
+}
+
+fn read_table(d: &Driver, tctl_at: usize) -> Result<Option<Table>, String> {
+    pci(|| {
+        d.call("ioctl_update_pm_table", &[], &mut [])?;
+        let mut cells = [0u64; 16];
+        let n = d.call_some("ioctl_read_pm_table", &[], &mut cells)?;
+        Ok(Table::parse(&cells[..n.min(16)], tctl_at))
+    })
+}
+
+/// Заводская мощность: STAPM из таблицы или 45 Вт для мобильного чипа, который её не показал.
+fn tdp(stapm: Option<f32>, mobile: bool) -> u32 {
+    match stapm.filter(|w| (3.0..=350.0).contains(w)) {
+        Some(w) => w.round() as u32,
+        None if mobile => 45,
+        None => 0,
+    }
+}
+
+/// Правый край ползунка мощности: на 45 Вт прежние 65, мощным чипам выше заводского пика, слабым вдвое.
+fn pl_max(tdp: u32, factory_peak: f32) -> u32 {
+    let peak = (factory_peak * 1.2).round() as u32;
+    match tdp {
+        0 => 65,
+        1..=34 => (tdp * 2).clamp(20, 65),
+        _ => peak.clamp(65, 250),
+    }
+}
+
+/// «AMD Ryzen 7 8745HS w/ Radeon 780M Graphics» → «AMD Ryzen 7 8745HS».
+pub fn short_name(name: &str) -> String {
+    let s = name
+        .split(" w/")
+        .next()
+        .unwrap_or(name)
+        .split(" with ")
+        .next()
+        .unwrap_or(name);
+    s.trim_end_matches(" Processor").trim().to_string()
+}
+
+/// Tctl из SMN 0x59800. Диапазон со сдвигом −49° включают бит 19 или оба бита 17:16 (как в k10temp).
+fn decode_tctl(raw: u32) -> Option<f32> {
+    let mut t = (raw >> 21) as f32 * 0.125;
+    if raw & 1 << 19 != 0 || raw >> 16 & 3 == 3 {
+        t -= 49.0;
+    }
+    (t > 0.0 && t < 130.0).then_some(t)
+}
+
+/// Выполнить под общим мьютексом Access_PCI: им пользуются HWiNFO, RyzenAdj и другие.
+fn pci<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    static HANDLE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    // SAFETY: имя с NUL; хэндл живёт до конца процесса
+    let h = *HANDLE.get_or_init(|| unsafe {
+        CreateMutexW(
+            std::ptr::null(),
+            0,
+            crate::win::wide(r"Global\Access_PCI").as_ptr(),
+        ) as usize
+    }) as *mut core::ffi::c_void;
+    if h.is_null() {
+        return Err("нет доступа к общей блокировке шины".into());
+    }
+    // SAFETY: свой хэндл; отпускаем только после удачного ожидания
+    unsafe {
+        // 0 — взяли, 0x80 — прежний владелец умер, блокировка наша
+        if !matches!(WaitForSingleObject(h, 1000), 0 | 0x80) {
+            return Err("шину занимает другая программа, попробую ещё".into());
+        }
+        let r = f();
+        ReleaseMutex(h);
+        r
+    }
+}
+
+fn reg_read(d: &Driver, addr: u32) -> Result<u32, String> {
+    let mut out = [0];
+    d.call("ioctl_read_smu_register", &[addr.into()], &mut out)?;
+    Ok(out[0] as u32)
+}
+
+fn reg_write(d: &Driver, addr: u32, v: u32) -> Result<(), String> {
+    d.call(
+        "ioctl_write_smu_register",
+        &[addr.into(), v.into()],
+        &mut [],
+    )
+}
+
+/// Одна команда SMU: дождаться прошлой, положить аргументы, отправить, дождаться ответа.
+fn smu_send(d: &Driver, mb: &Mailbox, msg: u32, arg: u32) -> Result<(), String> {
+    let wait = |limit: Duration| -> Result<u32, String> {
+        let end = Instant::now() + limit;
+        loop {
+            match reg_read(d, mb.rsp)? {
+                0 if Instant::now() < end => std::thread::yield_now(),
+                r => return Ok(r),
+            }
+        }
+    };
+    pci(|| {
+        // Ноль и через 200 мс — ответ стёрла программа, которую оборвали посреди команды.
+        // Мьютекс у нас, значит, никто не ждёт: продолжаем, иначе SMU «занят» до перезагрузки.
+        wait(Duration::from_millis(200))?;
+        reg_write(d, mb.rsp, 0)?;
+        for i in 0..6 {
+            reg_write(d, mb.args + 4 * i, if i == 0 { arg } else { 0 })?;
+        }
+        reg_write(d, mb.msg, msg)?;
+        match wait(Duration::from_millis(500))? {
+            1 => Ok(()),
+            0 => Err("процессор не ответил".into()),
+            0xFC => Err("процессор занят, попробую ещё".into()),
+            code => Err(format!("процессор отказал (код {code:#x})")),
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cells(values: &[(usize, f32)]) -> [u64; 16] {
+        let mut b = [0u8; 128];
+        for (at, v) in values {
+            b[*at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        std::array::from_fn(|i| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap()))
+    }
+
+    fn table(stapm: f32, fast: f32, temp: f32) -> Table {
+        let v = [
+            (0, 35.0),
+            (4, stapm),
+            (8, 45.0),
+            (12, fast),
+            (16, 35.0),
+            (20, stapm),
+            (0x40, 85.0),
+            (0x44, temp),
+        ];
+        Table::parse(&cells(&v), 0x40).unwrap()
+    }
+
+    #[test]
+    fn pm_table() {
+        let t = table(20.0, 22.0, 60.0);
+        assert_eq!(
+            (t.stapm, t.fast, t.tctl),
+            ((35.0, 20.0), (45.0, 22.0), (85.0, 60.0))
+        );
+        assert!(
+            Table::parse(&cells(&[(0, 0.0)]), 0x40).is_none(),
+            "чужая раскладка"
+        );
+        assert!(Table::parse(&[], 0x40).is_none());
+    }
+
+    #[test]
+    fn reasons() {
+        assert_eq!(table(20.0, 22.0, 60.0).reason(), Reason::Nothing);
+        assert_eq!(table(34.6, 36.0, 70.0).reason(), Reason::Long);
+        assert_eq!(table(30.0, 44.5, 70.0).reason(), Reason::Peak);
+        assert_eq!(table(34.6, 44.5, 84.0).reason(), Reason::Temp);
+    }
+
+    #[test]
+    fn drift_is_noticed() {
+        let t = table(20.0, 22.0, 60.0);
+        let want = Limits {
+            pl1: Some(35),
+            pl2: Some(45),
+            temp: Some(85),
+            ..Default::default()
+        };
+        assert!(t.holds(&want));
+        assert!(!t.holds(&Limits {
+            pl1: Some(20),
+            ..want
+        }));
+        assert!(!t.holds(&Limits {
+            temp: Some(75),
+            ..want
+        }));
+        assert!(t.holds(&Limits::default()));
+    }
+
+    #[test]
+    fn tctl_offset_49() {
+        assert_eq!(decode_tctl(401 << 21), Some(50.125));
+        assert_eq!(decode_tctl(800 << 21 | 1 << 19), Some(51.0));
+        assert_eq!(decode_tctl(800 << 21 | 3 << 16), Some(51.0));
+        assert_eq!(decode_tctl(400 << 21 | 1 << 16), Some(50.0));
+        assert_eq!(decode_tctl(0), None);
+        assert_eq!(decode_tctl(u32::MAX), None);
+    }
+
+    #[test]
+    fn power_scale() {
+        assert_eq!(
+            (tdp(Some(4.5), true), tdp(None, true), tdp(None, false)),
+            (5, 45, 0)
+        );
+        assert_eq!(tdp(Some(f32::NAN), true), 45);
+        // 45 Вт — как раньше; Strix Halo не упирается в 65; Athlon не уезжает в 65
+        assert_eq!(
+            (pl_max(45, 54.0), pl_max(120, 140.0), pl_max(15, 25.0)),
+            (65, 168, 30)
+        );
+    }
+
+    #[test]
+    fn names() {
+        assert_eq!(
+            short_name("AMD Ryzen 7 8745HS w/ Radeon 780M Graphics"),
+            "AMD Ryzen 7 8745HS"
+        );
+        assert_eq!(
+            short_name("AMD Ryzen 9 7950X 16-Core Processor"),
+            "AMD Ryzen 9 7950X 16-Core"
+        );
+        assert_eq!(
+            short_name("AMD Ryzen 5 3500U with Radeon Vega Mobile Gfx"),
+            "AMD Ryzen 5 3500U"
+        );
+    }
+}

@@ -1,48 +1,58 @@
 [package]
 name = "rusty-throttle"
-version = "0.2.15"
+version = "0.3.0"
 edition = "2021"
-description = "Русский аналог ThrottleStop: лимиты мощности и температуры для Intel и AMD Ryzen (Rust + Slint)"
+description = "Русский аналог ThrottleStop: лимиты мощности, температуры и частоты для Intel и AMD Ryzen"
 license = "MIT"
 repository = "https://github.com/Ubronies/RustyThrottle"
 
-# Ресурсы UAC относятся только к приложению. Тесты запускаются отдельной целью.
+[lib]
+name = "rusty_throttle"
+path = "src/lib.rs"
+
 [[bin]]
 name = "rusty-throttle"
 path = "src/main.rs"
 test = false
 
 [dependencies]
-sha2 = "0.10"
-slint = { version = "1.19", features = ["raw-window-handle-06"] }
-raw-window-handle = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tray-icon = "0.21"
-windows = { version = "0.61", features = [
-    "Win32_Foundation",
-    "Win32_Security",
-    "Win32_Security_Authorization",
-    "Win32_Storage_FileSystem",
-    "Win32_System_Com",
-    "Win32_System_Registry",
-    "Win32_System_Services",
-    "Win32_System_IO",
-    "Win32_System_SystemInformation",
-    "Win32_System_Threading",
-    "Win32_System_LibraryLoader",
-    "Win32_System_Memory",
-    "Win32_System_Power",
-    "Win32_UI_WindowsAndMessaging",
-    "Win32_Graphics_Gdi",
-    "Win32_UI_Shell",
-    "Win32_UI_Input_KeyboardAndMouse",
-    "Win32_System_RemoteDesktop",
-] }
+sha2 = "0.10"
+slint = { version = "1.19", default-features = false, features = ["std", "compat-1-2", "accessibility", "backend-winit", "renderer-software", "software-renderer-path", "unstable-winit-030"] }
+
+# только ради ярлыка в «Пуске» (IShellLink); та же версия уже нужна Slint
+[dependencies.windows]
+version = "0.62"
+default-features = false
+features = ["std", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_UI_Shell"]
 
 [dependencies.windows-sys]
 version = "0.59"
-features = ["Win32_System_Pipes","Win32_Security","Win32_Security_Authorization","Win32_System_Services","Win32_System_IO","Win32_System_Threading","Win32_Storage_FileSystem","Win32_Foundation", "Win32_Networking_WinHttp", "Win32_System_Power", "Win32_System_Registry", "Win32_System_Memory"]
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Networking_WinHttp",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Power",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Services",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+]
 
 [build-dependencies]
 slint-build = "1.19"
@@ -52,4 +62,9 @@ ico = "0.3"
 
 [profile.release]
 strip = true
+opt-level = 2
+lto = "thin"
+codegen-units = 4
+
+[profile.dev.package."*"]
 opt-level = 2

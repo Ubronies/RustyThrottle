@@ -1,0 +1,164 @@
+import { Bar, Button, Card, Header, Label, Line, Link, Note, Option, PageLayout, Segments, Theme } from "parts.slint";
+import { App, Page } from "state.slint";
+
+component Cell inherits Label {
+    in property <bool> head;
+    horizontal-alignment: right;
+    font-size: root.head ? 13px : 14px;
+    color: root.head ? Theme.muted : Theme.fg;
+}
+
+component Now inherits VerticalLayout {
+    spacing: 12px;
+    Card {
+        VerticalLayout {
+            padding-left: 20px;
+            padding-right: 20px;
+            HorizontalLayout {
+                height: 36px;
+                Cell { head: true; text: "Ядро"; width: 64px; horizontal-alignment: left; }
+                Cell { head: true; text: "Занято"; horizontal-stretch: 1; horizontal-alignment: left; }
+                Cell { head: true; text: "Частота"; width: 90px; }
+                Cell { head: true; text: "Спит"; width: 84px; }
+                if App.has-core-temps: Cell { head: true; text: "Нагрев"; width: 84px; }
+            }
+            for c[i] in App.cores: VerticalLayout {
+                Line { }
+                HorizontalLayout {
+                    height: 30px;
+                    Cell { text: i + 1; width: 64px; horizontal-alignment: left; }
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 1;
+                        Bar { share: c.share; ink: Theme.accent(App.accent); }
+                    }
+                    Cell { text: c.load; width: 62px; }
+                    Cell { text: c.mhz; width: 90px; }
+                    Cell { text: c.sleep; width: 84px; }
+                    if App.has-core-temps: Cell { text: c.temp; width: 84px; }
+                }
+            }
+        }
+    }
+    Card {
+        VerticalLayout {
+            padding: 8px;
+            padding-left: 20px;
+            padding-right: 20px;
+            for r in App.reasons: HorizontalLayout {
+                height: 30px;
+                spacing: 12px;
+                Label { text: r.name; width: 160px; }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 1;
+                    Bar { share: r.share; ink: Theme.accent(App.accent); }
+                }
+                Label { text: r.text; width: 48px; horizontal-alignment: right; color: Theme.muted; }
+            }
+        }
+    }
+    Note { text: App.reason + " Таблица показывает, что сдерживало процессор за последний час."; }
+}
+
+component Charts inherits VerticalLayout {
+    spacing: 12px;
+    for c in App.charts: Card {
+        height: 132px;
+        Label { x: 20px; y: 12px; height: 20px; text: c.name; font-weight: 600; }
+        Label { x: parent.width - self.width - 20px; y: 12px; height: 20px; text: c.now; font-size: 15px; font-weight: 600; color: Theme.accent(App.accent); }
+        Label { x: 20px; y: 40px; height: 16px; text: c.top; font-size: 12px; color: Theme.muted; }
+        Label { x: 20px; y: 104px; height: 16px; text: c.bottom; font-size: 12px; color: Theme.muted; }
+        for i in 3: Rectangle {
+            x: 68px;
+            y: 48px + i * 32px;
+            width: parent.width - 88px;
+            height: 1px;
+            background: Theme.line;
+        }
+        Path {
+            x: 68px;
+            y: 47px;
+            width: parent.width - 88px;
+            height: 66px;
+            clip: true;
+            fit: fill;
+            viewbox-width: 1000;
+            viewbox-height: 100;
+            stroke: Theme.accent(App.accent);
+            stroke-width: 2px;
+            stroke-line-join: round;
+            commands: c.line;
+        }
+    }
+    Card {
+        VerticalLayout {
+            padding-left: 20px;
+            padding-right: 20px;
+            Option { text: "Записывать измерения в файл для Excel"; on: App.logging; toggled => { App.toggle("logging"); } }
+        }
+    }
+    HorizontalLayout {
+        alignment: space-between;
+        Note { text: "Последние 10 минут."; }
+        Link { text: "Папка с журналами"; clicked => { App.visit("logs"); } }
+    }
+}
+
+export component TestProgress inherits VerticalLayout {
+    spacing: 12px;
+    if App.test-share >= 0: Bar { share: App.test-share; ink: Theme.blue; }
+    if App.test-note != "": Note { text: App.test-note; }
+}
+
+component Test inherits VerticalLayout {
+    spacing: 12px;
+    Note { text: "Все ядра считают минуту, а программа записывает скорость, нагрев и мощность. Проверьте один профиль, потом другой: таблица покажет, что изменилось."; }
+    Card {
+        VerticalLayout {
+            padding-left: 20px;
+            padding-right: 20px;
+            HorizontalLayout {
+                height: 36px;
+                Cell { head: true; horizontal-stretch: 1; }
+                Cell { head: true; text: "До"; width: 150px; }
+                Cell { head: true; text: "После"; width: 150px; }
+            }
+            for r in App.test: VerticalLayout {
+                Line { }
+                HorizontalLayout {
+                    height: 36px;
+                    Cell { text: r.name; horizontal-stretch: 1; horizontal-alignment: left; }
+                    Cell { text: r.before; width: 150px; color: Theme.muted; }
+                    Cell { text: r.after; width: 150px; font-weight: 600; }
+                }
+            }
+        }
+    }
+    TestProgress { }
+    Rectangle { vertical-stretch: 1; }
+    Button {
+        text: App.test-share >= 0 ? "Остановить" : "Проверить минуту";
+        primary: App.test-share < 0;
+        fill: Theme.accent(App.accent);
+        clicked => { if App.test-share >= 0 { App.stop-test(); } else { App.run-test(false); } }
+    }
+}
+
+export component CoresPage inherits PageLayout {
+    Header {
+        title: "Ядра и пределы";
+        go-back => { App.open(Page.main); }
+    }
+    Segments {
+        options: ["Сейчас", "10 минут", "Проверка"];
+        current: App.tab;
+        picked(i) => {
+            App.tab = i;
+            App.open(Page.cores);
+        }
+    }
+    if App.tab == 0: Now { vertical-stretch: 1; }
+    if App.tab == 1: Charts { vertical-stretch: 1; }
+    if App.tab == 2: Test { vertical-stretch: 1; }
+}

@@ -1,9 +1,5 @@
-//! Обновление с GitHub Releases по мотивам RustShoter (update.rs): единственное,
-//! что программа берёт из сети. Проверка — последний релиз через API; обновление —
-//! скачать exe, текущий переименовать в `.old`, новый на его место, перезапуск.
-//! Сеть — WinHTTP (прокси системы, без новых крейтов).
-
-use std::path::{Path, PathBuf};
+//! Обновление с GitHub Releases — единственное, что программа берёт из сети. Новый exe встаёт на место
+//! прежнего, прежний ждёт рядом, пока новый не откроет своё окно: не открыл — всё возвращается назад.
 
 /// Репозиторий программы на GitHub (исходники и релизы — один открытый репозиторий).
 pub const REPO: &str = "Ubronies/RustyThrottle";
@@ -75,19 +71,18 @@ pub fn verify(bytes: &[u8], digest: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// GET по https через WinHTTP (прокси системы, редиректы сам). Тело ответа целиком;
-/// `progress(скачано, всего)`, всего = 0 — размер неизвестен.
-/// Кап тела ответа: exe ~21 МБ, но сервер/прокси может лить что угодно —
-/// без лимита медленная отдача копится в память бесконечно.
+/// Больше этого не скачиваем: программа весит два десятка мегабайт.
 const BODY_CAP: usize = 256 * 1024 * 1024;
 
+/// GET по https через WinHTTP: системный прокси, перенаправления сам. Тело ответа целиком;
+/// `progress(скачано, всего)`, всего = 0 — размер неизвестен.
 pub fn https_get(url: &str, mut progress: impl FnMut(u64, u64)) -> Result<Vec<u8>, String> {
     use windows_sys::Win32::Networking::WinHttp::*;
     let rest = url.strip_prefix("https://").ok_or("только https")?;
     let (host, path) = rest
         .split_once('/')
         .map_or((rest, "/".to_string()), |(h, p)| (h, format!("/{p}")));
-    let w = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let w = crate::win::wide;
     let (agent, host_w, path_w, get) = (w("RustyThrottle"), w(host), w(&path), w("GET"));
     let hdr = w("Accept: application/vnd.github+json\r\n");
     struct H(*mut core::ffi::c_void);
@@ -104,7 +99,7 @@ pub fn https_get(url: &str, mut progress: impl FnMut(u64, u64)) -> Result<Vec<u8
     unsafe {
         let s = H(WinHttpOpen(
             agent.as_ptr(),
-            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             std::ptr::null(),
             std::ptr::null(),
             0,
@@ -112,11 +107,10 @@ pub fn https_get(url: &str, mut progress: impl FnMut(u64, u64)) -> Result<Vec<u8
         if s.0.is_null() {
             return Err(err("WinHTTP"));
         }
-        // зависшая сеть — ошибка через полминуты, а не бесконечное «скачиваю»
-        if WinHttpSetTimeouts(s.0, 4000, 5000, 5000, 12000) == 0 {
+        // общего срока нет: медленный интернет — не ошибка. Ошибка — когда 20 секунд не приходит ни байта
+        if WinHttpSetTimeouts(s.0, 8000, 10000, 10000, 20000) == 0 {
             return Err(err("таймаут WinHTTP"));
         }
-        let started = std::time::Instant::now();
         let limit = if host == "api.github.com" {
             2 * 1024 * 1024
         } else {
@@ -178,9 +172,6 @@ pub fn https_get(url: &str, mut progress: impl FnMut(u64, u64)) -> Result<Vec<u8
             if n == 0 {
                 break;
             }
-            if started.elapsed().as_secs() > 150 {
-                return Err("Истекло время загрузки".into());
-            }
             if body.len() + n as usize > limit {
                 return Err("слишком большой ответ сервера".into());
             }
@@ -208,10 +199,6 @@ pub fn latest() -> Result<Option<Release>, String> {
     }
 }
 
-fn old_path(exe: &Path) -> PathBuf {
-    exe.with_extension("exe.old")
-}
-
 /// Заголовок PE: machine (offset e_lfanew+4) — x64 = 0x8664. Чужая архитектура
 /// (ARM64-сборка в релизе) проходит gate «MZ», свапается и программа не
 /// стартует — проверяем до подмены.
@@ -226,57 +213,71 @@ fn is_x64_pe(bytes: &[u8]) -> bool {
         && u16::from_le_bytes(bytes[machine_at..machine_at + 2].try_into().unwrap()) == 0x8664
 }
 
-/// Новый exe на место `exe`: текущий → `.old` (запущенный exe переименовать можно, удалить — нет).
-pub fn swap_in(exe: &Path, new_bytes: &[u8]) -> Result<(), String> {
-    // exe Windows начинается с «MZ»: страница с ошибкой вместо файла не заменит программу
-    if new_bytes.len() < 64 * 1024 || !new_bytes.starts_with(b"MZ") {
-        return Err("скачался не exe".into());
+/// Скачать, проверить и поставить новую версию. Лимиты и окно тем временем работают.
+/// `progress` — доля скачанного 0..1.
+pub fn install(r: &Release, progress: impl Fn(f32), check: impl Fn()) -> Result<(), String> {
+    let url = r
+        .exe_url
+        .as_deref()
+        .ok_or("В выпуске на GitHub нет файла программы")?;
+    let digest = r
+        .digest
+        .as_deref()
+        .ok_or("GitHub не сообщил контрольную сумму файла")?;
+    let bytes = https_get(url, |n, all| {
+        progress(if all > 0 { n as f32 / all as f32 } else { 0.0 })
+    })?;
+    check();
+    verify(&bytes, digest)?;
+    // страница с ошибкой или сборка под ARM не должны встать на место программы
+    if bytes.len() < 64 * 1024 || !is_x64_pe(&bytes) {
+        return Err("Скачался не тот файл".into());
     }
-    if !is_x64_pe(new_bytes) {
-        return Err("скачанный exe не для Windows x64".into());
-    }
-    let tmp = exe.with_extension("exe.new");
-    use std::io::Write;
-    let mut file =
-        std::fs::File::create_new(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    file.write_all(new_bytes)
-        .and_then(|_| file.sync_all())
-        .map_err(|e| e.to_string())?;
-    drop(file);
-    let old = old_path(exe);
-    let _ = std::fs::remove_file(&old);
-    std::fs::rename(exe, &old).map_err(|e| format!("{}: {e}", exe.display()))?;
-    if let Err(e) = std::fs::rename(&tmp, exe) {
-        // не вышло — вернуть как было, программа не должна пропасть
-        let _ = std::fs::rename(&old, exe);
-        return Err(format!("{}: {e}", exe.display()));
-    }
-    Ok(())
+    crate::setup::put_exe(&bytes)
 }
 
-pub fn install_and_launch(
-    exe: &Path,
-    bytes: &[u8],
-    launch: impl FnOnce() -> Result<(), String>,
-) -> Result<(), String> {
-    let tmp = exe.with_extension("exe.new");
-    if tmp.exists() {
-        std::fs::remove_file(tmp).map_err(|e| e.to_string())?;
+/// Запустить новую версию и дождаться, пока она создаст своё окно. Не вышло — вернуть прежнюю.
+pub fn launch_new(minimized: bool) -> Result<(), String> {
+    let undo = |e: String| match crate::setup::roll_back() {
+        Ok(()) => Err(format!("{e} Прежняя версия на месте.")),
+        Err(x) => Err(format!("{e} Вернуть прежнюю не удалось: {x}")),
+    };
+    let mut cmd = std::process::Command::new(crate::setup::exe());
+    cmd.current_dir(crate::win::system32())
+        .args(["--after-update", &std::process::id().to_string()]);
+    if minimized {
+        cmd.arg("--minimized");
     }
-    swap_in(exe, bytes)?;
-    if let Err(e) = launch() {
-        let old = old_path(exe);
-        std::fs::rename(&old, exe)
-            .map_err(|cause| format!("{e}. Резервная копия {}: {cause}", old.display()))?;
-        return Err(format!("{e}. Восстановлена предыдущая версия"));
+    // антивирус проверяет новый файл и секунду-другую не даёт его открыть
+    let mut child = match crate::win::retry(|| cmd.spawn()) {
+        Ok(c) => c,
+        Err(e) => return undo(format!("Новая версия не запустилась: {e}.")),
+    };
+    let ready = ready_file(child.id());
+    for _ in 0..300 {
+        if ready.exists() {
+            return Ok(());
+        }
+        if let Ok(Some(code)) = child.try_wait() {
+            return undo(format!("Новая версия сразу закрылась ({code})."));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    Ok(())
+    let _ = child.kill();
+    let _ = child.wait();
+    undo("Новая версия не ответила за 30 секунд.".into())
 }
 
-/// На старте: убрать `.old`/`.new`, оставшиеся от прошлого обновления.
-pub fn cleanup(exe: &Path) {
-    let _ = std::fs::remove_file(old_path(exe));
-    let _ = std::fs::remove_file(exe.with_extension("exe.new"));
+fn ready_file(pid: u32) -> std::path::PathBuf {
+    let me = std::env::current_exe().unwrap_or_default();
+    me.with_file_name(format!("ready-{pid}"))
+}
+
+/// Новая копия — старой: «я работаю, можешь выходить». Старая ждёт файл рядом с exe.
+pub fn tell_ready() {
+    if let Err(e) = std::fs::write(ready_file(std::process::id()), b"") {
+        crate::win::log(&format!("не сказал прежней копии, что запустился: {e}"));
+    }
 }
 
 #[cfg(test)]
@@ -362,35 +363,5 @@ mod tests {
         assert!(!is_x64_pe(&arm));
         assert!(!is_x64_pe(b"MZ"));
         assert!(!is_x64_pe(&[0u8; 32]));
-    }
-
-    #[test]
-    fn failed_launch_restores_old_binary() {
-        let d = std::env::temp_dir().join(format!("rt-rollback-{}", std::process::id()));
-        std::fs::create_dir(&d).unwrap();
-        let exe = d.join("RustyThrottle.exe");
-        std::fs::write(&exe, b"previous").unwrap();
-        assert!(install_and_launch(&exe, &fake_exe(5), || Err("blocked".into())).is_err());
-        assert_eq!(std::fs::read(&exe).unwrap(), b"previous");
-        std::fs::remove_file(exe).unwrap();
-        std::fs::remove_dir(d).unwrap();
-    }
-    #[test]
-    fn swap_replaces_exe_and_keeps_old() {
-        let d = std::env::temp_dir().join(format!("rusty-throttle-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        let exe = d.join("RustyThrottle.exe");
-        std::fs::write(&exe, b"MZold").unwrap();
-        let new = fake_exe(7);
-        swap_in(&exe, &new).unwrap();
-        assert_eq!(std::fs::read(&exe).unwrap(), new);
-        assert_eq!(std::fs::read(old_path(&exe)).unwrap(), b"MZold");
-        cleanup(&exe);
-        assert!(!old_path(&exe).exists());
-        // мусор вместо exe — программа не тронута
-        assert!(swap_in(&exe, b"<html>not found</html>").is_err());
-        assert_eq!(std::fs::read(&exe).unwrap(), new);
-        let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -1,1976 +1,726 @@
-import { Slider, Switch, CheckBox, SpinBox, Palette, ScrollView, LineEdit } from "std-widgets.slint";
+import { Bar, Button, Card, Cross, Header, Label, Line, Link, Metric, Note, Option, PageLayout, PresetIcon, Press, Segments, Slider, Switch, Theme } from "parts.slint";
+import { App, Page } from "state.slint";
+import { CoresPage, TestProgress } from "cores.slint";
 
-export struct CoreInfo { id: int, temp: int, mhz: int }
+export { App, Page }
 
-// Палитра «Тихий ПК» (Cosmic Dark, по выбору владельца)
-export global Theme {
-    out property <color> bg: #121417;
-    out property <color> card: #1A1D23;
-    out property <color> line: #2A2F3A;
-    out property <color> fg: #F8FAFC;
-    out property <color> fg-mid: #E2E8F0;
-    out property <color> fg-muted: #64748B;
-    out property <color> accent: #38BDF8;
-    out property <color> accent-dark: #1E3A5F;
-    out property <color> accent-soft: #7DD3FC;
-    out property <color> warn: #FBBF24;
-    out property <color> danger: #F87171;
-    out property <color> ok: #34D399;
-}
-
-component PresetChip inherits Rectangle {
-    in property <string> title;
-    in property <string> subtitle;
-    in property <image> icon;
-    in property <bool> active;
-    in property <color> accent: Theme.accent;
-    callback clicked();
-    callback edit();
-
-    height: 54px;
-    border-radius: 10px;
-    background: root.active ? Theme.accent-dark : (touch.has-hover ? #232832 : Theme.card);
+component Pill inherits Rectangle {
+    private property <color> ink: App.status-kind == 0 ? Theme.ok : App.status-kind == 1 ? Theme.blue
+        : App.status-kind == 2 ? Theme.warn : App.status-kind == 3 ? Theme.bad : Theme.muted;
+    height: 28px;
+    width: words.preferred-width;
+    border-radius: 14px;
     border-width: 1px;
-    border-color: root.active ? root.accent : Theme.line;
-
-    animate background, border-color { duration: 150ms; }
-
-    touch := TouchArea {
-        clicked => { root.clicked(); }
-        mouse-cursor: pointer;
-    }
-
-    HorizontalLayout {
-        alignment: center;
-        padding-left: 10px;
-        padding-right: 34px;
+    border-color: root.ink;
+    background: root.ink.transparentize(0.84);
+    accessible-role: text;
+    accessible-label: App.status;
+    words := HorizontalLayout {
+        padding-left: 13px;
+        padding-right: 13px;
         spacing: 8px;
-
-        // Обёртка с центрированием: без неё фиксированная иконка прижимается к верху строки
         VerticalLayout {
             alignment: center;
-            Image {
-                source: root.icon;
-                width: 18px;
-                height: 18px;
-                colorize: root.active ? root.accent : Theme.fg-muted;
+            Rectangle {
+                width: 6px;
+                height: 6px;
+                border-radius: 3px;
+                background: root.ink;
             }
         }
+        Label {
+            text: App.status;
+            font-size: 13px;
+            font-weight: 600;
+            color: root.ink;
+        }
+    }
+}
+
+component Metrics inherits Card {
+    in property <bool> small;
+    height: root.small ? 66px : 88px;
+    HorizontalLayout {
+        Metric { name: "Температура"; value: App.temp; small: root.small; }
+        Metric { name: "Мощность"; value: App.watts; divider: true; small: root.small; }
+        Metric { name: "Частота"; value: App.mhz; divider: true; small: root.small; }
+    }
+}
+
+component PresetButton inherits Press {
+    in property <int> index;
+    in property <string> name;
+    in property <string> sub;
+    in property <int> accent;
+    out property <bool> on: root.index == App.active;
+    label: root.name + ", " + root.sub;
+    accessible-checkable: true;
+    accessible-checked: root.on;
+    border-width: 1px;
+    border-color: root.on ? Theme.accent(root.accent) : Theme.line;
+    background: root.on ? Theme.shade(root.accent) : root.hovered ? Theme.hover : Theme.card;
+    clicked => { App.pick(root.index); }
+}
+
+component MainPage inherits PageLayout {
+    alignment: start;
+    Header {
+        back: false;
+        title: "Контроль нагрева и шума";
+        sub: App.cpu;
         VerticalLayout {
             alignment: center;
-            spacing: 2px;
-
-            Text {
-                text: root.title;
-                color: root.active ? Theme.fg : Theme.fg-mid;
-                font-size: 13px;
-                font-weight: 700;
-                wrap: word-wrap;
-                overflow: elide;
+            Pill { }
+        }
+    }
+    Metrics { }
+    HorizontalLayout {
+        spacing: 12px;
+        height: 72px;
+        for p[i] in App.presets: card := PresetButton {
+            index: i;
+            name: p.name;
+            sub: p.sub;
+            accent: p.accent;
+            horizontal-stretch: 1;
+            preferred-width: 0;
+            border-radius: 12px;
+            HorizontalLayout {
+                padding-left: 20px;
+                padding-right: 8px;
+                spacing: 12px;
+                VerticalLayout {
+                    alignment: center;
+                    PresetIcon { kind: i; ink: card.on ? Theme.accent(p.accent) : Theme.muted; }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 1;
+                    Label { height: 20px; text: p.name; font-size: 15px; font-weight: 600; }
+                    Label { height: 18px; text: p.sub; font-size: 13px; color: card.on ? Theme.mid : Theme.muted; }
+                }
             }
-            Text {
-                text: root.subtitle;
-                color: root.active ? root.accent : Theme.fg-muted;
-                font-size: 11px;
-                wrap: word-wrap;
-                overflow: elide;
+        }
+    }
+    Card {
+        VerticalLayout {
+            padding-left: 20px;
+            padding-right: 20px;
+            if App.note != "": VerticalLayout {
+                padding-top: 14px;
+                padding-bottom: 14px;
+                Note { text: App.note; }
+            }
+            if App.active < 0: VerticalLayout {
+                padding-top: 14px;
+                padding-bottom: 14px;
+                Note { text: "Выберите профиль, и программа начнёт держать его лимиты. Пока процессор работает с заводскими."; }
+            }
+            if App.active >= 0 && App.has-watts: Slider {
+                text: App.live.hold ? "Долгая мощность на старте" : "Долгая мощность";
+                value-text: App.live.pl1 + " Вт";
+                value: App.live.pl1;
+                minimum: App.pl-min;
+                maximum: App.pl-max;
+                live: App.watts-now;
+                ink: Theme.accent(App.accent);
+                moved(v) => { App.edit("pl1", v); }
+            }
+            if App.active >= 0 && App.has-watts: Line { }
+            if App.active >= 0 && App.has-watts: Slider {
+                text: "Короткий пик";
+                value-text: App.live.pl2 + " Вт";
+                value: App.live.pl2;
+                minimum: App.pl-min;
+                maximum: App.pl-max;
+                ink: Theme.accent(App.accent);
+                moved(v) => { App.edit("pl2", v); }
+            }
+            if App.active >= 0 && App.has-watts: Line { }
+            if App.active >= 0 && App.has-temp: Slider {
+                text: App.live.hold ? "Держать температуру" : "Потолок температуры";
+                value-text: App.live.temp + " °C";
+                value: App.live.temp;
+                minimum: App.temp-min;
+                maximum: App.temp-max;
+                live: App.temp-now;
+                ink: Theme.accent(App.accent);
+                moved(v) => { App.edit("temp", v); }
+            }
+            // место лимита, которого у процессора нет, занимает частота: она работает всегда
+            if App.active >= 0 && !(App.has-watts && App.has-temp): Slider {
+                text: "Частота не выше";
+                value-text: App.freq-text(App.live.freq);
+                value: App.live.freq;
+                minimum: App.freq-min;
+                maximum: App.freq-max;
+                live: App.freq-now;
+                ink: Theme.accent(App.accent);
+                moved(v) => { App.edit("freq", v); }
             }
         }
     }
-
-    // Шестерёнка в правом верхнем углу: клик по карточке применяет профиль,
-    // клик по шестерёнке открывает редактор
-    Rectangle {
-        x: parent.width - self.width - 6px;
-        y: 6px;
-        width: 22px;
-        height: 22px;
-        border-radius: 6px;
-        background: gear-touch.has-hover ? #232832 : transparent;
-
-        gear-touch := TouchArea {
-            mouse-cursor: pointer;
-            clicked => { root.edit(); }
-        }
-        Image {
-            x: (parent.width - self.width) / 2;
-            y: (parent.height - self.height) / 2;
-            source: @image-url("../assets/icons/settings.svg");
-            width: 12px;
-            height: 12px;
-            colorize: gear-touch.has-hover ? Theme.fg-mid : Theme.fg-muted;
+    Card {
+        VerticalLayout {
+            padding-left: 20px;
+            padding-right: 20px;
+            Option { text: "Запускать вместе с Windows"; on: App.autostart; toggled => { App.toggle("autostart"); } }
+            Line { }
+            Option { text: "При закрытии окна оставаться в трее"; on: App.close-to-tray; toggled => { App.toggle("close-to-tray"); } }
         }
     }
-}
-
-component Card inherits Rectangle {
-    background: Theme.card;
-    border-radius: 12px;
-    border-width: 1px;
-    border-color: Theme.line;
-}
-
-component RatioCell inherits VerticalLayout {
-    in property <string> label;
-    in property <bool> enabled;
-    in-out property <int> value-rr;
-    spacing: 2px;
-    Text { text: root.label; color: Theme.fg-muted; font-size: 10px; horizontal-alignment: center; }
-    SpinBox {
-        height: 30px;
-        width: 58px;
-        enabled: root.enabled;
-        minimum: 8;
-        maximum: 120;
-        value <=> root.value-rr;
+    HorizontalLayout {
+        spacing: 12px;
+        Button { text: "Профиль"; bold: false; horizontal-stretch: 1; preferred-width: 0; enabled: App.active >= 0; clicked => { App.open(Page.profile); } }
+        Button { text: "Ядра"; bold: false; horizontal-stretch: 1; preferred-width: 0; clicked => { App.open(Page.cores); } }
+        Button {
+            text: App.has-voltage ? "Напряжение" : "Автоматика";
+            bold: false;
+            horizontal-stretch: 1;
+            preferred-width: 0;
+            enabled: !App.has-voltage || App.active >= 0;
+            clicked => { App.open(App.has-voltage ? Page.voltage : Page.rules); }
+        }
+        Button {
+            text: App.update-state == 3 ? "Обновить" : "Программа";
+            bold: App.update-state == 3;
+            primary: App.update-state == 3;
+            fill: Theme.blue;
+            horizontal-stretch: 1;
+            preferred-width: 0;
+            clicked => { App.open(Page.program); }
+        }
     }
 }
 
-// — Редактор профиля: компоненты панели —
-
-component ModePill inherits Rectangle {
-    in property <string> label;
-    in property <bool> selected;
-    callback clicked();
-
-    height: 30px;
-    border-radius: 8px;
-    border-width: 1px;
-    border-color: root.selected ? Theme.accent : Theme.line;
-    background: root.selected ? Theme.accent-dark : (touch.has-hover ? #232832 : transparent);
-    animate background, border-color { duration: 120ms; }
-
-    touch := TouchArea {
-        mouse-cursor: pointer;
-        clicked => { root.clicked(); }
-    }
-
-    Text {
-        text: root.label;
-        color: root.selected ? Theme.accent-soft : Theme.fg-muted;
-        font-size: 11.5px;
-        font-weight: root.selected ? 700 : 500;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-    }
-}
-
-component ColorDot inherits Rectangle {
-    in property <color> dot-color;
-    in property <bool> selected;
-    callback clicked();
-
+component Dot inherits Press {
+    in property <int> accent;
+    in property <bool> on;
     width: 22px;
     height: 22px;
     border-radius: 11px;
-    background: root.dot-color;
-    border-width: root.selected ? 2px : 1px;
-    border-color: root.selected ? Theme.fg : Theme.line;
-
-    touch := TouchArea {
-        mouse-cursor: pointer;
-        clicked => { root.clicked(); }
+    background: Theme.accent(root.accent);
+    accessible-checkable: true;
+    accessible-checked: root.on;
+    if root.on: Rectangle {
+        x: -4px;
+        y: -4px;
+        width: 30px;
+        height: 30px;
+        border-radius: 15px;
+        border-width: 2px;
+        border-color: Theme.fg;
     }
 }
 
-component EditorCard inherits Rectangle {
-    background: Theme.card;
-    border-radius: 12px;
-    border-width: 1px;
-    border-color: Theme.line;
-}
-
-// export: нужен slint-viewer'у для скриншотов; в рантайме используется внутри окна
-component PresetEditorView inherits Rectangle {
-    background: Theme.bg;
-
-    in property <int> preset-index;
-    in-out property <string> preset-name;
-    in-out property <int> accent-index;
-    in-out property <int> turbo-mode;
-    in-out property <float> max-freq-ghz;
-    in-out property <float> pl1-watts;
-    in-out property <float> pl2-watts;
-    in-out property <bool> link-pl2;
-    in-out property <float> voltage-mv;
-    in-out property <float> max-temp-c;
-    in-out property <int> epp-mode;
-    in-out property <bool> lock-limits;
-    // возможности железа (пробы при старте) — закрытое блокируется честно
-    in property <bool> hwp-available: false;
-    in property <bool> fivr-unlocked: false;
-    in property <bool> tcc-locked: false;
-    // AMD: свои подписи лимитов, Curve Optimizer вместо FIVR
-    in property <bool> is-amd: false;
-    in property <bool> limits-supported: true;
-    in property <bool> co-supported: true;
-    in property <bool> freq-cap-supported: true;
-    in property <int> tj-max-c: 100;
-    in property <float> base-freq-ghz: 3.8;
-    in property <float> stock-max-freq-ghz: 5.1;
-    in property <float> slider-max-freq-ghz: 5.1; // заводской максимум (+0.4 при открытом разгоне)
-    in property <float> min-watts: 15;
-    in property <float> max-watts: 160;
-    // нано-класс (пассивные ≤ 18 Вт): ползунок частоты от 0.8 ГГц / 8x
-    in property <bool> nano-class: false;
-
-    callback cancel();
-    callback reset-default(int);
-    callback save-preset(int);
-    callback lock-toggled();
-
-    property <color> current-accent: accent-index == 0 ? #38BDF8 : accent-index == 1 ? #34D399 : accent-index == 2 ? #FBBF24 : #F87171;
-    property <bool> is-overclock: max-freq-ghz > stock-max-freq-ghz + 0.05;
-
-    VerticalLayout {
-        padding: 16px;
-        // справа запас под скроллбар — он не должен ложиться на контролы
-        padding-right: 30px;
-        spacing: 12px;
-
-        // Закреплённая шапка: назад + заголовок + сброс
+component ProfilePage inherits PageLayout {
+    private property <color> ink: Theme.accent(App.draft.accent);
+    Header {
+        title: "Профиль «" + App.draft.name + "»";
+        go-back => { App.open(Page.main); }
+    }
+    Card {
+        height: 64px;
         HorizontalLayout {
-            alignment: space-between;
-            height: 32px;
-            HorizontalLayout {
-                spacing: 10px;
-                alignment: start;
-                Rectangle {
-                    width: 32px;
-                    height: 32px;
-                    border-radius: 8px;
-                    background: back-touch.has-hover ? #232832 : Theme.card;
-                    border-width: 1px;
-                    border-color: Theme.line;
-
-                    back-touch := TouchArea {
-                        mouse-cursor: pointer;
-                        clicked => { root.cancel(); }
-                    }
-                    Text {
-                        text: "←";
-                        color: Theme.fg;
-                        font-size: 15px;
-                        font-weight: 700;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-                }
-                VerticalLayout {
-                    alignment: center;
-                    Text {
-                        text: "Профиль «\{root.preset-name}»";
-                        color: Theme.fg;
-                        font-size: 16px;
-                        font-weight: 700;
-                        overflow: elide;
-                    }
-                }
-            }
-            Rectangle {
-                width: 88px;
-                height: 28px;
-                border-radius: 7px;
-                background: reset-touch.has-hover ? #232832 : transparent;
-                border-width: 1px;
-                border-color: Theme.line;
-
-                reset-touch := TouchArea {
-                    mouse-cursor: pointer;
-                    clicked => { root.reset-default(root.preset-index); }
-                }
-                Text {
-                    text: "Сбросить";
-                    color: Theme.fg-muted;
-                    font-size: 11.5px;
-                    font-weight: 600;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                }
-            }
-        }
-
-        // Прокручиваемая середина с карточками
-        ScrollView {
-            vertical-stretch: 1;
+            padding-left: 20px;
+            padding-right: 20px;
+            spacing: 20px;
             VerticalLayout {
-                spacing: 10px;
-
-                // Название и цвет
-                EditorCard {
-                    VerticalLayout {
-                        padding: 14px;
-                        spacing: 10px;
-
-                        Text {
-                            text: "НАЗВАНИЕ И ЦВЕТ";
-                            color: Theme.fg-muted;
-                            font-size: 10px;
-                            font-weight: 700;
-                            letter-spacing: 0.8px;
-                        }
-                        HorizontalLayout {
-                            spacing: 12px;
-                            LineEdit {
-                                text <=> root.preset-name;
-                                vertical-stretch: 0;
-                            }
-                            HorizontalLayout {
-                                spacing: 4px;
-                                ColorDot { dot-color: #38BDF8; selected: root.accent-index == 0; clicked => { root.accent-index = 0; } }
-                                ColorDot { dot-color: #34D399; selected: root.accent-index == 1; clicked => { root.accent-index = 1; } }
-                                ColorDot { dot-color: #FBBF24; selected: root.accent-index == 2; clicked => { root.accent-index = 2; } }
-                                ColorDot { dot-color: #F87171; selected: root.accent-index == 3; clicked => { root.accent-index = 3; } }
-                            }
-                        }
-                        Text {
-                            text: "Цвет подсветки профиля в меню трея";
-                            color: Theme.fg-muted;
-                            font-size: 10.5px;
-                        }
-                    }
-                }
-
-                // Частота и разгон — только там, где множителями можно управлять
-                if root.freq-cap-supported: EditorCard {
-                    VerticalLayout {
-                        padding: 14px;
-                        spacing: 10px;
-
-                        Text {
-                            text: "ЧАСТОТА И РАЗГОН (TURBO BOOST)";
-                            color: Theme.fg-muted;
-                            font-size: 10px;
-                            font-weight: 700;
-                            letter-spacing: 0.8px;
-                        }
-                        HorizontalLayout {
-                            spacing: 6px;
-                            ModePill { label: "База (" + Math.round(root.base-freq-ghz * 10) / 10 + " ГГц)"; selected: root.turbo-mode == 0; clicked => { root.turbo-mode = 0; } }
-                            ModePill { label: "Свой потолок"; selected: root.turbo-mode == 1; clicked => { root.turbo-mode = 1; } }
-                            ModePill { label: root.is-amd ? "Без лимита" : "Максимум (" + Math.round(root.stock-max-freq-ghz * 10) / 10 + " ГГц)"; selected: root.turbo-mode == 2; clicked => { root.turbo-mode = 2; } }
-                        }
-                        Text {
-                            text: root.turbo-mode == 0 ? "Буст выключен, частота может опускаться ниже базовой"
-                                : root.turbo-mode == 2 ? "Потолок частоты снят, действуют лимиты мощности"
-                                : "Потолок частоты зависит от поддержки процессором и Windows";
-                            color: Theme.fg-muted;
-                            font-size: 11px;
-                            wrap: word-wrap;
-                        }
-                        if root.turbo-mode == 1: VerticalLayout {
-                            spacing: 4px;
-                            HorizontalLayout {
-                                alignment: space-between;
-                                Text {
-                                    text: root.is-overclock ? "Целевая частота разгона" : "Потолок частоты под нагрузкой";
-                                    color: root.is-overclock ? Theme.warn : Theme.accent;
-                                    font-size: 12px;
-                                    font-weight: 600;
-                                }
-                                Text {
-                                    text: Math.round(root.max-freq-ghz * 10) / 10 + " ГГц";
-                                    color: root.is-overclock ? Theme.warn : Theme.accent;
-                                    font-size: 12.5px;
-                                    font-weight: 700;
-                                }
-                            }
-                            Slider {
-                                minimum: root.is-amd || root.nano-class ? 0.8 : root.base-freq-ghz;
-                                maximum: root.slider-max-freq-ghz;
-                                value <=> root.max-freq-ghz;
-                            }
-                        }
-                    }
-                }
-                if !root.freq-cap-supported: EditorCard {
-                    VerticalLayout {
-                        padding: 14px;
-                        spacing: 6px;
-
-                        Text {
-                            text: "ЧАСТОТА И РАЗГОН (TURBO BOOST)";
-                            color: Theme.fg-muted;
-                            font-size: 10px;
-                            font-weight: 700;
-                            letter-spacing: 0.8px;
-                        }
-                        Text {
-                            text: "Фиксация частоты на этом процессоре не поддерживается — мощность ограничивается лимитами ниже";
-                            color: Theme.fg-muted;
-                            font-size: 11px;
-                            wrap: word-wrap;
-                        }
-                    }
-                }
-
-                // Лимиты мощности
-                EditorCard {
-                    VerticalLayout {
-                        padding: 14px;
-                        spacing: 10px;
-
-                        HorizontalLayout {
-                            alignment: space-between;
-                            Text {
-                                text: "ЛИМИТЫ МОЩНОСТИ";
-                                color: Theme.fg-muted;
-                                font-size: 10px;
-                                font-weight: 700;
-                                letter-spacing: 0.8px;
-                                vertical-alignment: center;
-                            }
-                            HorizontalLayout {
-                                spacing: 6px;
-                                Text {
-                                    text: "Авто-пик (+15%)";
-                                    color: Theme.fg-muted;
-                                    font-size: 11px;
-                                    vertical-alignment: center;
-                                }
-                                Switch {
-                                    checked <=> root.link-pl2;
-                                    toggled => { root.pl2-watts = root.link-pl2 ? Math.min(root.pl1-watts * 1.15, root.is-amd ? root.max-watts : root.max-watts * 1.25) : Math.max(root.pl1-watts, root.pl2-watts); }
-                                }
-                            }
-                        }
-                        VerticalLayout {
-                            spacing: 4px;
-                            HorizontalLayout {
-                                alignment: space-between;
-                                Text {
-                                    text: root.is-amd ? "Постоянная мощность (STAPM / Slow PPT)" : "PL1 — постоянный лимит нагрева";
-                                    color: Theme.fg-mid;
-                                    font-size: 12.5px;
-                                    font-weight: 600;
-                                    overflow: elide;
-                                }
-                                Text {
-                                    text: root.max-watts <= 30 ? Math.round(root.pl1-watts * 10) / 10 + " Вт" : Math.round(root.pl1-watts) + " Вт";
-                                    color: root.current-accent;
-                                    font-size: 12.5px;
-                                    font-weight: 700;
-                                }
-                            }
-                            Slider {
-                                enabled: root.limits-supported;
-                                minimum: root.min-watts;
-                                maximum: root.max-watts;
-                                value <=> root.pl1-watts;
-                                changed(value) => {
-                                    root.pl2-watts = root.link-pl2 ? Math.min(root.pl1-watts * 1.15, root.is-amd ? root.max-watts : root.max-watts * 1.25) : Math.max(root.pl1-watts, root.pl2-watts);
-                                }
-                            }
-                        }
-                        if !root.link-pl2: VerticalLayout {
-                            spacing: 4px;
-                            HorizontalLayout {
-                                alignment: space-between;
-                                Text {
-                                    text: root.is-amd ? "Кратковременный пик (Fast PPT)" : "PL2 — кратковременный пик";
-                                    color: Theme.fg-mid;
-                                    font-size: 12.5px;
-                                    font-weight: 600;
-                                    overflow: elide;
-                                }
-                                Text {
-                                    text: root.max-watts <= 30 ? Math.round(root.pl2-watts * 10) / 10 + " Вт" : Math.round(root.pl2-watts) + " Вт";
-                                    color: root.current-accent;
-                                    font-size: 12.5px;
-                                    font-weight: 700;
-                                }
-                            }
-                            Slider {
-                                enabled: root.limits-supported;
-                                minimum: root.pl1-watts;
-                                maximum: root.is-amd ? root.max-watts : root.max-watts * 1.25;
-                                value <=> root.pl2-watts;
-                            }
-                        }
-                    }
-                }
-
-                // Напряжение и защита от перегрева
-                EditorCard {
-                    VerticalLayout {
-                        padding: 14px;
-                        spacing: 10px;
-
-                        HorizontalLayout {
-                            alignment: space-between;
-                            Text {
-                                text: root.is-amd ? "НАПРЯЖЕНИЕ (CURVE OPTIMIZER) И ЗАЩИТА" : "НАПРЯЖЕНИЕ И ЗАЩИТА ОТ ПЕРЕГРЕВА";
-                                color: Theme.fg-muted;
-                                font-size: 10px;
-                                font-weight: 700;
-                                letter-spacing: 0.8px;
-                                vertical-alignment: center;
-                            }
-                            if root.is-amd: Rectangle {
-                                width: 110px;
-                                height: 18px;
-                                border-radius: 5px;
-                                background: #2D1A1E;
-                                border-width: 1px;
-                                border-color: Theme.danger;
-                                Text {
-                                    text: "CO недоступен";
-                                    color: #FCA5A5;
-                                    font-size: 9.5px;
-                                    font-weight: 600;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
-                                }
-                            }
-                            if !root.is-amd && !root.fivr-unlocked: Rectangle {
-                                width: 110px;
-                                height: 18px;
-                                border-radius: 5px;
-                                background: #2D1A1E;
-                                border-width: 1px;
-                                border-color: Theme.danger;
-                                Text {
-                                    text: "FIVR недоступен";
-                                    color: #FCA5A5;
-                                    font-size: 9.5px;
-                                    font-weight: 600;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
-                                }
-                            }
-                        }
-                        // AMD: Curve Optimizer (сдвиг кривой В/частота); в v0.2.0
-                        // протокол не верифицирован — ползунок честно неактивен
-                        if root.is-amd: VerticalLayout {
-                            spacing: 4px;
-                            HorizontalLayout {
-                                alignment: space-between;
-                                Text {
-                                    text: "Curve Optimizer (сдвиг кривой)";
-                                    color: Theme.fg-mid;
-                                    font-size: 12.5px;
-                                    font-weight: 600;
-                                    overflow: elide;
-                                }
-                                Text {
-                                    text: root.voltage-mv == 0 ? "CO 0" : "CO " + Math.round(root.voltage-mv) + " (~ " + Math.round(root.voltage-mv * 4) + " мВ)";
-                                    color: root.voltage-mv < -0.5 ? Theme.ok : Theme.fg-muted;
-                                    font-size: 12.5px;
-                                    font-weight: 700;
-                                }
-                            }
-                            Slider {
-                                enabled: root.co-supported;
-                                minimum: -30;
-                                maximum: 0;
-                                value <=> root.voltage-mv;
-                                changed(value) => { root.voltage-mv = Math.round(value); }
-                            }
-                            Text {
-                                text: root.co-supported ? "Один шаг CO ≈ 3–5 мВ; минус снижает нагрев" : "Сдвиг кривой пока не подключён — ползунок неактивен";
-                                color: Theme.fg-muted;
-                                font-size: 10.5px;
-                            }
-                        }
-                        // Intel: андервольт FIVR через OC Mailbox 0x150
-                        if !root.is-amd: VerticalLayout {
-                            spacing: 4px;
-                            opacity: root.fivr-unlocked ? 1.0 : 0.45;
-                            HorizontalLayout {
-                                alignment: space-between;
-                                Text {
-                                    text: "Смещение напряжения (Core и Cache)";
-                                    color: Theme.fg-mid;
-                                    font-size: 12.5px;
-                                    font-weight: 600;
-                                }
-                                Text {
-                                    text: (root.voltage-mv > 0.5 ? "+" : "") + Math.round(root.voltage-mv) + " мВ";
-                                    color: root.voltage-mv < -0.5 ? Theme.ok : (root.voltage-mv > 0.5 ? Theme.warn : Theme.fg-muted);
-                                    font-size: 12.5px;
-                                    font-weight: 700;
-                                }
-                            }
-                            Slider {
-                                enabled: root.fivr-unlocked;
-                                minimum: -120;
-                                maximum: 50;
-                                value <=> root.voltage-mv;
-                                changed(value) => { root.voltage-mv = Math.round(value / 5) * 5; }
-                            }
-                            Text {
-                                text: "Минус снижает нагрев при той же частоте; шаг 5 мВ";
-                                color: Theme.fg-muted;
-                                font-size: 10.5px;
-                            }
-                        }
-                        if (root.is-amd ? root.limits-supported : !root.tcc-locked): Rectangle { height: 1px; background: Theme.line; }
-                        if (root.is-amd ? root.limits-supported : !root.tcc-locked): VerticalLayout {
-                            spacing: 4px;
-                            HorizontalLayout {
-                                alignment: space-between;
-                                Text {
-                                    text: "Температурный потолок (троттлинг)";
-                                    color: Theme.fg-mid;
-                                    font-size: 12.5px;
-                                    font-weight: 600;
-                                }
-                                Text {
-                                    text: Math.round(root.max-temp-c) + " °C";
-                                    color: Math.round(root.max-temp-c) <= 80 ? Theme.accent : (Math.round(root.max-temp-c) >= 95 ? Theme.danger : Theme.warn);
-                                    font-size: 12.5px;
-                                    font-weight: 700;
-                                }
-                            }
-                            Slider {
-                                minimum: root.is-amd ? 70 : 75;
-                                maximum: root.is-amd ? 95 : root.tj-max-c;
-                                value <=> root.max-temp-c;
-                            }
-                            Text {
-                                text: root.is-amd ? "Потолок Tctl Limit через SMU: SMU сбросит частоту выше порога" : "Процессор сам сбросит частоту выше порога (TCC offset, 0x1A2)";
-                                color: Theme.fg-muted;
-                                font-size: 10.5px;
-                            }
-                        }
-                        if root.tcc-locked: Text {
-                            text: "Температурный порог залочен в BIOS (0x1A2, бит 31)";
-                            color: Theme.fg-muted;
-                            font-size: 10.5px;
-                        }
-                    }
-                }
-
-                // Характер работы и защита
-                EditorCard {
-                    VerticalLayout {
-                        padding: 14px;
-                        spacing: 10px;
-
-                        Text {
-                            text: "ХАРАКТЕР РАБОТЫ И ЗАЩИТА";
-                            color: Theme.fg-muted;
-                            font-size: 10px;
-                            font-weight: 700;
-                            letter-spacing: 0.8px;
-                        }
-                        // EPP живёт в 0x774: виден только при доступном HWP
-                        if root.hwp-available: HorizontalLayout {
-                            spacing: 6px;
-                            ModePill { label: "Плавный (192)"; selected: root.epp-mode == 0; clicked => { root.epp-mode = 0; } }
-                            ModePill { label: "Баланс (128)"; selected: root.epp-mode == 1; clicked => { root.epp-mode = 1; } }
-                            ModePill { label: "Отзывчивый (32)"; selected: root.epp-mode == 2; clicked => { root.epp-mode = 2; } }
-                        }
-                        HorizontalLayout {
-                            alignment: space-between;
-                            VerticalLayout {
-                                spacing: 2px;
-                                Text {
-                                    text: "Удерживать лимиты (watchdog)";
-                                    color: Theme.fg-mid;
-                                    font-size: 12.5px;
-                                    font-weight: 600;
-                                }
-                                Text {
-                                    text: "Раз в 2 с переприменяет значения — DPTF любит их сбрасывать";
-                                    color: Theme.fg-muted;
-                                    font-size: 11px;
-                                }
-                            }
-                            Switch {
-                                checked <=> root.lock-limits;
-                                toggled => { root.lock-toggled(); }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Закреплённые нижние кнопки
-        HorizontalLayout {
-            spacing: 10px;
-            height: 40px;
-            Rectangle {
-                width: 110px;
-                border-radius: 10px;
-                background: cancel-touch.has-hover ? #232832 : Theme.card;
-                border-width: 1px;
-                border-color: Theme.line;
-
-                cancel-touch := TouchArea {
-                    mouse-cursor: pointer;
-                    clicked => { root.cancel(); }
-                }
-                Text {
-                    text: "Отмена";
-                    color: Theme.fg-mid;
-                    font-size: 13px;
-                    font-weight: 600;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                }
-            }
-            Rectangle {
-                border-radius: 10px;
-                background: save-touch.pressed ? Theme.accent-dark : root.current-accent;
-
-                save-touch := TouchArea {
-                    mouse-cursor: pointer;
-                    clicked => { root.save-preset(root.preset-index); }
-                }
-                Text {
-                    text: "Сохранить и применить";
-                    color: #121417;
-                    font-size: 13.5px;
-                    font-weight: 700;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                }
-            }
-        }
-    }
-}
-
-// «О программе»: оверлей поверх главного окна (логотип, версия, проверка обновлений)
-component AboutDialogView inherits Rectangle {
-    // Полупрозрачная подложка поверх главного окна
-    background: #090A0Dcc;
-
-    in property <string> app-version: "0.2.5";
-    in property <string> update-status: ""; // "", "checking", "latest", "available", "error"
-    in property <string> update-message: "";
-
-    callback close();
-    callback check-updates();
-    callback open-github();
-
-    // Перехват кликов по фону для закрытия
-    TouchArea {
-        clicked => { root.close(); }
-    }
-
-    // Карточка диалога по центру
-    Rectangle {
-        width: 356px;
-        height: 410px;
-        border-radius: 16px;
-        background: #16191F;
-        border-width: 1px;
-        border-color: #2E3440;
-
-        // Блокируем прокликивание карточки на фон
-        TouchArea {}
-
-        VerticalLayout {
-            padding: 20px;
-            spacing: 14px;
-            alignment: space-between;
-
-            // Верх: кнопка закрытия + логотип и название
-            VerticalLayout {
-                spacing: 10px;
-
-                HorizontalLayout {
-                    alignment: end;
-                    height: 24px;
-                    Rectangle {
-                        width: 26px;
-                        height: 26px;
-                        border-radius: 7px;
-                        background: close-touch.has-hover ? #232833 : transparent;
-                        close-touch := TouchArea {
-                            clicked => { root.close(); }
-                            mouse-cursor: pointer;
-                        }
-                        Text {
-                            text: "×";
-                            color: #94A3B8;
-                            font-size: 13px;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-                    }
-                }
-
-                // Логотип
-                HorizontalLayout {
-                    alignment: center;
-                    Image {
-                        source: @image-url("../assets/icon.svg");
-                        width: 68px;
-                        height: 68px;
-                    }
-                }
-
-                VerticalLayout {
-                    spacing: 4px;
-                    Text {
-                        text: "RustyThrottle";
-                        color: #F8FAFC;
-                        font-size: 20px;
-                        font-weight: 700;
-                        horizontal-alignment: center;
-                    }
-                    HorizontalLayout {
-                        alignment: center;
-                        Rectangle {
-                            height: 22px;
-                            border-radius: 11px;
-                            background: #1E293B;
-                            border-width: 1px;
-                            border-color: #38BDF8;
-                            HorizontalLayout {
-                                padding-left: 10px;
-                                padding-right: 10px;
-                                Text {
-                                    text: "Версия v" + root.app-version;
-                                    color: #7DD3FC;
-                                    font-size: 11px;
-                                    font-weight: 600;
-                                    vertical-alignment: center;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Text {
-                    text: "Простой и безопасный контроль мощности, температуры и частот процессоров Intel и AMD Ryzen на базе подписанного драйвера PawnIO.";
-                    color: #94A3B8;
-                    font-size: 12px;
-                    wrap: word-wrap;
-                    horizontal-alignment: center;
-                }
-            }
-
-            // Блок проверки обновлений
-            VerticalLayout {
-                spacing: 8px;
-
-                if root.update-message != "" : Text {
-                    text: root.update-message;
-                    color: root.update-status == "available" ? #34D399 :
-                           root.update-status == "error" ? #F87171 : #94A3B8;
-                    font-size: 11.5px;
-                    horizontal-alignment: center;
-                    wrap: word-wrap;
-                }
-
+                alignment: center;
+                horizontal-stretch: 1;
                 Rectangle {
                     height: 36px;
-                    border-radius: 9px;
-                    background: upd-touch.pressed ? #0284C7 : (upd-touch.has-hover ? #0EA5E9 : #1E293B);
+                    border-radius: 8px;
                     border-width: 1px;
-                    border-color: #38BDF8;
-
-                    upd-touch := TouchArea {
-                        enabled: root.update-status != "checking" && root.update-status != "downloading";
-                        clicked => { root.check-updates(); }
-                        mouse-cursor: pointer;
-                    }
-
-                    Text {
-                        text: root.update-status == "available" ? "Обновить"
-                            : root.update-status == "downloading" ? "Обновление…"
-                            : root.update-status == "checking" ? "Проверка GitHub…" : "Проверить обновления";
-                        color: upd-touch.has-hover ? #0F172A : #F8FAFC;
-                        font-size: 12.5px;
-                        font-weight: 700;
-                        horizontal-alignment: center;
+                    border-color: field.has-focus ? Theme.blue : Theme.line;
+                    background: Theme.bg;
+                    clip: true;
+                    field := TextInput {
+                        x: 12px;
+                        width: parent.width - 24px;
+                        height: 100%;
+                        accessible-role: text-input;
+                        accessible-label: "Название профиля";
+                        text <=> App.draft.name;
+                        font-family: Theme.font;
+                        font-size: 14px;
+                        color: Theme.fg;
+                        selection-background-color: Theme.blue;
+                        selection-foreground-color: Theme.bg;
                         vertical-alignment: center;
                     }
                 }
             }
-
-            // Подвал с авторством и ссылкой на GitHub
             VerticalLayout {
-                spacing: 6px;
-                Rectangle { height: 1px; background: #262B36; }
-
-                Text {
-                    text: "Designed and Made by Arronax and ZCode";
-                    color: #CBD5E1;
-                    font-size: 11.5px;
-                    font-weight: 600;
-                    horizontal-alignment: center;
-                }
-
+                alignment: center;
                 HorizontalLayout {
-                    alignment: center;
-                    Rectangle {
-                        height: 22px;
-                        gh-touch := TouchArea {
-                            clicked => { root.open-github(); }
-                            mouse-cursor: pointer;
-                        }
-                        Text {
-                            text: "https://github.com";
-                            color: gh-touch.has-hover ? #7DD3FC : #38BDF8;
-                            font-size: 11px;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
+                    spacing: 12px;
+                    padding-right: 4px;
+                    for name[i] in ["Голубой", "Зелёный", "Янтарный", "Коралловый"]: Dot {
+                        label: name;
+                        accent: i;
+                        on: i == App.draft.accent;
+                        clicked => { App.draft-edit("accent", i); }
                     }
                 }
             }
         }
+    }
+    if App.has-watts: Card {
+        VerticalLayout {
+            padding-left: 20px;
+            padding-right: 20px;
+            Slider {
+                text: App.draft.hold ? "Долгая мощность на старте" : "Долгая мощность";
+                value-text: App.draft.pl1 + " Вт";
+                value: App.draft.pl1;
+                minimum: App.pl-min;
+                maximum: App.pl-max;
+                live: App.watts-now;
+                ink: root.ink;
+                moved(v) => { App.draft-edit("pl1", v); }
+            }
+            Line { }
+            Slider {
+                text: "Короткий пик";
+                value-text: App.draft.pl2 + " Вт";
+                value: App.draft.pl2;
+                minimum: App.pl-min;
+                maximum: App.pl-max;
+                ink: root.ink;
+                moved(v) => { App.draft-edit("pl2", v); }
+            }
+        }
+    }
+    Card {
+        VerticalLayout {
+            padding-left: 20px;
+            padding-right: 20px;
+            if App.has-temp: Slider {
+                text: App.draft.hold ? "Держать температуру" : "Потолок температуры";
+                value-text: App.draft.temp + " °C";
+                value: App.draft.temp;
+                minimum: App.temp-min;
+                maximum: App.temp-max;
+                live: App.temp-now;
+                ink: root.ink;
+                moved(v) => { App.draft-edit("temp", v); }
+            }
+            if App.has-temp: Line { }
+            Slider {
+                text: "Частота не выше";
+                value-text: App.freq-text(App.draft.freq);
+                value: App.draft.freq;
+                minimum: App.freq-min;
+                maximum: App.freq-max;
+                live: App.freq-now;
+                ink: root.ink;
+                moved(v) => { App.draft-edit("freq", v); }
+            }
+        }
+    }
+    Card {
+        VerticalLayout {
+            padding-left: 20px;
+            padding-right: 20px;
+            if App.has-temp && App.has-watts: Option {
+                text: "Подбирать мощность под температуру";
+                on: App.draft.hold;
+                toggled => { App.draft-edit("hold", App.draft.hold ? 0 : 1); }
+            }
+            if App.has-temp && App.has-watts: Line { }
+            HorizontalLayout {
+                height: 56px;
+                spacing: 16px;
+                Label { text: "Режим"; }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 1;
+                    Segments {
+                        options: ["Как в Windows", "Экономия", "Поровну", "Скорость"];
+                        current: App.draft.epp;
+                        picked(i) => { App.draft-edit("epp", i); }
+                    }
+                }
+            }
+        }
+    }
+    Rectangle { vertical-stretch: 1; }
+    HorizontalLayout {
+        spacing: 12px;
+        Button { text: "Вернуть заводские"; horizontal-stretch: 1; preferred-width: 0; clicked => { App.draft-reset(); } }
+        Button { text: "Сохранить и применить"; primary: true; fill: root.ink; horizontal-stretch: 2; preferred-width: 0; clicked => { App.draft-save(); } }
+    }
+}
+
+component VoltagePage inherits PageLayout {
+    Header {
+        title: "Напряжение";
+        sub: "Для профиля «" + App.live.name + "»";
+        go-back => { App.open(Page.main); }
+    }
+    Card {
+        VerticalLayout {
+            padding-left: 20px;
+            padding-right: 20px;
+            Slider {
+                text: "Снизить напряжение ядер и кэша";
+                value-text: App.voltage == 0 ? "не менять" : "−" + App.voltage + " мВ";
+                value: App.voltage;
+                maximum: 150;
+                ink: Theme.accent(App.accent);
+                moved(v) => { App.voltage-edit(v); }
+            }
+        }
+    }
+    Note { text: "Меньше напряжения на той же частоте значит меньше нагрева. Слишком низкое приводит к зависаниям, поэтому двигайтесь по 10 мВ и каждый раз проверяйте. Если Windows упадёт, при следующем запуске программа сама вернёт заводское."; }
+    TestProgress { }
+    Rectangle { vertical-stretch: 1; }
+    HorizontalLayout {
+        spacing: 12px;
+        Button { text: "Сбросить"; horizontal-stretch: 1; preferred-width: 0; enabled: App.voltage != 0; clicked => { App.voltage-edit(0); } }
+        Button {
+            text: App.test-share >= 0 ? "Остановить проверку" : "Проверить 10 минут";
+            primary: App.test-share < 0;
+            fill: Theme.accent(App.accent);
+            horizontal-stretch: 2;
+            preferred-width: 0;
+            clicked => { if App.test-share >= 0 { App.stop-test(); } else { App.run-test(true); } }
+        }
+    }
+}
+
+component RulesPage inherits PageLayout {
+    Header {
+        title: "Автоматика";
+        go-back => { App.open(Page.main); }
+    }
+    Card {
+        VerticalLayout {
+            padding-left: 20px;
+            padding-right: 20px;
+            for r[i] in App.rules: VerticalLayout {
+                if i > 0: Line { }
+                HorizontalLayout {
+                    height: 56px;
+                    spacing: 12px;
+                    HorizontalLayout {
+                        horizontal-stretch: 1;
+                        alignment: start;
+                        for p in r.pieces: VerticalLayout {
+                            alignment: center;
+                            if p.link < 0: Label { height: 22px; text: p.text; }
+                            if p.link >= 0: Link { text: p.text; clicked => { App.rule-link(i, p.link); } }
+                        }
+                    }
+                    if r.removable: VerticalLayout {
+                        alignment: center;
+                        Press {
+                            label: "Удалить правило";
+                            width: 28px;
+                            height: 28px;
+                            border-radius: 6px;
+                            background: self.hovered ? Theme.hover : transparent;
+                            clicked => { App.rule-remove(i); }
+                            Cross { }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Switch { label: "Правило " + (i + 1); on: r.on; toggled => { App.rule-toggle(i); } }
+                    }
+                }
+            }
+        }
+    }
+    Note { text: "Подчёркнутое меняется щелчком. Профиль, выбранный вручную, действует, пока не сработает следующее правило."; }
+    Rectangle { vertical-stretch: 1; }
+    Button { text: "Добавить правило для программы"; primary: true; fill: Theme.accent(App.accent); clicked => { App.open(Page.apps); } }
+}
+
+component AppsPage inherits PageLayout {
+    alignment: start;
+    Header {
+        title: "Выберите программу";
+        sub: "Показаны запущенные программы с окнами";
+        go-back => { App.open(Page.rules); }
+    }
+    if App.apps.length == 0: Note { text: "Запустите нужную программу и откройте эту страницу снова."; }
+    if App.apps.length > 0: Card {
+        VerticalLayout {
+            padding: 6px;
+            for a in App.apps: Press {
+                label: a.title;
+                height: 44px;
+                border-radius: 8px;
+                background: self.hovered ? Theme.hover : transparent;
+                clicked => { App.app-pick(a.exe); }
+                HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    alignment: space-between;
+                    spacing: 16px;
+                    Label { text: a.title; }
+                    Label { text: a.exe; color: Theme.muted; font-size: 13px; }
+                }
+            }
+        }
+    }
+}
+
+component LinkRow inherits HorizontalLayout {
+    in property <string> text;
+    in property <string> link;
+    callback clicked();
+    height: 48px;
+    alignment: space-between;
+    Label { text: root.text; }
+    VerticalLayout {
+        alignment: center;
+        Link { text: root.link; clicked => { root.clicked(); } }
+    }
+}
+
+component ProgramPage inherits PageLayout {
+    Header {
+        title: "Программа";
+        sub: "Версия " + App.version;
+        go-back => { App.open(Page.main); }
+    }
+    Card {
+        height: 64px;
+        HorizontalLayout {
+            padding-left: 20px;
+            padding-right: 10px;
+            spacing: 16px;
+            Label {
+                horizontal-stretch: 1;
+                font-weight: 600;
+                text: App.update-state == 1 ? "Проверяю обновления" : App.update-state == 2 ? "Стоит последняя версия"
+                    : App.update-state == 3 ? "Вышла версия " + App.update-version : App.update-state == 5 ? App.update-text : "Обновления";
+                color: App.update-state == 5 ? Theme.bad : Theme.fg;
+            }
+            VerticalLayout {
+                alignment: center;
+                if App.update-state == 3: Button { width: 150px; text: "Обновить"; primary: true; fill: Theme.blue; clicked => { App.run-update(); } }
+                if App.update-state != 3: Button { width: 150px; text: "Проверить"; enabled: App.update-state != 1; clicked => { App.check-update(); } }
+            }
+        }
+    }
+    Card {
+        VerticalLayout {
+            padding-left: 20px;
+            padding-right: 20px;
+            Option { text: "Запускать вместе с Windows"; on: App.autostart; toggled => { App.toggle("autostart"); } }
+            Line { }
+            Option { text: "При закрытии окна оставаться в трее"; on: App.close-to-tray; toggled => { App.toggle("close-to-tray"); } }
+            Line { }
+            Option { text: "Возвращать лимиты, если их сбросит Windows"; on: App.keep; toggled => { App.toggle("keep"); } }
+            Line { }
+            Option { text: "Показывать в трее температуру вместо значка"; on: App.digits; toggled => { App.toggle("digits"); } }
+        }
+    }
+    Card {
+        VerticalLayout {
+            padding-left: 20px;
+            padding-right: 20px;
+            LinkRow { text: "Правила для питания, программ и нагрева"; link: "Автоматика"; clicked => { App.open(Page.rules); } }
+            Line { }
+            LinkRow { text: "Журналы программы и измерений"; link: "Открыть папку"; clicked => { App.visit("logs"); } }
+            Line { }
+            LinkRow { text: "Исходный код и выпуски"; link: "Страница на GitHub"; clicked => { App.visit("github"); } }
+        }
+    }
+    Rectangle { vertical-stretch: 1; }
+    Label { text: "Made by Arronax"; color: Theme.muted; horizontal-alignment: center; }
+}
+
+component UpdatePage inherits PageLayout {
+    Header {
+        back: false;
+        title: App.update-state == 5 ? "Обновление не установилось" : "Обновляю до " + App.update-version;
+        sub: "Сейчас стоит " + App.version;
+    }
+    Card {
+        VerticalLayout {
+            padding-left: 20px;
+            padding-right: 20px;
+            for s[i] in App.steps: VerticalLayout {
+                if i > 0: Line { }
+                HorizontalLayout {
+                    height: 46px;
+                    spacing: 14px;
+                    VerticalLayout {
+                        alignment: center;
+                        Path {
+                            width: 18px;
+                            height: 18px;
+                            viewbox-width: 18;
+                            viewbox-height: 18;
+                            stroke-width: 2.4px;
+                            stroke-line-cap: round;
+                            stroke-line-join: round;
+                            stroke: s.state == 2 ? Theme.ok : s.state == 1 ? Theme.blue : s.state == 3 ? Theme.bad : Theme.track;
+                            commands: s.state == 2 ? "M3 9.5l4 4 8-9" : s.state == 1 ? "M9 2a7 7 0 1 1-7 7"
+                                : s.state == 3 ? "M4 4l10 10M14 4L4 14" : "M9 2a7 7 0 1 1 0 14a7 7 0 1 1 0-14";
+                        }
+                    }
+                    Label {
+                        text: s.text;
+                        horizontal-stretch: 1;
+                        font-weight: s.state == 1 ? 600 : 400;
+                        color: s.state == 0 ? Theme.muted : Theme.fg;
+                    }
+                }
+            }
+        }
+    }
+    if App.update-state == 4: Bar { share: App.update-share; ink: Theme.blue; }
+    Note {
+        text: App.update-state == 5 ? App.update-text
+            : "Если новая версия не запустится, вернётся " + App.version + ". Лимиты процессора всё это время остаются на месте.";
+    }
+    Rectangle { vertical-stretch: 1; }
+    HorizontalLayout {
+        spacing: 12px;
+        Button { text: App.update-state == 5 ? "Скачать с GitHub" : "Что нового"; horizontal-stretch: 1; preferred-width: 0; clicked => { App.visit("releases"); } }
+        if App.update-state == 5: Button { text: "Закрыть"; primary: true; fill: Theme.blue; horizontal-stretch: 1; preferred-width: 0; clicked => { App.open(Page.main); } }
     }
 }
 
 export component MainWindow inherits Window {
-    title: "RustyThrottle — контроль мощности CPU";
-    // фикс-минимумы: окно нельзя сжать до поломки раскладки; высота подобрана
-    // так, чтобы основной экран (с «Дополнительно» свернутым) влезал без скролла
-    // фиксированные размеры: окно не должно «дышать» от контента
-    width: 600px;
-    height: 700px;
+    title: "RustyThrottle";
     background: Theme.bg;
-    // иконка в тайтлбаре/панели задач (winit берёт её из свойства, не из exe)
-    icon: @image-url("../assets/icon.svg");
-
-    init => { Palette.color-scheme = ColorScheme.dark; }
-
-    // — железо от Rust
-    in property <string> cpu-name: "Определение процессора...";
-    in property <string> base-freq-label: "База";
-    in property <int> stock-tdp: 125;
-    in property <float> min-watts: 15;
-    in property <float> max-watts: 160;
-    in property <bool> nano-class: false;
-    in property <bool> turbo-supported: true;
-    // AMD: другие подписи лимитов (STAPM/Fast PPT), свои гейты возможностей
-    in property <bool> is-amd: false;
-    in property <bool> limits-supported: true;
-    in property <bool> co-supported: true;
-    in property <bool> freq-cap-supported: true;
-    // Готовая строка из Rust (всегда 2 знака: «1.90 ГГц») — в Slint нельзя
-    // дописать ноль, а переменное число цифр двигало соседей по ширине
-    in property <string> current-freq: "—";
-    in property <int> base-mhz: 3800;
-    in property <int> temperature: 0;
-    in property <int> current-power: -1;
-    in property <bool> driver-ok: true;
-    in property <[CoreInfo]> cores-l;
-    in property <[CoreInfo]> cores-r;
-    // — настройки
-    in-out property <int> active-preset: -1;
-    in-out property <bool> disable-turbo: false;
-    in-out property <float> pl1-watts: 125;
-    in-out property <float> pl2-watts: 250;
-    in-out property <bool> pl-managed: false;
-    in-out property <bool> autostart: false;
-    in-out property <bool> close-to-tray: true;
-    in-out property <bool> advanced: false;
-    in-out property <bool> manage-ratios: false;
-    in-out property <int> ratio-1; in-out property <int> ratio-2;
-    in-out property <int> ratio-3; in-out property <int> ratio-4;
-    in-out property <int> ratio-5; in-out property <int> ratio-6;
-    in-out property <int> ratio-7; in-out property <int> ratio-8;
-    in-out property <bool> keep-alive: true;
-    // Простой предел частоты: множитель (x100 МГц), один на все ядра
-    in property <int> base-ratio: 38;
-    in property <int> max-ratio: 51;
-    in-out property <float> freq-cap: 47;
-    in-out property <bool> batch-applying: false;
-    in property <string> limits-line;
-    in property <string> status;
-    // Результат применения профиля: 0 нейтрально, 1 зелёный «применено»,
-    // 2 жёлтый «принято, но превышает», 3 красный «не удалось»
-    in property <int> status-level: 0;
-    // — профили (config.json; имена/цвета/лимиты правятся встроенной панелью) —
-    in property <string> preset-name-0: "Тихий";
-    in property <string> preset-name-1: "Баланс";
-    in property <string> preset-name-2: "Турбо";
-    in property <string> preset-sub-0: "";
-    in property <string> preset-sub-1: "";
-    in property <string> preset-sub-2: "";
-    in property <color> preset-accent-c-0: #38BDF8;
-    in property <color> preset-accent-c-1: #34D399;
-    in property <color> preset-accent-c-2: #FBBF24;
-    // — редактор профиля —
-    in-out property <bool> show-editor: false;
-    in-out property <int> editor-index: 0;
-    in-out property <string> editor-name: "";
-    in-out property <int> editor-accent: 0;
-    in-out property <int> editor-turbo: 0;
-    in-out property <float> editor-max-freq: 3.8;
-    in-out property <float> editor-pl1: 50;
-    in-out property <float> editor-pl2: 58;
-    in-out property <bool> editor-link: true;
-    in-out property <int> editor-epp: 1;
-    // — FIVR 0x150 / TCC 0x1A2 / BD PROCHOT 0x1FC / зона разгона 0x1AD (пробы при старте) —
-    in property <bool> fivr-unlocked: false;
-    in property <bool> tcc-locked: false;
-    in property <bool> bd-supported: false;
-    in-out property <bool> bd-prochot-off: false;
-    in property <bool> oc-unlocked: false;
-    in property <int> tj-max-c: 100;
-    in property <float> slider-max-ghz: 5.1;
-    in-out property <int> voltage-offset-mv: 0;
-    in-out property <int> max-temp-c: 95;
-    in-out property <float> editor-voltage: 0;
-    in-out property <float> editor-max-temp: 95;
-    // — HWP 0x774: потолок частоты и EPP на ноутбуках (N100 и др.) —
-    in property <bool> hwp-available: false;
-    in-out property <int> epp-value: 128;
-    in property <float> base-ghz: 3.8;
-    in property <float> max-ghz: 5.1;
-    // — обновление (по мотивам RustShoter): 0 нет, 1 предложение, 2 загрузка, 3 ошибка —
-    in-out property <int> update-state: 0;
-    in property <string> update-text: "";
-    in-out property <float> update-progress: 0;
-    // «О программе»: оверлей + результат ручной проверки обновлений
-    in-out property <bool> show-about: false;
-    in property <string> app-version: "0.2.5";
-    in-out property <string> update-status: "";
-    in-out property <string> update-message: "";
-
-    callback select-preset(int);
-    callback apply-settings();
-    callback toggle-autostart(bool);
-    callback edit-preset(int);
-    callback editor-cancel();
-    callback editor-reset(int);
-    callback editor-save(int);
-    callback update-install();
-    callback update-open-page();
-    callback about-check-updates();
-    callback about-open-github();
-
-    // batch-applying: групповая смена множителей (ползунок частоты) — один apply в конце;
-    // сам guard — в Rust-обработчике apply-settings (в slint-колбэках нет if-стейтментов)
-    changed ratio-1 => { root.apply-settings(); }
-    changed ratio-2 => { root.apply-settings(); }
-    changed ratio-3 => { root.apply-settings(); }
-    changed ratio-4 => { root.apply-settings(); }
-    changed ratio-5 => { root.apply-settings(); }
-    changed ratio-6 => { root.apply-settings(); }
-    changed ratio-7 => { root.apply-settings(); }
-    changed ratio-8 => { root.apply-settings(); }
-
-    // Окно фиксированной высоты: раскрытие «Дополнительно» даёт прокрутку,
-    // а не прыжки размера (без них после сворачивания элементы растягивались).
-    // Редактор профиля заменяет основной экран целиком (show-editor).
-    if !root.show-editor: ScrollView {
-    VerticalLayout {
-        // справа запас под скроллбар — он не должен ложиться на контролы
-        padding-left: 18px;
-        padding-right: 30px;
-        padding-top: 18px;
-        padding-bottom: 18px;
-        spacing: 14px;
-
-        // Обновление: полоска сверху (по мотивам RustShoter) — исчезает, когда не нужна
-        if root.update-state > 0: Rectangle {
-            border-radius: 10px;
-            background: root.update-state == 3 ? #2D1A1E : #0B2A33;
-            border-width: 1px;
-            border-color: root.update-state == 3 ? Theme.danger : Theme.accent;
-            HorizontalLayout {
-                padding-top: 10px;
-                padding-bottom: 10px;
-                padding-left: 14px;
-                padding-right: 14px;
-                spacing: 12px;
-                VerticalLayout {
-                    spacing: 6px;
-                    Text {
-                        text: root.update-text;
-                        color: root.update-state == 3 ? #FCA5A5 : Theme.fg;
-                        font-size: 12.5px;
-                        font-weight: 600;
-                        overflow: elide;
-                        vertical-alignment: center;
-                    }
-                    if root.update-state == 2: Rectangle { // шкала загрузки
-                        height: 6px;
-                        border-radius: 3px;
-                        background: Theme.line;
-                        Rectangle {
-                            x: 0;
-                            width: parent.width * Math.max(0.0, Math.min(1.0, root.update-progress));
-                            border-radius: 3px;
-                            background: Theme.accent;
-                        }
-                    }
-                }
-                if root.update-state == 1: Rectangle {
-                    width: 110px;
-                    height: 32px;
-                    border-radius: 8px;
-                    background: Theme.accent;
-                    TouchArea {
-                        mouse-cursor: pointer;
-                        clicked => { root.update-install(); }
-                    }
-                    Text {
-                        text: "Обновить";
-                        color: #121417;
-                        font-size: 12.5px;
-                        font-weight: 700;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-                }
-                if root.update-state == 3: Rectangle {
-                    width: 140px;
-                    height: 32px;
-                    border-radius: 8px;
-                    background: update-page-touch.has-hover ? #232832 : Theme.card;
-                    border-width: 1px;
-                    border-color: Theme.line;
-                    update-page-touch := TouchArea {
-                        mouse-cursor: pointer;
-                        clicked => { root.update-open-page(); }
-                    }
-                    Text {
-                        text: "Страница релиза";
-                        color: Theme.fg-mid;
-                        font-size: 12px;
-                        font-weight: 600;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-                }
+    default-font-family: Theme.font;
+    default-font-size: 14px;
+    width: 600px;
+    height: App.height;
+    forward-focus: keys;
+    public function scroll-top() {
+        flick.content-y = 0;
+        keys.focus();
+    }
+    keys := FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.Escape && App.page != Page.main && App.page != Page.update {
+                App.open(App.page == Page.apps ? Page.rules : Page.main);
+                return accept;
+            }
+            reject
+        }
+        flick := Flickable {
+            content-width: self.width;
+            content-height: max(self.height, body.preferred-height);
+            interactive: false;
+            body := VerticalLayout {
+                width: flick.width;
+                height: flick.content-height;
+                if App.page == Page.main: MainPage { }
+                if App.page == Page.profile: ProfilePage { }
+                if App.page == Page.cores: CoresPage { }
+                if App.page == Page.voltage: VoltagePage { }
+                if App.page == Page.rules: RulesPage { }
+                if App.page == Page.apps: AppsPage { }
+                if App.page == Page.program: ProgramPage { }
+                if App.page == Page.update: UpdatePage { }
             }
         }
-
-        // Шапка
-        HorizontalLayout {
-            alignment: space-between;
-            VerticalLayout {
-                spacing: 2px;
-                horizontal-stretch: 1;
-                Text {
-                    text: "Контроль нагрева и шума";
-                    color: Theme.fg;
-                    font-size: 17px;
-                    font-weight: 700;
-                }
-                Text {
-                    // длинные названия Ryzen не выталкивают бейдж драйвера
-                    text: root.stock-tdp > 0 ? root.cpu-name + " (TDP " + root.stock-tdp + " Вт)" : root.cpu-name;
-                    color: Theme.fg-muted;
-                    font-size: 12px;
-                    overflow: elide;
-                }
-            }
-
-            Rectangle {
-                height: 26px;
-                width: 112px;
-                border-radius: 13px;
-                background: root.driver-ok ? #064E3B : #450A0A;
-                border-width: 1px;
-                border-color: root.driver-ok ? #10B981 : Theme.danger;
-
-                Text {
-                    text: root.driver-ok ? "● Драйвер активен" : "● Нужны права";
-                    color: root.driver-ok ? #6EE7B7 : #FCA5A5;
-                    font-size: 11px;
-                    font-weight: 600;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                }
-            }
+        // полоска прокрутки: видна, только если страница не поместилась
+        if flick.content-height > flick.height + 1px: Rectangle {
+            x: parent.width - 6px;
+            y: -flick.content-y / flick.content-height * flick.height;
+            width: 4px;
+            height: flick.height * (flick.height / flick.content-height);
+            border-radius: 2px;
+            background: Theme.track;
         }
-
-        // Телеметрия: три колонки жёсткой ширины (152px — в контент 552px
-        // больше не влезает) и Consolas у цифр: все знаки одной ширины,
-        // «1.90»→«1.91» не двигает ни колонку, ни соседей
-        Card {
-            height: 76px;
-            HorizontalLayout {
-                padding-left: 16px;
-                padding-right: 16px;
-                spacing: 12px;
-
-                // Колонка 1: Температура (фиксированные 152px)
-                VerticalLayout {
-                    width: 152px;
-                    alignment: center;
-                    spacing: 2px;
-                    HorizontalLayout {
-                        spacing: 4px;
-                        alignment: start;
-                        Image {
-                            source: @image-url("../assets/icons/temp.svg");
-                            width: 12px;
-                            height: 12px;
-                            colorize: #64748B;
-                        }
-                        Text {
-                            text: "ТЕМПЕРАТУРА";
-                            color: #64748B;
-                            font-size: 10px;
-                            font-weight: 700;
-                            letter-spacing: 0.8px;
-                        }
-                    }
-                    Text {
-                        text: root.temperature <= 0 ? "—" : root.temperature + " °C";
-                        color: root.temperature > 80 ? #F87171 : (root.temperature > 65 ? #FBBF24 : #38BDF8);
-                        font-family: "Consolas";
-                        font-size: 25px;
-                        font-weight: 700;
-                    }
-                }
-
-                Rectangle { width: 1px; height: 44px; background: #2A2F3A; y: 16px; }
-
-                // Колонка 2: Потребление (фиксированные 152px)
-                VerticalLayout {
-                    width: 152px;
-                    alignment: center;
-                    spacing: 2px;
-                    Text {
-                        text: "ПОТРЕБЛЕНИЕ";
-                        color: #64748B;
-                        font-size: 10px;
-                        font-weight: 700;
-                        letter-spacing: 0.8px;
-                    }
-                    Text {
-                        text: root.current-power < 0 ? "—" : Math.round(root.current-power) + " Вт";
-                        color: #E2E8F0;
-                        font-family: "Consolas";
-                        font-size: 25px;
-                        font-weight: 700;
-                    }
-                }
-
-                Rectangle { width: 1px; height: 44px; background: #2A2F3A; y: 16px; }
-
-                // Колонка 3: Частота (фиксированные 152px)
-                VerticalLayout {
-                    width: 152px;
-                    alignment: center;
-                    spacing: 2px;
-                    Text {
-                        text: "ЧАСТОТА";
-                        color: #64748B;
-                        font-size: 10px;
-                        font-weight: 700;
-                        letter-spacing: 0.8px;
-                    }
-                    Text {
-                        text: root.current-freq;
-                        color: #34D399;
-                        font-family: "Consolas";
-                        font-size: 25px;
-                        font-weight: 700;
-                    }
-                }
-            }
-        }
-
-        // Пресеты
-        VerticalLayout {
-            spacing: 6px;
-            Text {
-                text: "Быстрый выбор режима";
-                color: #94A3B8;
-                font-size: 12px;
-                font-weight: 600;
-            }
-            HorizontalLayout {
-                spacing: 8px;
-                PresetChip {
-                    icon: @image-url("../assets/icons/quiet.svg");
-                    title: root.preset-name-0;
-                    subtitle: root.preset-sub-0;
-                    accent: root.preset-accent-c-0;
-                    active: root.active-preset == 0;
-                    clicked => { root.select-preset(0); }
-                    edit => { root.edit-preset(0); }
-                }
-                PresetChip {
-                    icon: @image-url("../assets/icons/balance.svg");
-                    title: root.preset-name-1;
-                    subtitle: root.preset-sub-1;
-                    accent: root.preset-accent-c-1;
-                    active: root.active-preset == 1;
-                    clicked => { root.select-preset(1); }
-                    edit => { root.edit-preset(1); }
-                }
-                PresetChip {
-                    icon: @image-url("../assets/icons/stock.svg");
-                    title: root.preset-name-2;
-                    subtitle: root.preset-sub-2;
-                    accent: root.preset-accent-c-2;
-                    active: root.active-preset == 2;
-                    clicked => { root.select-preset(2); }
-                    edit => { root.edit-preset(2); }
-                }
-            }
-        }
-
-        // Тонкая настройка
-        Card {
-            VerticalLayout {
-                padding: 14px;
-                spacing: 12px;
-
-                if root.turbo-supported: HorizontalLayout {
-                    alignment: space-between;
-                    VerticalLayout {
-                        spacing: 2px;
-                        Text {
-                            text: "Отключить буст процессора";
-                            color: Theme.fg;
-                            font-size: 13px;
-                            font-weight: 600;
-                        }
-                        Text {
-                            text: "Не превышать базовую частоту (" + root.base-freq-label + ")";
-                            color: Theme.fg-muted;
-                            font-size: 11px;
-                        }
-                    }
-                    Switch {
-                        checked <=> root.disable-turbo;
-                        toggled => {
-                            root.active-preset = -1;
-                            // Вкл/выкл турбо сбрасывает свой предел частоты: кап на базу или сток
-                            root.batch-applying = true;
-                            root.manage-ratios = false;
-                            root.freq-cap = root.disable-turbo ? root.base-ratio : root.max-ratio;
-                            root.batch-applying = false;
-                            root.apply-settings();
-                        }
-                    }
-                }
-
-                if root.turbo-supported: Rectangle { height: 1px; background: Theme.line; }
-
-                // Простой предел частоты: один ползунок на все ядра (тонко — в «Дополнительно»)
-                if root.turbo-supported: VerticalLayout {
-                    spacing: 4px;
-                    Text {
-                        text: !root.manage-ratios && !root.disable-turbo && Math.round(root.freq-cap) >= root.max-ratio ? "Максимальная частота без ограничения" : "Максимальная частота: \{Math.round(root.freq-cap) / 10} ГГц";
-                        color: Theme.fg-mid;
-                        font-size: 13px;
-                        font-weight: 600;
-                    }
-                    Slider {
-                        minimum: root.is-amd || root.nano-class ? 8 : root.base-ratio;
-                        maximum: root.max-ratio;
-                        value <=> root.freq-cap;
-                        released(value) => {
-                            root.batch-applying = true;
-                            root.disable-turbo = false;
-                            root.active-preset = -1;
-                            root.manage-ratios = Math.round(root.freq-cap) < root.max-ratio;
-                            root.ratio-1 = Math.round(root.freq-cap);
-                            root.ratio-2 = Math.round(root.freq-cap);
-                            root.ratio-3 = Math.round(root.freq-cap);
-                            root.ratio-4 = Math.round(root.freq-cap);
-                            root.ratio-5 = Math.round(root.freq-cap);
-                            root.ratio-6 = Math.round(root.freq-cap);
-                            root.ratio-7 = Math.round(root.freq-cap);
-                            root.ratio-8 = Math.round(root.freq-cap);
-                            root.batch-applying = false;
-                            root.apply-settings();
-                        }
-                    }
-                }
-
-                if root.turbo-supported: Rectangle { height: 1px; background: Theme.line; }
-
-                VerticalLayout {
-                    spacing: 4px;
-                    HorizontalLayout {
-                        alignment: space-between;
-                        Text {
-                            text: root.is-amd ? "Постоянная мощность (STAPM / Slow PPT)" : "Постоянный лимит нагрева (PL1)";
-                            color: Theme.fg-mid;
-                            font-size: 13px;
-                            font-weight: 600;
-                            overflow: elide;
-                        }
-                        Text {
-                            // на 6-ваттных N100 шаг важен — показываем десятые
-                            text: root.max-watts <= 30 ? Math.round(root.pl1-watts * 10) / 10 + " Вт" : Math.round(root.pl1-watts) + " Вт";
-                            color: Theme.accent;
-                            font-size: 13px;
-                            font-weight: 700;
-                        }
-                    }
-                    Slider {
-                        enabled: root.limits-supported;
-                        minimum: root.min-watts;
-                        maximum: root.max-watts;
-                        value <=> root.pl1-watts;
-                        changed(value) => { root.active-preset = -1; }
-                        released(value) => { root.pl-managed = true; root.apply-settings(); }
-                    }
-                }
-
-                VerticalLayout {
-                    spacing: 4px;
-                    HorizontalLayout {
-                        alignment: space-between;
-                        Text {
-                            text: root.is-amd ? "Кратковременный пик (Fast PPT)" : "Кратковременный пик мощности (PL2)";
-                            color: Theme.fg-mid;
-                            font-size: 13px;
-                            font-weight: 600;
-                            overflow: elide;
-                        }
-                        Text {
-                            text: root.max-watts <= 30 ? Math.round(root.pl2-watts * 10) / 10 + " Вт" : Math.round(root.pl2-watts) + " Вт";
-                            color: Theme.accent;
-                            font-size: 13px;
-                            font-weight: 700;
-                        }
-                    }
-                    Slider {
-                        enabled: root.limits-supported;
-                        minimum: root.min-watts;
-                        maximum: root.is-amd ? root.max-watts : root.max-watts * 1.25;
-                        value <=> root.pl2-watts;
-                        changed(value) => { root.active-preset = -1; }
-                        released(value) => { root.pl-managed = true; root.apply-settings(); }
-                    }
-                }
-            }
-        }
-
-        // Автозапуск и трей
-        Card {
-            VerticalLayout {
+        if App.notice != "": Card {
+            x: 24px;
+            y: parent.height - self.height - 20px;
+            width: parent.width - 48px;
+            height: row.preferred-height;
+            background: Theme.hover;
+            border-color: App.notice-bad ? Theme.bad : Theme.blue;
+            accessible-role: text;
+            accessible-label: App.notice;
+            TouchArea { }
+            row := HorizontalLayout {
                 padding: 12px;
-                spacing: 8px;
-                HorizontalLayout {
-                    alignment: space-between;
-                    Text {
-                        text: "Запускать при входе в Windows";
-                        color: Theme.fg-mid;
-                        font-size: 12px;
-                    }
-                    Switch {
-                        checked <=> root.autostart;
-                        toggled => { root.toggle-autostart(root.autostart); }
-                    }
-                }
-                HorizontalLayout {
-                    alignment: space-between;
-                    Text {
-                        text: "Сворачивать в трей при закрытии окна";
-                        color: Theme.fg-mid;
-                        font-size: 12px;
-                    }
-                    Switch {
-                        checked <=> root.close-to-tray;
-                        toggled => { root.apply-settings(); }
-                    }
-                }
-            }
-        }
-
-        // Дополнительно (по умолчанию скрыто) + «О программе»
-        HorizontalLayout {
-            spacing: 16px;
-            height: 18px;
-            Rectangle {
-                horizontal-stretch: 0;
-                HorizontalLayout {
-                    spacing: 6px;
-                    Image {
-                        source: @image-url("../assets/icons/settings.svg");
-                        width: 14px;
-                        height: 14px;
-                        colorize: Theme.fg-muted;
-                    }
-                    Text {
-                        text: "Дополнительно";
-                        color: Theme.fg-muted;
-                        font-size: 12px;
-                        font-weight: 600;
-                        vertical-alignment: center;
-                    }
-                }
-                TouchArea {
-                    mouse-cursor: pointer;
-                    clicked => { root.advanced = !root.advanced; }
-                }
-            }
-            Rectangle {
-                horizontal-stretch: 0;
-                HorizontalLayout {
-                    spacing: 6px;
-                    Rectangle {
-                        width: 14px;
-                        height: 14px;
-                        border-radius: 7px;
-                        border-width: 1px;
-                        border-color: Theme.fg-muted;
-                        Text {
-                            text: "i";
-                            color: Theme.fg-muted;
-                            font-size: 9px;
-                            font-weight: 700;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-                    }
-                    Text {
-                        text: "О программе";
-                        color: Theme.fg-muted;
-                        font-size: 12px;
-                        font-weight: 600;
-                        vertical-alignment: center;
-                    }
-                }
-                TouchArea {
-                    mouse-cursor: pointer;
-                    clicked => { root.show-about = true; }
-                }
-            }
-        }
-
-            if root.advanced: Card {
+                padding-left: 20px;
+                spacing: 12px;
+                Note { text: App.notice; color: Theme.fg; horizontal-stretch: 1; vertical-alignment: center; }
                 VerticalLayout {
-                    padding: 14px;
-                    spacing: 10px;
-
-                    if !root.is-amd: Text { text: limits-line; color: Theme.fg-muted; font-size: 11px; wrap: word-wrap; }
-
-                    HorizontalLayout {
-                        alignment: space-between;
-                        Text { text: "Держать значения (пере-применять каждые 2 с)"; color: Theme.fg-mid; font-size: 12px; vertical-alignment: center; }
-                        Switch { checked <=> root.keep-alive; toggled => { root.apply-settings(); } }
-                    }
-
-                    if !root.is-amd: Rectangle { height: 1px; background: Theme.line; }
-
-                    if !root.is-amd: Rectangle { height: 1px; background: Theme.line; }
-
-                    if !root.is-amd && root.bd-supported: HorizontalLayout {
-                        alignment: space-between;
-                        Text {
-                            text: "Отключить внешний троттлинг (BD PROCHOT)";
-                            color: Theme.fg-mid;
-                            font-size: 12px;
-                            vertical-alignment: center;
-                            wrap: word-wrap;
-                        }
-                        Switch {
-                            checked <=> root.bd-prochot-off;
-                            toggled => { root.apply-settings(); }
-                        }
-                    }
-
-                    if !root.is-amd: CheckBox {
-                        text: "Множители турбо по ядрам (1C–8C):";
-                        checked <=> root.manage-ratios;
-                        toggled => { root.apply-settings(); }
-                    }
-                    if !root.is-amd: GridLayout {
-                        spacing: 6px;
-                        Row {
-                            RatioCell { label: "1C"; enabled: root.manage-ratios; value-rr <=> root.ratio-1; }
-                            RatioCell { label: "2C"; enabled: root.manage-ratios; value-rr <=> root.ratio-2; }
-                            RatioCell { label: "3C"; enabled: root.manage-ratios; value-rr <=> root.ratio-3; }
-                            RatioCell { label: "4C"; enabled: root.manage-ratios; value-rr <=> root.ratio-4; }
-                        }
-                        Row {
-                            RatioCell { label: "5C"; enabled: root.manage-ratios; value-rr <=> root.ratio-5; }
-                            RatioCell { label: "6C"; enabled: root.manage-ratios; value-rr <=> root.ratio-6; }
-                            RatioCell { label: "7C"; enabled: root.manage-ratios; value-rr <=> root.ratio-7; }
-                            RatioCell { label: "8C"; enabled: root.manage-ratios; value-rr <=> root.ratio-8; }
-                        }
-                    }
-
-                    if !root.is-amd: Rectangle { height: 1px; background: Theme.line; }
-
-                    if !root.is-amd: HorizontalLayout {
-                        spacing: 16px;
-                        VerticalLayout {
-                            spacing: 2px;
-                            for c in cores-l: Text {
-                                text: "Я\{c.id+1}: \{c.temp}°C \{c.mhz} МГц";
-                                color: c.temp >= 80 ? Theme.danger : c.temp >= 65 ? Theme.warn : Theme.fg-muted;
-                                font-size: 11px;
-                            }
-                        }
-                        VerticalLayout {
-                            spacing: 2px;
-                            for c in cores-r: Text {
-                                text: "Я\{c.id+1}: \{c.temp}°C \{c.mhz} МГц";
-                                color: c.temp >= 80 ? Theme.danger : c.temp >= 65 ? Theme.warn : Theme.fg-muted;
-                                font-size: 11px;
-                            }
-                        }
-                    }
-
-                    Text {
-                        text: status;
-                        color: root.status-level == 3 ? #F87171
-                            : root.status-level == 2 ? #FBBF24
-                            : root.status-level == 1 ? #34D399
-                            : Theme.accent;
-                        font-size: 11px;
-                        wrap: word-wrap;
+                    alignment: center;
+                    Press {
+                        label: "Закрыть сообщение";
+                        width: 28px;
+                        height: 28px;
+                        border-radius: 6px;
+                        background: self.hovered ? Theme.line : transparent;
+                        clicked => { App.close-notice(); }
+                        Cross { stroke: Theme.mid; }
                     }
                 }
-            }
-    }
-    }
-
-    // Редактор профиля: встроенная панель вместо основного экрана
-    if root.show-editor: PresetEditorView {
-        preset-index <=> root.editor-index;
-        preset-name <=> root.editor-name;
-        accent-index <=> root.editor-accent;
-        turbo-mode <=> root.editor-turbo;
-        max-freq-ghz <=> root.editor-max-freq;
-        pl1-watts <=> root.editor-pl1;
-        pl2-watts <=> root.editor-pl2;
-        link-pl2 <=> root.editor-link;
-        epp-mode <=> root.editor-epp;
-        voltage-mv <=> root.editor-voltage;
-        max-temp-c <=> root.editor-max-temp;
-        lock-limits <=> root.keep-alive;
-        hwp-available: root.hwp-available;
-        fivr-unlocked: root.fivr-unlocked;
-        tcc-locked: root.tcc-locked;
-        is-amd: root.is-amd;
-        limits-supported: root.limits-supported;
-        co-supported: root.co-supported;
-        freq-cap-supported: root.freq-cap-supported;
-        tj-max-c: root.tj-max-c;
-        base-freq-ghz: root.base-ghz;
-        stock-max-freq-ghz: root.max-ghz;
-        slider-max-freq-ghz: root.slider-max-ghz;
-        min-watts: root.min-watts;
-        max-watts: root.max-watts;
-        nano-class: root.nano-class;
-        cancel => { root.editor-cancel(); }
-        reset-default(i) => { root.editor-reset(i); }
-        save-preset(i) => { root.editor-save(i); }
-        lock-toggled => { root.apply-settings(); }
-    }
-
-    // «О программе»: оверлей поверх всего, включая редактор профиля
-    if root.show-about: AboutDialogView {
-        app-version: root.app-version;
-        update-status <=> root.update-status;
-        update-message <=> root.update-message;
-        close => { root.show-about = false; }
-        check-updates => { root.about-check-updates(); }
-        open-github => { root.about-open-github(); }
-    }
-}
-
-component TrayPresetItem inherits Rectangle {
-    in property <string> title;
-    in property <string> subtitle;
-    in property <image> icon;
-    in property <bool> active;
-    in property <color> accent-color: #38BDF8;
-    callback clicked();
-
-    height: 44px;
-    border-radius: 9px;
-    background: root.active ? #1E293B : (touch.has-hover ? #232833 : transparent);
-    border-width: 1px;
-    border-color: root.active ? root.accent-color : transparent;
-
-    animate background, border-color { duration: 120ms; }
-
-    touch := TouchArea {
-        clicked => { root.clicked(); }
-        mouse-cursor: pointer;
-    }
-
-    HorizontalLayout {
-        padding-left: 10px;
-        padding-right: 10px;
-        spacing: 10px;
-        alignment: space-between;
-
-        HorizontalLayout {
-            spacing: 10px;
-            alignment: start;
-
-            // Квадратная подложка под иконку (в обёртке с центрированием —
-            // y-смещение внутри layout игнорируется); иконка центрируется
-            // абсолютно: вложенный layout давал сдвиг на пиксель вверх
-            VerticalLayout {
-                alignment: center;
-                Rectangle {
-                    width: 28px;
-                    height: 28px;
-                    border-radius: 7px;
-                    background: root.active ? #0F172A : #1A1D23;
-                    Image {
-                        x: (parent.width - self.width) / 2;
-                        y: (parent.height - self.height) / 2;
-                        source: root.icon;
-                        width: 15px;
-                        height: 15px;
-                        colorize: root.active ? root.accent-color : #94A3B8;
-                    }
-                }
-            }
-
-            VerticalLayout {
-                alignment: center;
-                spacing: 1px;
-                Text {
-                    text: root.title;
-                    color: root.active ? #F8FAFC : #E2E8F0;
-                    font-size: 12.5px;
-                    font-weight: root.active ? 700 : 600;
-                }
-                Text {
-                    text: root.subtitle;
-                    color: root.active ? #94A3B8 : #64748B;
-                    font-size: 10.5px;
-                }
-            }
-        }
-
-        // Индикатор выбранного режима (точка справа)
-        VerticalLayout {
-            alignment: center;
-            Rectangle {
-                width: 7px;
-                height: 7px;
-                border-radius: 4px;
-                background: root.active ? root.accent-color : transparent;
             }
         }
     }
 }
 
-component TrayActionRow inherits Rectangle {
-    in property <string> label;
-    in property <color> text-color: #E2E8F0;
-    in property <color> hover-bg: #232833;
-    callback clicked();
-
-    height: 32px;
-    border-radius: 7px;
-    background: touch.has-hover ? root.hover-bg : transparent;
-
-    animate background { duration: 100ms; }
-
-    touch := TouchArea {
-        clicked => { root.clicked(); }
-        mouse-cursor: pointer;
-    }
-
-    HorizontalLayout {
-        padding-left: 10px;
-        padding-right: 10px;
-        alignment: start;
-
-        Text {
-            text: root.label;
-            color: root.text-color;
-            font-size: 12px;
-            font-weight: 500;
-            vertical-alignment: center;
-        }
-    }
-}
-
-export component TrayPopupWindow inherits Window {
-    title: "RustyThrottle Tray";
-    icon: @image-url("../assets/icon.svg");
-    // 260: фиксированные колонки телеметрии 66/66/70 (в 248 не влезали)
-    width: 260px;
-    height: 292px;
+export component Popup inherits Window {
+    title: "RustyThrottle, профили";
     no-frame: true;
     always-on-top: true;
-    background: transparent;
-
-    in property <int> temperature: 48;
-    in property <float> current-power: 9.0;
-    in property <string> current-freq: "3.79 ГГц";
-    in property <bool> driver-ok: true;
-    in-out property <int> active-preset: 0; // 0: Тихий, 1: Баланс, 2: Сток
-    // Имена/цвета профилей синхронизируются с редактором (задаёт Rust)
-    in property <string> preset-name-0: "Тихий";
-    in property <string> preset-name-1: "Баланс";
-    in property <string> preset-name-2: "Турбо";
-    in property <string> preset-sub-0: "";
-    in property <string> preset-sub-1: "";
-    in property <string> preset-sub-2: "";
-    in property <color> preset-accent-c-0: #38BDF8;
-    in property <color> preset-accent-c-1: #34D399;
-    in property <color> preset-accent-c-2: #FBBF24;
-
-    callback select-preset(int);
-    callback open-main-window();
-    callback quit-app();
-    callback dismiss();
+    background: Theme.bg;
+    default-font-family: Theme.font;
+    default-font-size: 14px;
+    width: 320px;
+    height: 310px;
     forward-focus: keys;
+    callback dismiss();
     keys := FocusScope {
-        key-pressed(event) => {
-            if (event.text == Key.Escape) {
+        key-pressed(e) => {
+            if e.text == Key.Escape {
                 root.dismiss();
                 return accept;
             }
-            return reject;
+            reject
+        }
+        VerticalLayout {
+            padding: 12px;
+            spacing: 8px;
+            Metrics { small: true; }
+            Label { text: App.status; height: 20px; font-size: 13px; color: Theme.muted; horizontal-alignment: center; }
+            for p[i] in App.presets: row := PresetButton {
+                index: i;
+                name: p.name;
+                sub: p.sub;
+                accent: p.accent;
+                height: 44px;
+                border-radius: 10px;
+                HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    spacing: 12px;
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle { width: 8px; height: 8px; border-radius: 4px; background: Theme.accent(p.accent); }
+                    }
+                    Label { text: p.name; font-weight: 600; horizontal-stretch: 1; }
+                    Label { text: p.sub; font-size: 13px; color: row.on ? Theme.mid : Theme.muted; }
+                }
+            }
+            HorizontalLayout {
+                padding-top: 2px;
+                padding-left: 4px;
+                padding-right: 4px;
+                alignment: space-between;
+                Link { text: "Открыть окно"; underline: false; clicked => { App.show-main(); } }
+                Link { text: "Выйти"; underline: false; ink: Theme.muted; clicked => { App.quit(); } }
+            }
         }
     }
-
     Rectangle {
-        background: #15181E;
-        border-radius: 12px;
         border-width: 1px;
-        border-color: #2E3440;
-
-        VerticalLayout {
-            padding: 10px;
-            spacing: 8px;
-
-            // Мини-карточка живой телеметрии
-            Rectangle {
-                height: 46px;
-                border-radius: 9px;
-                background: #1C2028;
-                border-width: 1px;
-                border-color: #262B36;
-
-                HorizontalLayout {
-                    padding-left: 8px;
-                    padding-right: 8px;
-                    spacing: 4px;
-
-                    // Колонка 1: Нагрев (фиксированные 66px)
-                    VerticalLayout {
-                        width: 66px;
-                        alignment: center;
-                        Text {
-                            text: root.temperature <= 0 ? "—" : root.temperature + " °C";
-                            color: root.temperature > 80 ? #F87171 : (root.temperature > 65 ? #FBBF24 : #38BDF8);
-                            font-family: "Consolas";
-                            font-size: 13.5px;
-                            font-weight: 700;
-                            horizontal-alignment: center;
-                        }
-                        Text {
-                            text: "нагрев";
-                            color: #64748B;
-                            font-size: 9.5px;
-                            horizontal-alignment: center;
-                        }
-                    }
-
-                    Rectangle { width: 1px; height: 24px; y: 11px; background: #2A2F3A; }
-
-                    // Колонка 2: Мощность (фиксированные 66px)
-                    VerticalLayout {
-                        width: 66px;
-                        alignment: center;
-                        Text {
-                            text: root.current-power < 0 ? "—" : Math.round(root.current-power) + " Вт";
-                            color: #E2E8F0;
-                            font-family: "Consolas";
-                            font-size: 13.5px;
-                            font-weight: 700;
-                            horizontal-alignment: center;
-                        }
-                        Text {
-                            text: "мощность";
-                            color: #64748B;
-                            font-size: 9.5px;
-                            horizontal-alignment: center;
-                        }
-                    }
-
-                    Rectangle { width: 1px; height: 24px; y: 11px; background: #2A2F3A; }
-
-                    // Колонка 3: Частота (фиксированные 70px)
-                    VerticalLayout {
-                        width: 70px;
-                        alignment: center;
-                        Text {
-                            text: root.current-freq;
-                            color: #34D399;
-                            font-family: "Consolas";
-                            font-size: 13px;
-                            font-weight: 700;
-                            horizontal-alignment: center;
-                        }
-                        Text {
-                            text: "частота";
-                            color: #64748B;
-                            font-size: 9.5px;
-                            horizontal-alignment: center;
-                        }
-                    }
-                }
-            }
-
-            // Список режимов в 1 клик
-            VerticalLayout {
-                spacing: 4px;
-
-                TrayPresetItem {
-                    title: root.preset-name-0;
-                    subtitle: root.preset-sub-0;
-                    icon: @image-url("../assets/icons/quiet.svg");
-                    accent-color: root.preset-accent-c-0;
-                    active: root.active-preset == 0;
-                    clicked => {
-                        root.active-preset = 0;
-                        root.select-preset(0);
-                    }
-                }
-
-                TrayPresetItem {
-                    title: root.preset-name-1;
-                    subtitle: root.preset-sub-1;
-                    icon: @image-url("../assets/icons/balance.svg");
-                    accent-color: root.preset-accent-c-1;
-                    active: root.active-preset == 1;
-                    clicked => {
-                        root.active-preset = 1;
-                        root.select-preset(1);
-                    }
-                }
-
-                TrayPresetItem {
-                    title: root.preset-name-2;
-                    subtitle: root.preset-sub-2;
-                    icon: @image-url("../assets/icons/stock.svg");
-                    accent-color: root.preset-accent-c-2;
-                    active: root.active-preset == 2;
-                    clicked => {
-                        root.active-preset = 2;
-                        root.select-preset(2);
-                    }
-                }
-            }
-
-            Rectangle {
-                height: 1px;
-                background: #262B36;
-            }
-
-            // Нижние действия
-            VerticalLayout {
-                spacing: 2px;
-
-                TrayActionRow {
-                    label: "Открыть панель управления";
-                    text-color: #F8FAFC;
-                    clicked => { root.open-main-window(); }
-                }
-
-                TrayActionRow {
-                    label: "Выход из программы";
-                    text-color: #F87171;
-                    hover-bg: #2D1A1E;
-                    clicked => { root.quit-app(); }
-                }
-            }
-        }
+        border-color: Theme.line;
     }
 }
