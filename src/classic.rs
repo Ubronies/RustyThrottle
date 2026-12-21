@@ -352,7 +352,11 @@ pub fn connect(w: &ClassicWindow) {
     });
     w.on_apply_settings(|| act(apply));
     w.on_toggle_autostart(|_| act(|a| a.toggle("autostart")));
-    w.on_toggle_extended(|| act(|a| a.toggle("extended")));
+    w.on_toggle_extended(|| {
+        // галочку уже переключил щелчок, а окно сейчас спрячется: вернётся — показать всё заново
+        SHOWN.set(None);
+        act(|a| a.toggle("extended"));
+    });
     w.on_edit_preset(|i| act(|a| edit(a, i as usize)));
     w.on_editor_cancel(|| act(|a| a.classic.set_show_editor(false)));
     w.on_editor_reset(|i| act(|a| reset(a, i as usize)));

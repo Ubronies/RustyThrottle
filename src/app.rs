@@ -2229,6 +2229,17 @@ pub mod tests {
     }
 
     #[test]
+    fn extended_switch_is_off_after_coming_back() {
+        let app = app(false);
+        // щелчок сам переключает галочку, потом окно прячется
+        app.classic.set_extended(true);
+        app.classic.invoke_toggle_extended();
+        app.switch_look();
+        app.switch_look();
+        assert!(!app.state.borrow().cfg.extended && !app.classic.get_extended());
+    }
+
+    #[test]
     fn simple_window_tells_about_trouble_once() {
         let app = app(false);
         app.on_event(Event::Errors(vec!["лимит не записался".into()]));
