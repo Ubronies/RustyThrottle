@@ -34,9 +34,6 @@ msgstr "GitHub answered 404"
 msgid "GitHub ответил {}"
 msgstr "GitHub answered {}"
 
-msgid "RustyThrottle меняет лимиты процессора, поэтому работает только с правами администратора.\n\nНажмите «Повтор» и ответьте «Да» на вопрос Windows."
-msgstr "RustyThrottle changes CPU limits, so it only works with administrator rights.\n\nPress “Retry” and answer “Yes” when Windows asks."
-
 msgid "RustyThrottle не запустился.\n\n{}"
 msgstr "RustyThrottle did not start.\n\n{}"
 
@@ -49,9 +46,6 @@ msgstr "RustyThrottle was not installed.\n\n{}"
 msgid "RustyThrottle удалён."
 msgstr "RustyThrottle has been removed."
 
-msgid "RustyThrottle уже работает у другого пользователя этого компьютера."
-msgstr "RustyThrottle is already running for another user of this computer."
-
 msgid "RustyThrottle, профили"
 msgstr "RustyThrottle, profiles"
 
@@ -60,9 +54,6 @@ msgstr "SHA-256 does not match the one published on GitHub"
 
 msgid "Windows не дала программе права администратора.\n\nВойдите под администратором или включите контроль учётных записей."
 msgstr "Windows did not give the program administrator rights.\n\nSign in as an administrator or turn on User Account Control."
-
-msgid "Windows не назвала пользователя"
-msgstr "Windows did not name the user"
 
 msgid "Windows упала при сниженном напряжении, поэтому программа вернула заводское."
 msgstr "Windows crashed with the voltage lowered, so the program restored the factory voltage."
@@ -111,9 +102,6 @@ msgstr "{}: register {} is blocked by the driver module"
 
 msgid "«Простой» показывает, какую часть времени ядро спало. Чем больше, тем меньше оно греется и тратит. «Частота» считается только за то время, что ядро работало."
 msgstr "“Idle” shows how much of the time the core was asleep. The more it sleeps, the less it heats up and consumes. “Frequency” only counts the time the core was working."
-
-msgid "Автозапуск не переключился"
-msgstr "Autostart did not change"
 
 msgid "Автоматическая смена профиля"
 msgstr "Automatic profile switching"
@@ -249,9 +237,6 @@ msgstr "Write measurements to a file for Excel"
 
 msgid "Запоминаю обычный нагрев: {} из {} дней"
 msgstr "Learning the usual heat: day {} of {}"
-
-msgid "Запуск до входа не переключился"
-msgstr "Starting before sign-in did not change"
 
 msgid "Запускать при входе в Windows"
 msgstr "Start when I sign in to Windows"
@@ -510,9 +495,6 @@ msgstr "Smooth"
 
 msgid "Плавный бережёт энергию, отзывчивый быстрее поднимает частоту"
 msgstr "Smooth saves energy, Responsive raises the frequency sooner"
-
-msgid "Планировщик заданий ответил кодом {}"
-msgstr "Task Scheduler answered with code {}"
 
 msgid "Подбирать мощность под температуру"
 msgstr "Adjust power to hold a temperature"
@@ -781,12 +763,6 @@ msgstr "Save"
 msgid "Сохранить и применить"
 msgstr "Save and apply"
 
-msgid "Сразу после включения компьютера, ещё на экране входа, программа запускается без окна и ставит выбранный профиль. После входа её сменяет обычная. Напряжение до входа всегда заводское, чтобы неудачное значение не мешало загрузке."
-msgstr "Right after the computer turns on, while the sign-in screen is still showing, the program starts without a window and sets the chosen profile. After you sign in, the usual one takes over. Before sign-in the voltage is always factory, so that a bad value cannot stop Windows from starting."
-
-msgid "Ставлю новую версию"
-msgstr "Installing the new version"
-
 msgid "Стоит последняя версия"
 msgstr "You have the latest version"
 
@@ -858,9 +834,6 @@ msgstr "What limited the CPU in the last hour"
 
 msgid "Шаг {} из {}: пробую {} Вт. Осталось не больше {}:{}."
 msgstr "Step {} of {}: trying {} W. No more than {}:{} left."
-
-msgid "Это несколько секунд, потом можно выйти."
-msgstr "This takes a few seconds, then you can quit."
 
 msgid "Этот процессор его не принимает"
 msgstr "This CPU does not accept it"
@@ -1029,3 +1002,57 @@ msgstr "voltage is locked in the BIOS (code {})"
 
 msgid "процессор оставил {} мВ вместо {}"
 msgstr "the CPU kept {} mV instead of {}"
+
+msgid "Автозапуск не переключился: {}"
+msgstr "Autostart did not change: {}"
+
+msgid "Держит выбранные лимиты мощности, температуры и частоты процессора для RustyThrottle."
+msgstr "Keeps the chosen CPU power, temperature and frequency limits for RustyThrottle."
+
+msgid "Меняет только администратор этого компьютера"
+msgstr "Only an administrator of this computer can change it"
+
+msgid "Настройки не прочитались при запуске, поэтому изменения не сохраняются."
+msgstr "The settings could not be read at startup, so changes are not saved."
+
+msgid "Новая версия не заработала. Прежняя версия на месте."
+msgstr "The new version did not work. The previous version is still in place."
+
+msgid "Новой версии пока нет"
+msgstr "There is no new version yet"
+
+msgid "Служба RustyThrottle не отвечает, поэтому лимиты сейчас не поменять. Программа пробует снова сама."
+msgstr "The RustyThrottle service does not answer, so limits cannot be changed right now. The program keeps trying by itself."
+
+msgid "Служба RustyThrottle не отвечает."
+msgstr "The RustyThrottle service does not answer."
+
+msgid "Служба RustyThrottle ставит выбранный профиль сразу после включения компьютера, ещё на экране входа. Без этой галочки профиль включится, когда откроется программа. Напряжение до входа всегда заводское, чтобы неудачное значение не мешало загрузке."
+msgstr "The RustyThrottle service sets the chosen profile right after the computer turns on, while the sign-in screen is still showing. Without this option the profile turns on when the program opens. Before sign-in the voltage is always factory, so that a bad value cannot stop Windows from starting."
+
+msgid "Служба запустилась, но не отвечает"
+msgstr "The service started but does not answer"
+
+msgid "Служба не запустилась: {}"
+msgstr "The service did not start: {}"
+
+msgid "Служба не отвечает"
+msgstr "The service does not answer"
+
+msgid "Служба не установилась: {}"
+msgstr "The service was not installed: {}"
+
+msgid "Службы нет"
+msgstr "The service is missing"
+
+msgid "Чтобы поставить или удалить RustyThrottle, нужны права администратора. Для обычной работы они не понадобятся.\n\nНажмите «Повтор» и ответьте «Да» на вопрос Windows."
+msgstr "Installing or removing RustyThrottle needs administrator rights. Everyday use does not.\n\nPress “Retry” and answer “Yes” when Windows asks."
+
+msgid "на канале отвечает чужая программа"
+msgstr "another program answers on the pipe"
+
+msgid "сеанс неизвестен"
+msgstr "the session is unknown"
+
+msgid "служба не работает"
+msgstr "the service is not running"

@@ -34,6 +34,7 @@ struct Shown {
     info: Info,
     online: bool,
     autostart: bool,
+    admin: bool,
     values: Values,
 }
 
@@ -161,7 +162,7 @@ pub fn fill(w: &ClassicWindow, s: &State) {
         k.as_ref().is_some_and(|k| {
             k.cfg == s.cfg
                 && k.info == s.info
-                && (k.online, k.autostart) == (s.online, s.autostart)
+                && (k.online, k.autostart, k.admin) == (s.online, s.autostart, s.admin)
         })
     });
     if !same {
@@ -171,6 +172,7 @@ pub fn fill(w: &ClassicWindow, s: &State) {
             info: s.info.clone(),
             online: s.online,
             autostart: s.autostart,
+            admin: s.admin,
             values,
         }));
     }
@@ -191,7 +193,8 @@ fn fill_settings(w: &ClassicWindow, s: &State) -> Values {
     w.set_limits_supported(i.watts && s.online);
     w.set_turbo_supported(i.base_mhz > 0);
     w.set_freq_cap_supported(i.base_mhz > 0);
-    w.set_fivr_unlocked(i.voltage);
+    w.set_fivr_unlocked(i.voltage && s.admin);
+    w.set_fivr_note(if i.voltage { "Только админ" } else { "FIVR недоступен" }.into());
     w.set_tcc_locked(!i.amd && !i.temp);
     w.set_tj_max_c(i.temp_max.into());
     w.set_base_ghz(i.base_mhz as f32 / 1000.0);
@@ -292,6 +295,9 @@ fn frequency(mhz: u32) -> SharedString {
 
 /// Строка внизу «Дополнительно» и её цвет: 0 обычная, 1 применено, 2 предупреждение, 3 не удалось.
 fn status(s: &State) -> (String, i32) {
+    if s.lost {
+        return ("Служба RustyThrottle не отвечает".into(), 3);
+    }
     if !s.online {
         return match s.offline.as_str() {
             "" => ("Подключение к процессору…".into(), 0),

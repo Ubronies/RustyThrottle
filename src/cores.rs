@@ -3,7 +3,7 @@
 
 use crate::win::wide;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq)]
 pub struct Core {
     /// Занято, %.
     pub load: f32,

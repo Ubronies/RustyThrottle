@@ -6,7 +6,7 @@ use crate::{setup, win};
 /// Столько последних строк журнала.
 const LINES: usize = 80;
 
-/// Собрать отчёт. Долго: процессор опрашивает отдельная копия программы.
+/// Часть службы. Долго: процессор опрашивает отдельная копия программы.
 pub fn make() -> Result<String, String> {
     let data = setup::data_dir();
     let made = win::retry(|| {
@@ -18,17 +18,28 @@ pub fn make() -> Result<String, String> {
     made.map_err(|e| e.to_string())?;
     let read = |name: &str| std::fs::read(data.join(name)).map_err(|e| format!("{name}: {e}"));
     let cpu = String::from_utf8_lossy(&read("selftest.txt")?).into_owned();
-    let journal = String::from_utf8_lossy(&read("log.txt").unwrap_or_default()).into_owned();
-    let tail: Vec<&str> = journal.lines().collect();
-    let tail = tail[tail.len().saturating_sub(LINES)..].join("\r\n");
-    let text = format!(
-        "{}\r\nWindows build {}\r\n\r\n{tail}\r\n",
+    Ok(format!(
+        "{}\r\nWindows build {}\r\n\r\n{}\r\n",
         cpu.trim_start_matches('\u{feff}'),
-        win::windows_build()
-    );
+        win::windows_build(),
+        journal(&data)
+    ))
+}
+
+/// Дописать журнал окна и убрать личное.
+pub fn finish(service: &str) -> Result<String, String> {
+    let dir = setup::user_dir();
+    let text = format!("{service}\r\n{}\r\n", journal(&dir));
     let text = scrub(&text, win::session_user().as_deref().unwrap_or(""));
-    win::write_atomic(&data.join("report.txt"), text.as_bytes())?;
+    win::write_atomic(&dir.join("report.txt"), text.as_bytes())?;
     Ok(text)
+}
+
+fn journal(dir: &std::path::Path) -> String {
+    let all = std::fs::read(dir.join("log.txt")).unwrap_or_default();
+    let all = String::from_utf8_lossy(&all);
+    let tail: Vec<&str> = all.lines().collect();
+    tail[tail.len().saturating_sub(LINES)..].join("\r\n")
 }
 
 /// Убрать имя пользователя и компьютера: `user` — «ПК\Имя».

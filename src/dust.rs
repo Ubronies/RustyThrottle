@@ -59,7 +59,7 @@ pub struct Dust {
 }
 
 fn file() -> PathBuf {
-    crate::setup::data_dir().join("dust.json")
+    crate::setup::user_dir().join("dust.json")
 }
 
 fn today() -> u32 {
@@ -69,7 +69,10 @@ fn today() -> u32 {
 
 impl Dust {
     pub fn load() -> Self {
+        // до 0.5.0 счёт лежал рядом с программой
+        let old = crate::setup::data_dir().join("dust.json");
         std::fs::read(file())
+            .or_else(|_| std::fs::read(old))
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default()
@@ -77,7 +80,8 @@ impl Dust {
 
     /// Начать сравнение заново: корпус почистили или напоминание выключили.
     pub fn forget() {
-        let _ = std::fs::remove_file(file());
+        // пустой, а не удалённый: иначе нашёлся бы счёт прежней версии
+        let _ = crate::win::write_atomic(&file(), b"{}");
     }
 
     /// Сколько дней уже годятся для сравнения.

@@ -1,11 +1,11 @@
 //! RustyThrottle: лимиты мощности, температуры и частоты для Intel и AMD Ryzen.
 //!
-//! Одна программа с правами администратора. Поток окна (`app`) показывает и решает, рабочий поток
-//! (`engine`) — единственный, кто говорит с процессором, поток `shell` держит значок в трее.
+//! Одна программа в двух ролях. Служба (`service`) работает от имени системы, одна на компьютер:
+//! её рабочий поток (`engine`) — единственный, кто говорит с процессором. Окно (`app`) своё в каждом
+//! сеансе и прав администратора не требует: оно показывает, решает и просит службу по каналу (`pipe`).
 
 mod amd;
 mod app;
-mod boot;
 mod classic;
 mod config;
 mod cores;
@@ -19,12 +19,15 @@ mod hw;
 mod icon;
 mod intel;
 mod lang;
+mod link;
 mod msr;
+mod pipe;
 mod popup;
 mod power;
 mod presets;
 mod report;
 mod rules;
+mod service;
 mod setup;
 mod shell;
 mod start;

@@ -1,10 +1,12 @@
-//! Рабочий поток — единственный, кто трогает процессор и схему питания. Окно шлёт ему команды
-//! и получает измерения. Драйвер может ответить через минуту или не ответить вовсе: окно, трей
-//! и выход от этого не зависят.
+//! Рабочий поток службы — единственный, кто трогает процессор и схему питания. Служба шлёт ему
+//! команды и получает измерения. Драйвер может ответить через минуту или не ответить вовсе: окна
+//! и остановка службы от этого не зависят.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
 
 use crate::config::Preset;
 use crate::cores::{Core, Counters};
@@ -30,7 +32,7 @@ pub enum Cmd {
 }
 
 /// Что сейчас видно на экране.
-#[derive(Clone, Copy, PartialEq, Default)]
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Debug)]
 pub enum Watch {
     #[default]
     Hidden,
@@ -38,6 +40,7 @@ pub enum Watch {
     Cores,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub enum Event {
     /// Процессор опознан. `online` — драйвер отвечает; нет — работает только схема питания Windows.
     Ready {
@@ -53,7 +56,7 @@ pub enum Event {
     NoCurve,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Sample {
     pub temp: Option<f32>,
     pub watts: Option<f32>,
@@ -72,9 +75,8 @@ impl Engine {
     pub fn start(emit: impl Fn(Event) + Send + 'static) -> Self {
         let (tx, rx) = channel();
         std::thread::spawn(move || {
-            // копия «до входа в Windows» увидит нас и выйдет. Пока она здесь, прежняя схема питания
-            // может быть ещё не на диске, а лимиты писали бы сразу двое
-            crate::start::part_with(&crate::setup::early_copies());
+            // версии до 0.5.0 пишут в процессор сами: ждём, пока такая копия выйдет
+            let _only = crate::start::own_cpu();
             let mut wish = Wish::default();
             // сбой в работе с железом не должен оставить окно без показаний
             while catch_unwind(AssertUnwindSafe(|| Worker::new(&emit).run(&rx, &mut wish))).is_err()
@@ -562,7 +564,7 @@ pub fn restore_power_plan() -> Result<(), String> {
     PowerPlan::open().restore()
 }
 
-/// При удалении: копия «до входа» уходит, оставляя лимиты, а зависшую просто завершают.
+/// При удалении: зависшую службу просто завершают, и лимиты остаются.
 /// Драйвер ради этого не ставим: нет его — нет и наших лимитов.
 pub fn restore_all() {
     match connect() {
@@ -583,9 +585,10 @@ mod tests {
     use super::*;
 
     impl Engine {
-        /// Для проверок окна: команды никто не выполняет.
-        pub fn idle() -> Self {
-            Self(channel().0)
+        /// Для проверок службы: команды никто не выполняет, но их видно.
+        pub fn tapped() -> (Self, Receiver<Cmd>) {
+            let (tx, rx) = channel();
+            (Self(tx), rx)
         }
     }
 

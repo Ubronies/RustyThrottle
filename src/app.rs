@@ -1,5 +1,5 @@
-//! Программа целиком: принимает измерения и щелчки, решает, что держать, и показывает.
-//! Всё здесь работает в потоке окна; долгое (драйвер, сеть, планировщик) — в других потоках.
+//! Окно: принимает измерения и щелчки, решает, что держать, и показывает. Держит и хранит служба,
+//! её просим через `link`. Всё здесь работает в потоке окна; долгое (сеть) — в других потоках.
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -9,21 +9,23 @@ use std::time::{Duration, Instant};
 use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel};
 
 use crate::config::{self, AppRule, Config, Loaded, Preset};
-use crate::engine::{self, Engine, Event, Sample, Watch};
+use crate::engine::{self, Event, Sample, Watch};
 use crate::explain;
 use crate::history::{self, History, Point};
 use crate::hw::{Info, Reason};
 use crate::icon::Look;
+use crate::link::{Link, News};
+use crate::pipe::{Ask, Tell};
 use crate::rules::{self, Auto};
 use crate::shell::{self, Msg};
-use crate::start::Args;
+use crate::start::{self, Args};
 use crate::stress::{Outcome, Test};
 use crate::ui::{self, App as Ui, ClassicWindow, MainWindow, Page};
 use crate::updater::{self, Release};
 use crate::dust::{self, Dust};
 use crate::lang::{self, t};
 use crate::tune::{self, Choice, Progress, Tune};
-use crate::{amd, classic, popup, presets, report, setup, win};
+use crate::{amd, classic, popup, presets, report, service, setup, win};
 
 /// Высота окна из макета.
 const HEIGHT: f32 = 720.0;
@@ -33,7 +35,7 @@ pub struct App {
     window: MainWindow,
     /// Простой интерфейс, он включён по умолчанию.
     pub classic: ClassicWindow,
-    engine: Engine,
+    link: Link,
     pub state: RefCell<State>,
     /// Ползунок двигают: применяем и сохраняем, когда он остановится.
     settle: Timer,
@@ -71,8 +73,13 @@ fn post(f: impl FnOnce(&App) + Send + 'static) {
 /// Всё, что программа знает; окно рисуется только отсюда.
 pub struct State {
     pub cfg: Config,
-    /// Настройки не прочитались: не затираем их своими.
-    read_only: bool,
+    link: Link,
+    /// Служба ещё не прислала настройки: не затираем их своими.
+    strange: bool,
+    /// Служба не отвечает.
+    pub lost: bool,
+    /// Учётная запись администратора: ей можно менять напряжение.
+    pub admin: bool,
     /// Профили придуманы без драйвера и только на время.
     temporary: bool,
     pub info: Info,
@@ -93,7 +100,6 @@ pub struct State {
     pub tune: Option<Tune>,
     pub tuned: Option<[Choice; 3]>,
     tune_note: String,
-    before_login: bool,
     dust: Dust,
     pub release: Option<Release>,
     pub update: Update,
@@ -118,7 +124,10 @@ impl State {
     pub fn new(cfg: Config) -> Self {
         Self {
             cfg,
-            read_only: false,
+            link: Link::idle(),
+            strange: false,
+            lost: false,
+            admin: true,
             temporary: false,
             info: Info::default(),
             online: false,
@@ -137,7 +146,6 @@ impl State {
             tune: None,
             tuned: None,
             tune_note: String::new(),
-            before_login: false,
             dust: Dust::default(),
             release: None,
             update: Update::Unknown,
@@ -154,35 +162,20 @@ impl State {
         if let Some(t) = &self.tune {
             return Some(t.preset());
         }
-        let mut p = self.active()?.clone();
-        if !self.cfg.extended {
-            // в простом окне этого не видно и не выключить
-            (p.hold_temp, p.curve) = (false, None);
-        }
-        Some(p)
+        self.cfg.held()
     }
 
-    /// true — настройки на диске.
-    fn save(&mut self) -> bool {
-        if self.read_only {
-            return false;
+    /// Отдать настройки службе. Не запишет — скажет сама.
+    fn save(&self) {
+        if self.strange {
+            return;
         }
         let mut c = self.cfg.clone();
         c.active = self.auto.lasting(c.active);
         if self.temporary {
             c.presets.clear();
         }
-        match config::save(&config::path(), &c) {
-            Ok(()) => true,
-            Err(e) => {
-                win::log(&format!("настройки не сохранились: {e}"));
-                self.notice = Some((
-                    "Настройки не сохранились: диск переполнен или закрыт для записи.".into(),
-                    true,
-                ));
-                false
-            }
-        }
+        self.link.send(Ask::Save(c));
     }
 
     /// Профиль сменился — итог проверки был бы ни о чём.
@@ -229,42 +222,33 @@ pub fn run(args: Args) {
 fn begin((window, classic): (MainWindow, ClassicWindow), args: Args) {
     if let (true, Some(old)) = (args.after_update, args.old_pid) {
         updater::tell_ready(old);
-        crate::start::part_with(&[old]);
+        start::part_with(&[old]);
     }
-    let Some(only) = crate::start::claim(&args) else {
+    let Some(only) = start::claim(&args) else {
         let _ = slint::quit_event_loop();
         return;
     };
     // блокировка второй копии живёт столько же, сколько процесс
     std::mem::forget(only);
+    let _ = std::fs::create_dir_all(setup::user_dir());
     win::log(&format!("запуск {}", env!("CARGO_PKG_VERSION")));
 
     let mut state = State::new(Config::default());
     state.info = engine::windows_only();
-    let mut first_run = false;
-    match config::load(&config::path()) {
-        Loaded::Fresh => {
-            first_run = true;
+    // настоящие настройки пришлёт служба, а пока показываем прочитанные сами
+    (state.strange, state.admin) = (true, false);
+    let first_run = match config::load(&config::path()) {
+        Loaded::Ok(c) => {
+            state.cfg = c;
+            false
+        }
+        _ => {
             state.cfg.lang = lang::of_windows().into();
             // простой интерфейс знает только русский
             state.cfg.extended = state.cfg.lang != "ru";
+            true
         }
-        Loaded::Ok(c) => state.cfg = c,
-        Loaded::Broken => {
-            state.notice = Some((
-                "Файл настроек был испорчен. Профили созданы заново, прежний файл лежит рядом."
-                    .into(),
-                true,
-            ))
-        }
-        Loaded::Unreadable(e) => {
-            state.read_only = true;
-            state.notice = Some((
-                format!("Настройки не прочитались, изменения не сохранятся: {e}"),
-                true,
-            ));
-        }
-    }
+    };
     if args.moved {
         let text = match first_run {
             false => "Программа переехала в Program Files, профили на месте, старые копии удалены.",
@@ -273,31 +257,17 @@ fn begin((window, classic): (MainWindow, ClassicWindow), args: Args) {
         };
         state.notice = Some((text.into(), false));
     }
-    if engine::voltage::crashed() {
-        win::log("Windows упала при сниженном напряжении, возвращаю заводское");
-        state
-            .cfg
-            .presets
-            .iter_mut()
-            .chain(&mut state.cfg.manual)
-            .for_each(Preset::factory_voltage);
-        if state.save() {
-            engine::voltage::forget();
-        }
-        state.notice = Some((
-            "Windows упала при сниженном напряжении, поэтому программа вернула заводское.".into(),
-            true,
-        ));
-    }
-
     lang::set(state.cfg.language());
     lang::select_ui();
     if state.cfg.dust {
         state.dust = Dust::load();
     }
 
-    let engine = Engine::start(|e| post(move |a| a.on_event(e)));
-    engine.send(engine::Cmd::Keep(state.cfg.keep));
+    if setup::is_dev() {
+        service::run_here();
+    }
+    let link = Link::start(|n| post(move |a| a.on_news(n)));
+    state.link = link.clone();
     let (beat, daily) = (Timer::default(), Timer::default());
     beat.start(TimerMode::Repeated, Duration::from_secs(3), shell::beat);
     daily.start(TimerMode::Repeated, Duration::from_secs(24 * 3600), || {
@@ -306,7 +276,7 @@ fn begin((window, classic): (MainWindow, ClassicWindow), args: Args) {
     let app = std::rc::Rc::new(App {
         window,
         classic,
-        engine: engine.clone(),
+        link,
         state: RefCell::new(state),
         settle: Timer::default(),
         visible: Cell::new(false),
@@ -316,17 +286,7 @@ fn begin((window, classic): (MainWindow, ClassicWindow), args: Args) {
     });
     APP.with(|a| *a.borrow_mut() = Some(app.clone()));
     app.connect();
-    app.apply();
-    shell::start(
-        |m| post(move |a| a.on_shell(m)),
-        move || {
-            // Windows выключается: следующая загрузка должна начаться с заводских значений
-            if !engine.stop(true, Duration::from_secs(3)) {
-                let _ = engine::restore_power_plan();
-            }
-            engine::voltage::settled();
-        },
-    );
+    shell::start(|m| post(move |a| a.on_shell(m)));
     app.set_hotkeys();
     app.refresh_tray();
     if !args.minimized {
@@ -334,45 +294,11 @@ fn begin((window, classic): (MainWindow, ClassicWindow), args: Args) {
     }
 
     app.check_update(false);
-    std::thread::spawn(move || {
-        // прежняя копия или установщик: пока они работают, их файлы не удалить
-        crate::start::part_with(args.old_pid.as_slice());
-        setup::sweep();
-        if args.moved {
-            setup::remove_old();
-        }
-        setup::refresh_registration();
-        let on = setup::autostart::LOGON.enabled();
-        let early = setup::autostart::BOOT.enabled();
-        post(move |a| {
-            {
-                let mut s = a.state.borrow_mut();
-                (s.autostart, s.before_login) = (on, early);
-            }
-            a.redraw();
-        });
-    });
-}
-
-/// Завершить процесс немедленно. Обычный выход ждал бы поток, застрявший в драйвере, — именно так
-/// старые версии оставались висеть в диспетчере задач.
-fn end_process() -> ! {
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
-    // SAFETY: свой процесс, все данные уже на диске
-    unsafe { TerminateProcess(GetCurrentProcess(), 0) };
-    std::process::abort()
 }
 
 impl App {
-    /// Выйти по просьбе пользователя. Пока новая версия встаёт на место, выход оставил бы нас без exe.
+    /// Выйти по просьбе пользователя.
     pub fn leave(&self) {
-        if matches!(self.state.borrow().update, Update::Installing { step, .. } if step > 0) {
-            shell::notify(
-                "Ставлю новую версию",
-                "Это несколько секунд, потом можно выйти.",
-            );
-            return;
-        }
         self.quit(true);
     }
 
@@ -385,23 +311,26 @@ impl App {
         self.flush();
         popup::close();
         let _ = self.on_screen(|w| w.hide());
-        let engine = self.engine.clone();
-        std::thread::spawn(|| {
-            std::thread::sleep(Duration::from_secs(9));
-            win::log("выход затянулся, завершаю принудительно");
-            end_process();
-        });
+        let link = self.link.clone();
         std::thread::spawn(move || {
             shell::leave();
-            if !engine.stop(restore, Duration::from_secs(6)) {
-                win::log("драйвер не отпустил рабочий поток");
-                if restore {
-                    let _ = engine::restore_power_plan();
-                }
+            if restore {
+                link.leave(Duration::from_secs(2));
             }
             win::log("выход");
-            end_process();
+            setup::end_process();
         });
+    }
+
+    /// Служба уже новее: на место этого окна встаёт окно новой версии.
+    fn renew(&self) {
+        let args = Args {
+            minimized: !self.visible.get(),
+            old_pid: Some(std::process::id()),
+            ..Args::default()
+        };
+        start::launch(&setup::exe(), &args);
+        self.quit(false);
     }
 
     fn on_shell(&self, m: Msg) {
@@ -469,17 +398,10 @@ impl App {
         g.set_small_icon(icon(16.0, scale));
     }
 
-    /// Сменить интерфейс: спрятать одно окно и на его месте показать другое.
+    /// Щелчок по галочке «Расширенный интерфейс».
     fn switch_look(&self) {
         self.flush();
-        popup::close();
-        let at = self.on_screen(|w| {
-            let at = w.position();
-            let _ = w.hide();
-            at
-        });
-        {
-            let mut s = self.state.borrow_mut();
+        self.swap_windows(|s| {
             s.cfg.extended = !s.cfg.extended;
             // проверки и запись измерений в простом окне не видны и не остановить
             s.stop_test();
@@ -488,12 +410,26 @@ impl App {
                 s.leave_rules();
             }
             s.save();
+        });
+        // часть возможностей профиля работает только в расширенном интерфейсе
+        self.after_switch();
+    }
+
+    /// Спрятать одно окно, поменять настройки и на том же месте показать другое.
+    fn swap_windows(&self, change: impl FnOnce(&mut State)) {
+        popup::close();
+        let at = self.on_screen(|w| {
+            let at = w.position();
+            let _ = w.hide();
+            at
+        });
+        {
+            let mut s = self.state.borrow_mut();
+            change(&mut s);
             lang::set(s.cfg.language());
             lang::select_ui();
         }
         self.set_hotkeys();
-        // часть возможностей профиля работает только в расширенном интерфейсе
-        self.after_switch();
         if self.visible.replace(false) {
             self.on_screen(|w| w.set_position(at));
             self.show();
@@ -541,7 +477,7 @@ impl App {
             (_, true) => Watch::Window,
             _ => Watch::Hidden,
         };
-        self.engine.send(engine::Cmd::Watch(w));
+        self.link.send(Ask::Watch(w));
     }
 
     fn say(&self, text: &str, bad: bool) {
@@ -589,7 +525,7 @@ impl App {
             Page::Voltage => {
                 let s = self.state.borrow();
                 if s.info.curve > 0 && !s.no_curve {
-                    self.engine.send(engine::Cmd::TryCurve);
+                    self.link.send(Ask::TryCurve);
                 }
             }
             Page::Rules => self.show_rules(),
@@ -706,7 +642,7 @@ impl App {
                 return act(App::report);
             }
             let to = match what.as_str() {
-                "logs" => setup::data_dir().display().to_string(),
+                "logs" => setup::user_dir().display().to_string(),
                 "releases" => format!("{}/releases", updater::PAGE),
                 _ => updater::PAGE.into(),
             };
@@ -732,13 +668,13 @@ impl App {
 
     // --- Профили ---
 
-    /// Отдать действующий профиль рабочему потоку.
+    /// Попросить службу держать действующий профиль.
     fn apply(&self) {
         let s = self.state.borrow();
         // диск переехал в другой ПК: чужой профиль не пишем, дождёмся своего
         let ours = s.cfg.cpu.is_empty() || s.cfg.cpu == s.info.cpu;
         let p = s.held().filter(|_| ours);
-        self.engine.send(engine::Cmd::Apply(p));
+        self.link.send(Ask::Apply(p));
     }
 
     /// Включить профиль руками. false — он уже включён.
@@ -770,7 +706,6 @@ impl App {
             s.notice = None;
             f(&mut s);
             s.save();
-            self.engine.send(engine::Cmd::Keep(s.cfg.keep));
         }
         self.after_switch();
     }
@@ -876,23 +811,17 @@ impl App {
             }
             "autostart" => {
                 s.autostart = !s.autostart;
-                switch_task(false, s.autostart);
+                self.link.send(Ask::Autostart(s.autostart));
             }
-            "before-login" => {
-                s.before_login = !s.before_login;
-                switch_task(true, s.before_login);
-            }
+            "before-login" => c.before_login = !c.before_login,
             "close-to-tray" => c.close_to_tray = !c.close_to_tray,
             "digits" => c.tray_digits = !c.tray_digits,
-            "keep" => {
-                c.keep = !c.keep;
-                self.engine.send(engine::Cmd::Keep(c.keep));
-            }
+            "keep" => c.keep = !c.keep,
             "logging" => {
                 s.log = match s.log.take() {
                     Some(_) => None,
                     None => Some(
-                        setup::data_dir().join(t(&format!("Измерения {}.csv", &win::now_text()[..10]))),
+                        setup::user_dir().join(t(&format!("Измерения {}.csv", &win::now_text()[..10]))),
                     ),
                 }
             }
@@ -927,6 +856,10 @@ impl App {
         if s.cfg.presets.is_empty() || !s.cfg.extended {
             return;
         }
+        // за компьютером сейчас другой пользователь: правила ведёт его окно
+        if !win::session_is_active() {
+            return;
+        }
         let r = &s.cfg.rules;
         let running = if r.apps.iter().any(|a| a.on) {
             rules::running()
@@ -958,7 +891,88 @@ impl App {
         win::log(&format!("правило включило: {name}"));
         s.stop_test();
         s.save();
-        self.engine.send(engine::Cmd::Apply(s.held()));
+        self.link.send(Ask::Apply(s.held()));
+    }
+
+    // --- Служба ---
+
+    fn on_news(&self, n: News) {
+        match n {
+            News::Newer => return self.renew(),
+            News::Lost => {
+                let mut s = self.state.borrow_mut();
+                (s.lost, s.online) = (true, false);
+            }
+            News::Tell(t) => self.on_tell(t),
+        }
+        self.refresh_tray();
+        self.redraw();
+    }
+
+    fn on_tell(&self, t: Tell) {
+        match t {
+            Tell::Hello {
+                cfg,
+                admin,
+                autostart,
+                notice,
+            } => {
+                {
+                    let mut s = self.state.borrow_mut();
+                    (s.lost, s.strange) = (false, false);
+                    (s.admin, s.autostart) = (admin, autostart);
+                    if let Some(n) = notice {
+                        s.notice = Some((n, true));
+                    }
+                    if matches!(s.update, Update::Installing { .. }) {
+                        s.update = Update::Failed(
+                            "Новая версия не заработала. Прежняя версия на месте.".into(),
+                        );
+                    }
+                }
+                match cfg {
+                    Some(c) => self.adopt(c),
+                    None => self.state.borrow().save(),
+                }
+                self.apply();
+                self.watch();
+            }
+            Tell::Engine(e) => self.on_event(e),
+            Tell::Config(c) => self.adopt(c),
+            Tell::Autostart(on) => self.state.borrow_mut().autostart = on,
+            Tell::Failed(why) => self.state.borrow_mut().notice = Some((why, true)),
+            Tell::Updating { share, step } => {
+                self.state.borrow_mut().update = Update::Installing { share, step };
+            }
+            Tell::UpdateFailed(e) => self.state.borrow_mut().update = Update::Failed(e),
+            Tell::Report(r) => self.on_report(r),
+        }
+    }
+
+    /// Взять настройки, которые прислала служба: их поменяло другое окно, или наших она ещё не знала.
+    fn adopt(&self, c: Config) {
+        if c == self.state.borrow().cfg {
+            return;
+        }
+        let take = |s: &mut State| {
+            if s.cfg.active != c.active {
+                s.stop_test();
+            }
+            if !s.cfg.dust && c.dust {
+                s.dust = Dust::load();
+            }
+            (s.cfg, s.auto, s.temporary) = (c.clone(), Auto::default(), false);
+        };
+        if c.extended != self.extended() {
+            return self.swap_windows(take);
+        }
+        {
+            let mut s = self.state.borrow_mut();
+            take(&mut s);
+            lang::set(s.cfg.language());
+            lang::select_ui();
+        }
+        self.set_hotkeys();
     }
 
     // --- Измерения ---
@@ -1007,8 +1021,6 @@ impl App {
             Event::NoCurve => self.state.borrow_mut().no_curve = true,
             Event::Sample(x) => self.on_sample(x),
         }
-        self.refresh_tray();
-        self.redraw();
     }
 
     fn on_sample(&self, x: Sample) {
@@ -1145,15 +1157,17 @@ impl App {
 
     fn report(&self) {
         self.say("Собираю отчёт, это несколько секунд…", false);
-        std::thread::spawn(|| {
-            let r = report::make().and_then(|text| win::copy_text(&text));
-            post(move |a| match r {
-                Ok(()) => {
-                    a.say("Отчёт скопирован. Вставьте его в описание на открывшейся странице GitHub или пришлите в чат.", false);
-                    win::open(&format!("{}/issues/new", updater::PAGE));
-                }
-                Err(e) => a.say(&format!("Отчёт не собрался: {e}"), true),
-            });
+        self.link.send(Ask::Report);
+    }
+
+    fn on_report(&self, r: Result<String, String>) {
+        let r = r.and_then(|text| report::finish(&text)).and_then(|text| win::copy_text(&text));
+        self.state.borrow_mut().notice = Some(match r {
+            Ok(()) => {
+                win::open(&format!("{}/issues/new", updater::PAGE));
+                ("Отчёт скопирован. Вставьте его в описание на открывшейся странице GitHub или пришлите в чат.".into(), false)
+            }
+            Err(e) => (format!("Отчёт не собрался: {e}"), true),
         });
     }
 
@@ -1241,47 +1255,27 @@ impl App {
         self.redraw();
     }
 
+    /// Скачивает и ставит служба: в Program Files окну писать нельзя.
     pub fn install_update(&self) {
-        let Some(release) = self.state.borrow().release.clone() else {
-            return;
-        };
-        self.state.borrow_mut().update = Update::Installing {
-            share: 0.0,
-            step: 0,
-        };
+        {
+            let mut s = self.state.borrow_mut();
+            if s.release.is_none() || matches!(s.update, Update::Installing { .. }) {
+                return;
+            }
+            s.update = if s.lost {
+                Update::Failed("Служба RustyThrottle не отвечает.".into())
+            } else {
+                Update::Installing {
+                    share: 0.0,
+                    step: 0,
+                }
+            };
+        }
+        self.link.send(Ask::Update);
         if self.extended() {
             self.open(Page::Update);
         }
         self.redraw();
-        let visible = self.visible.get();
-        std::thread::spawn(move || {
-            let tell = |share: f32, step| {
-                post(move |a| {
-                    a.state.borrow_mut().update = Update::Installing { share, step };
-                    a.redraw();
-                });
-            };
-            let percent = Cell::new(0);
-            let progress = |share: f32| {
-                let p = (share * 100.0) as u32;
-                if percent.replace(p) != p {
-                    tell(share, 0);
-                }
-            };
-            let r = updater::install(&release, progress, || tell(1.0, 1)).and_then(|_| {
-                tell(1.0, 2);
-                updater::launch_new(!visible)
-            });
-            post(move |a| match r {
-                // новая версия уже открыла окно и ждёт, когда мы выйдем; лимиты остаются как есть
-                Ok(()) => a.quit(false),
-                Err(e) => {
-                    win::log(&format!("обновление не удалось: {e}"));
-                    a.state.borrow_mut().update = Update::Failed(e);
-                    a.redraw();
-                }
-            });
-        });
     }
 }
 
@@ -1364,31 +1358,6 @@ impl State {
         self.after = Some(r);
         false
     }
-}
-
-/// Включить или убрать задачу планировщика: при входе или до него (`early`). Отвечает он не сразу,
-/// поэтому в стороне, а потом показываем, что вышло на самом деле.
-fn switch_task(early: bool, on: bool) {
-    std::thread::spawn(move || {
-        let (task, failed) = if early {
-            (setup::autostart::BOOT, "Запуск до входа не переключился")
-        } else {
-            (setup::autostart::LOGON, "Автозапуск не переключился")
-        };
-        let r = task.set(on);
-        let now = task.enabled();
-        post(move |a| {
-            {
-                let mut s = a.state.borrow_mut();
-                let shown = if early { &mut s.before_login } else { &mut s.autostart };
-                *shown = now;
-            }
-            match r {
-                Err(e) => a.say(&format!("{failed}: {e}"), true),
-                Ok(()) => a.redraw(),
-            }
-        });
-    });
 }
 
 // --- Правка профиля ---
@@ -1584,6 +1553,9 @@ fn turn(s: &mut State, kind: RuleKind, link: i32) {
 
 /// Плашка наверху: слова и цвет (0 спокойно, 1 работает лимит, 2 нагрев, 3 беда, 4 ничего не выбрано).
 fn status(s: &State) -> (String, i32) {
+    if s.lost {
+        return ("Служба не отвечает".into(), 3);
+    }
     if !s.online {
         return if s.offline.is_empty() {
             ("Определяю процессор".into(), 4)
@@ -1741,6 +1713,7 @@ pub fn fill(g: &Ui, s: &State) {
     g.set_freq_min((presets::freq_min(i) / 100) as i32);
     g.set_freq_max(freq_max(i) as i32);
     let note = match (s.online, s.offline.as_str()) {
+        _ if s.lost => t("Служба RustyThrottle не отвечает, поэтому лимиты сейчас не поменять. Программа пробует снова сама."),
         (true, _) => t(&i.note),
         (false, "") => String::new(),
         (false, why) => t(&format!("{why}. Пока доступны только частота и характер работы. Программа пробует снова сама."))
@@ -1748,7 +1721,8 @@ pub fn fill(g: &Ui, s: &State) {
     g.set_note(note.into());
 
     g.set_autostart(s.autostart);
-    g.set_before_login(s.before_login);
+    g.set_before_login(s.cfg.before_login);
+    g.set_admin(s.admin);
     g.set_dust(s.cfg.dust);
     g.set_dust_hint(t(&dust_hint(s)).into());
     g.set_english(lang::english());
@@ -2170,11 +2144,11 @@ pub mod tests {
     fn app(extended: bool) -> std::rc::Rc<App> {
         crate::test_ui::init();
         let mut state = sample_state();
-        (state.cfg.extended, state.read_only) = (extended, true);
+        (state.cfg.extended, state.strange) = (extended, true);
         let app = std::rc::Rc::new(App {
             window: MainWindow::new().unwrap(),
             classic: ClassicWindow::new().unwrap(),
-            engine: Engine::idle(),
+            link: Link::idle(),
             state: RefCell::new(state),
             settle: Timer::default(),
             visible: Cell::new(true),
@@ -2242,12 +2216,12 @@ pub mod tests {
     #[test]
     fn simple_window_tells_about_trouble_once() {
         let app = app(false);
-        app.on_event(Event::Errors(vec!["лимит не записался".into()]));
+        app.on_news(News::Tell(Tell::Engine(Event::Errors(vec!["лимит не записался".into()]))));
         assert_eq!(*app.told.borrow(), "лимит не записался");
         app.choose(0);
         assert!(app.state.borrow().notice.is_none() && app.told.borrow().is_empty());
         let app = self::app(true);
-        app.on_event(Event::Errors(vec!["лимит не записался".into()]));
+        app.on_news(News::Tell(Tell::Engine(Event::Errors(vec!["лимит не записался".into()]))));
         assert!(app.told.borrow().is_empty(), "там сообщение видно и так");
     }
 

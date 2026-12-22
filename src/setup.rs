@@ -1,21 +1,23 @@
-//! Установка и переезд со старых версий. Программа ставит сама себя: exe и все данные лежат в
-//! `Program Files\RustyThrottle`, куда пишет только администратор, — ведь она работает с его правами.
+//! Установка и переезд со старых версий. Программа ставит сама себя: exe, настройки и журнал службы
+//! лежат в `Program Files\RustyThrottle`, куда пишет только администратор, — ведь служба работает
+//! от имени системы. Своё окно хранит в профиле пользователя (`user_dir`).
 //!
 //! До 0.3.0 от программы оставались копии в профиле и в ProgramData, служба, задача планировщика
 //! и ярлыки в двух местах. Всё это убирает `remove_old`.
 
 use std::path::{Path, PathBuf};
-use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
+use windows_sys::Win32::System::Services::SERVICE_QUERY_STATUS;
 use windows_sys::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
 
-use crate::win::{self, log, retry, same_path, system_tool, wide, Owned};
+use crate::service;
+use crate::win::{self, log, retry, same_path, system_tool, Owned};
 
 const EXE: &str = "RustyThrottle.exe";
 const NAME: &str = "RustyThrottle";
@@ -46,6 +48,17 @@ pub fn install_dir() -> PathBuf {
 
 pub fn data_dir() -> PathBuf {
     install_dir().join("Data")
+}
+
+/// Папка окна: его журнал, счёт пыли, измерения. В Program Files обычному пользователю писать нельзя.
+pub fn user_dir() -> PathBuf {
+    if cfg!(test) {
+        return std::env::temp_dir().join("rusty-throttle-tests");
+    }
+    if is_dev() {
+        return data_dir();
+    }
+    win::local_app_data().join(NAME)
 }
 
 pub fn exe() -> PathBuf {
@@ -107,7 +120,8 @@ pub fn process_path(pid: u32) -> Option<PathBuf> {
     ok.then(|| PathBuf::from(String::from_utf16_lossy(&buf[..n as usize])))
 }
 
-fn session(pid: u32) -> u32 {
+/// Сеанс Windows, в котором работает процесс. У служб он нулевой.
+pub fn session(pid: u32) -> u32 {
     use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
     let mut s = u32::MAX;
     // SAFETY: выходной параметр
@@ -117,13 +131,6 @@ fn session(pid: u32) -> u32 {
 
 pub fn same_session(pid: u32) -> bool {
     session(pid) == session(std::process::id())
-}
-
-/// Копия, которую планировщик запустил до входа в Windows: в нулевом сеансе людей не бывает.
-pub fn early_copies() -> Vec<u32> {
-    let mut list = other_copies();
-    list.retain(|&p| session(p) == 0);
-    list
 }
 
 /// Подождать завершения процесса; true — его больше нет.
@@ -155,6 +162,15 @@ fn is_ours(p: &Path) -> bool {
     same_path(dir, &install_dir()) || old_dirs().iter().any(|d| same_path(d, dir))
 }
 
+/// Завершить себя немедленно. Обычный выход ждал бы поток, застрявший в драйвере, — именно так
+/// старые версии оставались висеть в диспетчере задач.
+pub fn end_process() -> ! {
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: свой процесс, все данные уже на диске
+    unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+    std::process::abort()
+}
+
 /// Другие копии программы из известных папок, во всех сеансах.
 pub fn other_copies() -> Vec<u32> {
     let me = std::process::id();
@@ -167,8 +183,10 @@ pub fn other_copies() -> Vec<u32> {
 }
 
 /// Закрыть остальные копии: сначала вежливо, потом силой. `restore` — пусть вернут заводские лимиты.
-pub fn close_others(restore: bool) {
-    let pids = other_copies();
+/// `parent` ждёт, чем кончится установка, его не трогаем.
+fn close_others(restore: bool, parent: Option<u32>) {
+    let mut pids = other_copies();
+    pids.retain(|p| Some(*p) != parent);
     if pids.is_empty() {
         return;
     }
@@ -185,11 +203,11 @@ pub fn close_others(restore: bool) {
 
 // --- Установка ---
 
-/// Поставить себя в Program Files. true — переехали со старой версии.
-pub fn install() -> Result<bool, String> {
+/// Поставить себя в Program Files и завести службу. true — переехали со старой версии.
+pub fn install(parent: Option<u32>) -> Result<bool, String> {
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     // пока читаем, писать в файл нельзя никому: на место программы не встанет чужая половина
-    let bytes = {
+    let read = || {
         use std::io::Read;
         use std::os::windows::fs::OpenOptionsExt;
         let mut b = Vec::new();
@@ -199,16 +217,21 @@ pub fn install() -> Result<bool, String> {
             .open(&me)
             .and_then(|mut f| f.read_to_end(&mut b))
             .map_err(|e| format!("{}: {e}", me.display()))?;
-        b
+        Ok::<_, String>(b)
     };
+    // запущены уже с места: не хватает только службы
+    let bytes = (!is_installed_copy()).then(read).transpose()?;
     std::fs::create_dir_all(data_dir()).map_err(|e| format!("{}: {e}", data_dir().display()))?;
     log(&format!(
         "установка {} из {}",
         env!("CARGO_PKG_VERSION"),
         me.display()
     ));
-    close_others(false);
-    put_exe(&bytes)?;
+    service::stop();
+    close_others(false, parent);
+    if let Some(b) = bytes {
+        put_exe(&b)?;
+    }
     let had_autostart = move_from_old();
     let fresh = win::reg_string(UNINSTALL_KEY, "DisplayVersion").is_none();
     remove_old();
@@ -217,7 +240,7 @@ pub fn install() -> Result<bool, String> {
             log(&format!("схема питания после старой версии: {e}"));
         }
     }
-    // программа уже на месте: без ярлыка она работает, а новая копия попробует ещё раз
+    // программа уже на месте: без ярлыка она работает, а служба попробует ещё раз
     if let Err(e) = register() {
         log(&format!(
             "ярлык или запись в «Приложениях» не создались: {e}"
@@ -225,11 +248,40 @@ pub fn install() -> Result<bool, String> {
     }
     // первая установка включает автозапуск, переезд сохраняет прежний выбор, повторная его не трогает
     if let Some(on) = had_autostart.or(fresh.then_some(true)) {
-        if let Err(e) = autostart::LOGON.set(on) {
+        if let Err(e) = autostart::set(on) {
             log(&format!("автозапуск не переключился: {e}"));
         }
     }
+    // не вышло — служба попробует сама и скажет окну, в чём дело
+    if let Err(e) = crate::driver::ensure_installed() {
+        log(&e);
+    }
+    enable_service()?;
     Ok(had_autostart.is_some())
+}
+
+/// Завести службу и передать ей то, что в версиях 0.3–0.4 делали задачи планировщика.
+pub fn enable_service() -> Result<(), String> {
+    let on = |t| tasks::enabled(t) == Some(true);
+    let (logon, boot) = (on(tasks::LOGON), on(tasks::BOOT));
+    service::stop();
+    if boot {
+        let path = crate::config::path();
+        if let crate::config::Loaded::Ok(mut c) = crate::config::load(&path) {
+            c.before_login = true;
+            crate::config::save(&path, &c)?;
+        }
+    }
+    service::install()?;
+    service::start()?;
+    // только теперь: сорвись запуск, прежняя версия осталась бы без автозапуска
+    if logon {
+        autostart::set(true)?;
+    }
+    for t in [tasks::LOGON, tasks::BOOT] {
+        tasks::delete(t);
+    }
+    Ok(())
 }
 
 /// Новый exe на место: занятый файл Windows перезаписать не даст, а переименовать — даст.
@@ -246,7 +298,7 @@ pub fn put_exe(bytes: &[u8]) -> Result<(), String> {
     if !target.exists() {
         return retry(|| std::fs::rename(&new, &target)).map_err(fail);
     }
-    let old = backup();
+    let old = backup(std::process::id());
     let _ = std::fs::remove_file(&old);
     retry(|| std::fs::rename(&target, &old)).map_err(fail)?;
     if let Err(e) = retry(|| std::fs::rename(&new, &target)) {
@@ -256,19 +308,23 @@ pub fn put_exe(bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Прежний exe на время обновления.
-fn backup() -> PathBuf {
-    install_dir().join(format!("RustyThrottle.old-{}.exe", std::process::id()))
+/// Прежний exe на время обновления, которое делал процесс `by`.
+fn backup(by: u32) -> PathBuf {
+    install_dir().join(format!("RustyThrottle.old-{by}.exe"))
 }
 
-/// Новая версия не запустилась — вернуть прежнюю.
-pub fn roll_back() -> Result<(), String> {
-    let _ = retry(|| std::fs::remove_file(exe()));
-    retry(|| std::fs::rename(backup(), exe()))
-        .map_err(|e| format!("прежняя версия осталась в {}: {e}", backup().display()))
+/// Новая версия не заработала — вернуть прежнюю.
+pub fn roll_back(by: u32) -> Result<(), String> {
+    // новая может ещё работать: удалить её Windows не даст, а переименовать — даст
+    let bad = backup(0);
+    let _ = std::fs::remove_file(&bad);
+    let _ = retry(|| std::fs::rename(exe(), &bad));
+    let _ = std::fs::remove_file(&bad);
+    retry(|| std::fs::rename(backup(by), exe()))
+        .map_err(|e| format!("прежняя версия осталась в {}: {e}", backup(by).display()))
 }
 
-/// Подобрать за прошлыми обновлениями. Зовётся, когда старая копия уже вышла.
+/// Подобрать за прошлыми обновлениями. Зовёт служба, когда старая копия уже вышла.
 pub fn sweep() {
     for e in std::fs::read_dir(install_dir())
         .into_iter()
@@ -334,12 +390,21 @@ pub fn uninstall() {
     if win::message(ask, MB_YESNO | MB_ICONQUESTION) != IDYES {
         return;
     }
-    close_others(true);
+    service::remove();
+    close_others(true, None);
     crate::engine::restore_all();
-    for task in [autostart::LOGON, autostart::BOOT] {
-        let _ = task.set(false);
+    let _ = autostart::set(false);
+    for t in [tasks::LOGON, tasks::BOOT] {
+        tasks::delete(t);
     }
     remove_old();
+    // измерения человек записывал для себя, они остаются
+    for dir in user_homes().iter().filter_map(|h| inside(h, r"AppData\Local\RustyThrottle")) {
+        for name in ["log.txt", "log.old.txt", "dust.json", "report.txt"] {
+            let _ = std::fs::remove_file(dir.join(name));
+        }
+        let _ = std::fs::remove_dir(dir);
+    }
     remove_shortcut(&win::common_programs().join(MENU));
     win::reg_delete(UNINSTALL_KEY);
     let _ = std::fs::remove_dir_all(data_dir());
@@ -398,7 +463,7 @@ fn move_from_old() -> Option<bool> {
     let startup = user_homes()
         .iter()
         .any(|h| h.join(STARTUP).join("RustyThrottle.lnk").exists());
-    let auto = startup || autostart::LOGON.enabled();
+    let auto = startup || tasks::enabled(tasks::LOGON) == Some(true);
     // старая версия успела изменить регистры: заводские значения узнаем после перезагрузки
     crate::hw::factory_unknown_until_reboot();
     import_config();
@@ -500,41 +565,16 @@ fn remove_shortcut(menu: &Path) {
 }
 
 fn service_exists() -> bool {
-    with_service(|_| ()).is_some()
-}
-
-/// Открыть старую службу и сделать с ней что-то; None — её нет.
-fn with_service<T>(
-    f: impl FnOnce(windows_sys::Win32::System::Services::SC_HANDLE) -> T,
-) -> Option<T> {
-    use windows_sys::Win32::System::Services::*;
-    // SAFETY: хэндлы закрываем здесь же
-    unsafe {
-        let m = OpenSCManagerW(null_mut(), null_mut(), SC_MANAGER_CONNECT);
-        if m.is_null() {
-            return None;
-        }
-        const DELETE: u32 = 0x1_0000;
-        let s = OpenServiceW(
-            m,
-            wide(OLD_SERVICE).as_ptr(),
-            SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE,
-        );
-        let r = (!s.is_null()).then(|| {
-            let r = f(s);
-            CloseServiceHandle(s);
-            r
-        });
-        CloseServiceHandle(m);
-        r
-    }
+    service::with_service(OLD_SERVICE, SERVICE_QUERY_STATUS, |_| ()).is_some()
 }
 
 fn remove_service() {
     use windows_sys::Win32::System::Services::*;
     let dir = win::program_files().join("RustyThrottle Service");
     let exe = dir.join("Hardware.exe");
-    with_service(|s| {
+    const DELETE: u32 = 0x1_0000;
+    let rights = SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE;
+    service::with_service(OLD_SERVICE, rights, |s| {
         // SAFETY: хэндл службы открыт с нужными правами
         unsafe {
             let mut st: SERVICE_STATUS = std::mem::zeroed();
@@ -584,76 +624,48 @@ fn remove_service() {
 
 // --- Автозапуск ---
 
-/// Задачи планировщика: запускают нас с правами администратора и без вопроса UAC.
+/// Окно в трей при входе в Windows, для всех пользователей. Записывает служба.
 pub mod autostart {
     use super::*;
 
-    pub struct Task {
-        name: &'static str,
-        xml: fn(&str, &str) -> String,
+    const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+
+    pub fn enabled() -> bool {
+        win::reg_string(RUN, NAME).is_some()
     }
 
-    /// При входе пользователя, в трей.
-    pub const LOGON: Task = Task {
-        name: NAME,
-        xml: at_logon,
-    };
-    /// Сразу после загрузки, до входа, от имени системы.
-    pub const BOOT: Task = Task {
-        name: "RustyThrottle Boot",
-        xml: at_boot,
-    };
-
-    impl Task {
-        /// Есть ли задача и не выключена ли она.
-        pub fn enabled(&self) -> bool {
-            let out = system_tool("schtasks.exe")
-                .args(["/query", "/tn", self.name, "/xml"])
-                .output();
-            out.is_ok_and(|o| o.status.success() && !is_disabled(&o.stdout))
-        }
-
-        pub fn set(&self, on: bool) -> Result<(), String> {
-            if !on {
-                if !self.exists() {
-                    return Ok(());
-                }
-                return run(&["/delete", "/tn", self.name, "/f"]);
-            }
-            let user = win::session_user().ok_or("Windows не назвала пользователя")?;
-            let file = install_dir().join("autostart.xml");
-            let xml = (self.xml)(&escape(&user), &escape(&exe().display().to_string()));
-            let bytes: Vec<u8> = [0xFF, 0xFE]
-                .into_iter()
-                .chain(xml.encode_utf16().flat_map(u16::to_le_bytes))
-                .collect();
-            win::write_atomic(&file, &bytes)?;
-            let path = file.display().to_string();
-            let r = run(&["/create", "/tn", self.name, "/xml", &path, "/f"]);
-            let _ = std::fs::remove_file(&file);
-            r
-        }
-
-        fn exists(&self) -> bool {
-            system_tool("schtasks.exe")
-                .args(["/query", "/tn", self.name])
-                .output()
-                .is_ok_and(|o| o.status.success())
-        }
-    }
-
-    fn run(args: &[&str]) -> Result<(), String> {
-        let o = system_tool("schtasks.exe")
-            .args(args)
-            .output()
-            .map_err(|e| e.to_string())?;
-        if o.status.success() {
-            Ok(())
+    pub fn set(on: bool) -> Result<(), String> {
+        if on {
+            win::reg_set_string(RUN, NAME, &format!("\"{}\" --minimized", exe().display()))
         } else {
-            Err(format!(
-                "Планировщик заданий ответил кодом {}",
-                o.status.code().unwrap_or(-1)
-            ))
+            win::reg_delete_value(RUN, NAME)
+        }
+    }
+}
+
+/// Задачи планировщика, которыми до 0.5.0 запускалась программа.
+mod tasks {
+    use super::*;
+
+    /// При входе пользователя.
+    pub const LOGON: &str = NAME;
+    /// До входа, от имени системы.
+    pub const BOOT: &str = "RustyThrottle Boot";
+
+    /// None — задачи нет.
+    pub fn enabled(name: &str) -> Option<bool> {
+        let out = system_tool("schtasks.exe")
+            .args(["/query", "/tn", name, "/xml"])
+            .output()
+            .ok()?;
+        out.status.success().then(|| !is_disabled(&out.stdout))
+    }
+
+    pub fn delete(name: &str) {
+        if enabled(name).is_some() {
+            let _ = system_tool("schtasks.exe")
+                .args(["/delete", "/tn", name, "/f"])
+                .output();
         }
     }
 
@@ -666,61 +678,6 @@ pub mod autostart {
             .collect();
         let settings = text.split("<Settings>").nth(1).unwrap_or("");
         settings.contains("<Enabled>false</Enabled>")
-    }
-
-    pub(super) fn escape(s: &str) -> String {
-        s.replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-    }
-
-    pub(super) fn at_logon(user: &str, exe: &str) -> String {
-        xml(
-            "RustyThrottle at logon",
-            &format!("<LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId></LogonTrigger>"),
-            &format!("<UserId>{user}</UserId><LogonType>InteractiveToken</LogonType>"),
-            exe,
-            "--minimized",
-        )
-    }
-
-    /// При «быстром запуске» Windows не загружается, а просыпается, и BootTrigger молчит. Зато ядро
-    /// каждый раз пишет в журнал событие 27.
-    pub(super) fn at_boot(_user: &str, exe: &str) -> String {
-        let query = escape(
-            r#"<QueryList><Query Id="0" Path="System"><Select Path="System">*[System[Provider[@Name='Microsoft-Windows-Kernel-Boot'] and EventID=27]]</Select></Query></QueryList>"#,
-        );
-        xml(
-            "RustyThrottle before logon",
-            &format!(
-                "<BootTrigger><Enabled>true</Enabled></BootTrigger>\
-                 <EventTrigger><Enabled>true</Enabled><Subscription>{query}</Subscription></EventTrigger>"
-            ),
-            "<UserId>S-1-5-18</UserId>",
-            exe,
-            "--boot",
-        )
-    }
-
-    fn xml(about: &str, triggers: &str, who: &str, exe: &str, args: &str) -> String {
-        format!(
-            r#"<?xml version="1.0" encoding="UTF-16"?>
-<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo><Author>Rusty Inc</Author><Description>{about}</Description></RegistrationInfo>
-  <Triggers>{triggers}</Triggers>
-  <Principals><Principal id="Author">{who}<RunLevel>HighestAvailable</RunLevel></Principal></Principals>
-  <Settings>
-    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
-    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
-    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
-    <AllowHardTerminate>false</AllowHardTerminate>
-    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
-    <Priority>4</Priority>
-    <Enabled>true</Enabled>
-  </Settings>
-  <Actions Context="Author"><Exec><Command>{exe}</Command><Arguments>{args}</Arguments></Exec></Actions>
-</Task>"#
-        )
     }
 }
 
@@ -772,24 +729,18 @@ mod tests {
     }
 
     #[test]
-    fn task_xml() {
-        let exe = r"C:\Program Files\RustyThrottle\RustyThrottle.exe";
-        let x = autostart::at_logon(&autostart::escape("PC\\Tom & Co"), exe);
-        assert!(x.contains("<UserId>PC\\Tom &amp; Co</UserId>") && x.contains("HighestAvailable"));
-        assert!(!autostart::is_disabled(x.as_bytes()));
+    fn switched_off_task_is_recognized() {
+        let xml = |trigger, task| {
+            format!(
+                "<Triggers><LogonTrigger><Enabled>{trigger}</Enabled></LogonTrigger></Triggers>\r\n\
+                 <Settings><Priority>4</Priority>\r\n<Enabled>{task}</Enabled></Settings>"
+            )
+        };
+        assert!(!tasks::is_disabled(xml(true, true).as_bytes()));
         // выключенный триггер — не то же, что выключенная задача
-        let trigger_off = x.replacen("<Enabled>true</Enabled>", "<Enabled>false</Enabled>", 1);
-        assert!(!autostart::is_disabled(trigger_off.as_bytes()));
-        let off = x.replace(
-            "<Priority>4</Priority>\n    <Enabled>true",
-            "<Priority>4</Priority>\n    <Enabled>false",
-        );
-        assert!(autostart::is_disabled(off.as_bytes()));
-        let utf16: Vec<u8> = off.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        assert!(autostart::is_disabled(&utf16));
-        // до входа — от имени системы и без имени пользователя
-        let boot = autostart::at_boot("PC\\Tom", exe);
-        assert!(boot.contains("S-1-5-18") && !boot.contains("Tom") && boot.contains("--boot"));
-        assert!(boot.contains("EventID=27]]&lt;/Select&gt;"));
+        assert!(!tasks::is_disabled(xml(false, true).as_bytes()));
+        assert!(tasks::is_disabled(xml(true, false).as_bytes()));
+        let utf16: Vec<u8> = xml(true, false).encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert!(tasks::is_disabled(&utf16));
     }
 }

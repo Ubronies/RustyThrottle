@@ -721,9 +721,9 @@ component Tools inherits VerticalLayout {
             if App.has-voltage || App.curve-max > 0: Line { }
             if App.has-voltage || App.curve-max > 0: ToolRow {
                 text: App.amd ? @tr("Curve Optimizer (альфа)") : @tr("Напряжение");
-                hint: App.amd && App.curve-refused ? @tr("Этот процессор его не принимает") : App.holds ? @tr("Меньше напряжения при той же частоте: меньше нагрева") : @tr("Сначала выберите профиль на главной странице");
+                hint: App.amd && App.curve-refused ? @tr("Этот процессор его не принимает") : !App.admin ? @tr("Меняет только администратор этого компьютера") : App.holds ? @tr("Меньше напряжения при той же частоте: меньше нагрева") : @tr("Сначала выберите профиль на главной странице");
                 help: App.amd ? App.curve-help : App.voltage-help;
-                enabled: App.holds;
+                enabled: App.holds && App.admin;
                 clicked => { App.open(Page.voltage); }
             }
         }

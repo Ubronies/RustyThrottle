@@ -1,5 +1,5 @@
-//! Настройки: профили, правила и галочки. Лежат рядом с программой, в Program Files: менять их может
-//! только администратор, потому что по ним программа пишет в процессор.
+//! Настройки: профили, правила и галочки, одни на компьютер. Лежат рядом с программой,
+//! в Program Files. Пишет их только служба, окна присылают ей свои изменения.
 
 use std::path::{Path, PathBuf};
 
@@ -101,6 +101,8 @@ pub struct Config {
     pub dust: bool,
     /// Расширенный интерфейс вместо простого.
     pub extended: bool,
+    /// Держать профиль ещё до входа в Windows.
+    pub before_login: bool,
 }
 
 impl Default for Config {
@@ -119,6 +121,7 @@ impl Default for Config {
             lang: "ru".into(),
             dust: false,
             extended: false,
+            before_login: false,
         }
     }
 }
@@ -214,6 +217,15 @@ impl Config {
         }
     }
 
+    /// То же без возможностей, которых в простом окне не видно и не выключить.
+    pub fn held(&self) -> Option<Preset> {
+        let mut p = self.current()?.clone();
+        if !self.extended {
+            (p.hold_temp, p.curve) = (false, None);
+        }
+        Some(p)
+    }
+
     /// Привести к процессору: создать недостающие профили, вернуть значения в пределы, исправить номера.
     /// true — что-то поменялось, пора сохранить.
     pub fn fit(&mut self, info: &Info) -> bool {
@@ -221,7 +233,6 @@ impl Config {
         if self.presets.len() != 3 || (!self.cpu.is_empty() && self.cpu != info.cpu) {
             if !self.presets.is_empty() {
                 // диск переехал в другой ПК: чужие ватты этому процессору не подходят
-                let _ = save(&path().with_extension("previous.json"), self);
                 (self.active, self.manual) = (None, None);
             }
             self.presets = crate::presets::defaults(info);

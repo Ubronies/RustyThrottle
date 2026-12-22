@@ -242,9 +242,10 @@ pub fn install(r: &Release, progress: impl Fn(f32), check: impl Fn()) -> Result<
     crate::setup::put_exe(&bytes)
 }
 
-/// Запустить новую версию и дождаться, пока она создаст своё окно. Не вышло — вернуть прежнюю.
-pub fn launch_new(minimized: bool) -> Result<(), String> {
-    let undo = |e: String| match crate::setup::roll_back() {
+/// Запустить новую версию и дождаться её знака: дальше она сама сменит службу (`service::take_over`).
+/// Не вышло — вернуть прежнюю.
+pub fn launch_new() -> Result<(), String> {
+    let undo = |e: String| match crate::setup::roll_back(std::process::id()) {
         Ok(()) => Err(format!("{e} Прежняя версия на месте.")),
         Err(x) => Err(format!("{e} Вернуть прежнюю не удалось: {x}")),
     };
@@ -253,9 +254,6 @@ pub fn launch_new(minimized: bool) -> Result<(), String> {
     let mut cmd = std::process::Command::new(crate::setup::exe());
     cmd.current_dir(crate::win::system32())
         .args(["--after-update", &std::process::id().to_string()]);
-    if minimized {
-        cmd.arg("--minimized");
-    }
     // антивирус проверяет новый файл и секунду-другую не даёт его открыть
     let mut child = match crate::win::retry(|| cmd.spawn()) {
         Ok(c) => c,
@@ -275,7 +273,7 @@ pub fn launch_new(minimized: bool) -> Result<(), String> {
     undo("Новая версия не ответила за 30 секунд.".into())
 }
 
-/// Файл назван номером прежней копии: так его ждут и версия 0.2.15, и все следующие.
+/// Файл назван номером прежней копии: так его ждут и окно до 0.5.0, и служба всех следующих версий.
 fn ready_file(old: u32) -> std::path::PathBuf {
     let me = std::env::current_exe().unwrap_or_default();
     me.with_file_name(format!("ready-{old}"))

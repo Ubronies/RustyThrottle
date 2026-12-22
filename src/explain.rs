@@ -5,7 +5,7 @@ use crate::lang::t;
 use crate::presets::ghz;
 
 /// Действующие пределы: по ним фразы называют числа.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default)]
 pub struct Limit {
     pub pl1: Option<u32>,
     pub pl2: Option<u32>,

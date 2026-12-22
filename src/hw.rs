@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Что умеет этот процессор и в каких пределах. Ползунки и запись берут границы отсюда.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct Info {
     pub amd: bool,
     /// Заводские множители Intel для 1–8 занятых ядер; нули — неизвестны.

@@ -202,6 +202,7 @@ component PresetEditorView inherits Rectangle {
     // возможности железа (пробы при старте) — закрытое блокируется честно
     in property <bool> hwp-available: false;
     in property <bool> fivr-unlocked: false;
+    in property <string> fivr-note: "FIVR недоступен";
     in property <bool> tcc-locked: false;
     // AMD: свои подписи лимитов, Curve Optimizer вместо FIVR
     in property <bool> is-amd: false;
@@ -532,7 +533,7 @@ component PresetEditorView inherits Rectangle {
                                 border-width: 1px;
                                 border-color: ClassicTheme.danger;
                                 Text {
-                                    text: "FIVR недоступен";
+                                    text: root.fivr-note;
                                     color: #FCA5A5;
                                     font-size: 9.5px;
                                     font-weight: 600;
@@ -1002,6 +1003,7 @@ export component ClassicWindow inherits Window {
     in-out property <int> editor-epp: 1;
     // — FIVR 0x150 / TCC 0x1A2 / BD PROCHOT 0x1FC / зона разгона 0x1AD (пробы при старте) —
     in property <bool> fivr-unlocked: false;
+    in property <string> fivr-note: "FIVR недоступен";
     in property <bool> tcc-locked: false;
     in property <bool> bd-supported: false;
     in-out property <bool> bd-prochot-off: false;
@@ -1640,6 +1642,7 @@ export component ClassicWindow inherits Window {
         lock-limits <=> root.keep-alive;
         hwp-available: root.hwp-available;
         fivr-unlocked: root.fivr-unlocked;
+        fivr-note: root.fivr-note;
         tcc-locked: root.tcc-locked;
         is-amd: root.is-amd;
         limits-supported: root.limits-supported;

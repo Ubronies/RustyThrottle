@@ -1,16 +1,20 @@
-//! Запуск: права администратора, установка, одна копия на компьютер.
+//! Запуск: установка, служба или окно, одно окно на сеанс. Права администратора нужны только
+//! для установки и удаления.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    IDRETRY, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_RETRYCANCEL,
+    IDRETRY, MB_ICONERROR, MB_ICONWARNING, MB_RETRYCANCEL,
 };
 
 use crate::shell::{wake_running, Running};
 use crate::win::{self, log, wide, Owned};
-use crate::{setup, updater};
+use crate::{service, setup, updater};
+
+/// Код выхода установки: программа переехала со старого места.
+const MOVED: i32 = 10;
 
 #[derive(Default, Debug, PartialEq, Clone)]
 pub struct Args {
@@ -18,7 +22,7 @@ pub struct Args {
     /// Нас запустила прежняя версия после обновления; её номер процесса, если назвала.
     pub after_update: bool,
     pub old_pid: Option<u32>,
-    /// Нас запустил установщик, закончив переезд со старой версии: убрать за ней последнее.
+    /// Программа только что переехала со старой версии: сказать об этом.
     pub moved: bool,
     /// Прежняя копия не отвечает: завершить её.
     pub replace: bool,
@@ -26,7 +30,13 @@ pub struct Args {
     pub elevated: bool,
     pub uninstall: bool,
     pub selftest: bool,
-    /// Планировщик запустил нас до входа в Windows.
+    /// Нас запустила Windows как службу.
+    pub service: bool,
+    /// Поставить программу. `old_pid` — кто ждёт, чем это кончится.
+    pub install: bool,
+    /// Убрать за старой версией последнее: её файл был занят до конца установки.
+    pub cleanup: bool,
+    /// Задача планировщика версии 0.4: теперь этим занята служба.
     pub boot: bool,
     pub dev: bool,
 }
@@ -43,6 +53,9 @@ impl Args {
                 "--elevated" => a.elevated = true,
                 "--uninstall" => a.uninstall = true,
                 "--selftest" => a.selftest = true,
+                "--service" => a.service = true,
+                "--install" => a.install = true,
+                "--cleanup" => a.cleanup = true,
                 "--boot" => a.boot = true,
                 "--dev" => a.dev = true,
                 n => a.old_pid = n.parse().ok().or(a.old_pid),
@@ -61,6 +74,9 @@ impl Args {
             (self.elevated, "--elevated"),
             (self.uninstall, "--uninstall"),
             (self.selftest, "--selftest"),
+            (self.service, "--service"),
+            (self.install, "--install"),
+            (self.cleanup, "--cleanup"),
             (self.boot, "--boot"),
             (self.dev, "--dev"),
         ] {
@@ -74,7 +90,7 @@ impl Args {
 }
 
 pub fn run() {
-    // чужая DLL рядом с exe не должна загрузиться в программу с правами администратора
+    // чужая DLL рядом с exe не должна загрузиться в службу или установщик
     // SAFETY: вызов без указателей
     unsafe {
         use windows_sys::Win32::System::LibraryLoader::{
@@ -87,17 +103,15 @@ pub fn run() {
     if args.dev {
         setup::set_dev();
     }
-    crate::lang::set(&crate::config::language());
-    let installed = setup::is_installed_copy();
     if args.boot {
-        // без окна спросить некого: не те права или не та копия — просто выходим
-        if installed && win::is_elevated() {
-            win::ignore_foreign_links();
-            crate::boot::run();
-        }
         return;
     }
-    let ordinary = !args.after_update && !args.uninstall && !args.selftest && !args.moved;
+    if args.service {
+        win::ignore_foreign_links();
+        return service::run();
+    }
+    crate::lang::set(&crate::config::language());
+    let installed = setup::is_installed_copy();
 
     if args.after_update && !installed {
         let old = match args.old_pid.take() {
@@ -112,34 +126,86 @@ pub fn run() {
         part_with(&old);
         args.after_update = false;
     }
-    if !installed && !args.uninstall && !args.selftest && !newer_than_installed() {
+    let chore = args.uninstall || args.selftest || args.install || args.cleanup;
+    if !installed && !chore && !newer_than_installed() {
         // скачанный exe той же или прежней версии: работает уже установленный
         args.dev = false;
         launch(&setup::exe(), &args);
         return;
     }
-    if ordinary && installed && !args.replace {
+    // `--dev` держит службу внутри себя, а ей без прав администратора драйвер не ответит
+    if chore || args.dev {
+        if !win::is_elevated() {
+            elevate(&args, false);
+            return;
+        }
+        win::ignore_foreign_links();
+    }
+    if chore {
+        std::process::exit(do_chore(&args));
+    }
+    if let (true, true, Some(old)) = (installed, args.after_update, args.old_pid) {
+        if service::pid() == Some(old) {
+            win::ignore_foreign_links();
+            return service::take_over(old);
+        }
+        // нас запустила версия 0.3–0.4, службы у неё не было. Не заведём — она вернёт себя на место
+        if let Err(e) = setup::enable_service() {
+            log(&e);
+            std::process::exit(1);
+        }
+    }
+    if !args.dev && (!installed || !service::exists()) {
+        if installed && args.minimized {
+            // автозапуск не должен встречать человека вопросом о пароле
+            return log("службы нет, окно не открываю");
+        }
+        return set_up(&args);
+    }
+    if let Some(old) = args.old_pid.filter(|_| !args.after_update) {
+        // нас запустило прежнее окно, чтобы смениться
+        part_with(&[old]);
+    }
+    if !args.replace && !args.after_update {
         match wake_running(!args.minimized) {
             Running::Woken => return,
             Running::Hung => args.replace = true,
             Running::No => {}
         }
     }
-    if !win::is_elevated() {
-        if args.elevated {
-            // UAC выключен, а учётная запись обычная: спрашивать по кругу бесполезно
-            win::message(
-                "Windows не дала программе права администратора.\n\nВойдите под администратором или включите контроль учётных записей.",
-                MB_ICONERROR,
-            );
-        } else {
-            elevate(&args);
-        }
+    crate::app::run(args);
+}
+
+/// Поставить программу с правами администратора, а окно открыть уже без них.
+fn set_up(args: &Args) {
+    let me = std::process::id();
+    let install = Args {
+        install: true,
+        old_pid: Some(me),
+        ..Args::default()
+    };
+    let code = if win::is_elevated() {
+        win::ignore_foreign_links();
+        Some(do_chore(&install))
+    } else {
+        elevate(&install, true)
+    };
+    if !matches!(code, Some(0 | MOVED)) {
         return;
     }
-    win::ignore_foreign_links();
+    let window = Args {
+        minimized: args.minimized,
+        moved: code == Some(MOVED),
+        ..Args::default()
+    };
+    launch(&setup::exe(), &window);
+}
+
+/// То, для чего нужны права администратора. Возвращает код выхода.
+fn do_chore(args: &Args) -> i32 {
     if args.uninstall {
-        return setup::uninstall();
+        setup::uninstall();
+        return 0;
     }
     if args.selftest {
         let path = setup::data_dir().join("selftest.txt");
@@ -147,30 +213,34 @@ pub fn run() {
         if let Err(e) = win::write_atomic(&path, text.as_bytes()) {
             log(&e);
         }
-        return;
+        return 0;
     }
-    if !installed {
-        match setup::install() {
-            Ok(moved) => {
-                let next = Args {
-                    minimized: args.minimized,
-                    moved,
-                    old_pid: Some(std::process::id()),
-                    ..Args::default()
-                };
-                launch(&setup::exe(), &next);
-            }
-            Err(e) => {
-                log(&format!("установка не удалась: {e}"));
-                win::message(
-                    &format!("RustyThrottle не установился.\n\n{e}"),
-                    MB_ICONERROR,
-                );
-            }
+    if args.cleanup {
+        let mut old = setup::other_copies();
+        old.retain(|&p| setup::process_path(p).is_some_and(|x| !x.starts_with(setup::install_dir())));
+        part_with(&old);
+        setup::remove_old();
+        return 0;
+    }
+    match setup::install(args.old_pid) {
+        Ok(false) => 0,
+        Ok(true) => {
+            let cleanup = Args {
+                cleanup: true,
+                ..Args::default()
+            };
+            launch(&setup::exe(), &cleanup);
+            MOVED
         }
-        return;
+        Err(e) => {
+            log(&format!("установка не удалась: {e}"));
+            win::message(
+                &format!("RustyThrottle не установился.\n\n{e}"),
+                MB_ICONERROR,
+            );
+            1
+        }
     }
-    crate::app::run(args);
 }
 
 /// Наша версия новее установленной или установленной нет.
@@ -190,7 +260,7 @@ pub fn part_with(old: &[u32]) {
     }
 }
 
-fn launch(exe: &Path, args: &Args) {
+pub fn launch(exe: &Path, args: &Args) {
     let line = args.line();
     let r = win::retry(|| {
         std::process::Command::new(exe)
@@ -207,13 +277,25 @@ fn launch(exe: &Path, args: &Args) {
     }
 }
 
-/// Запустить себя же с правами администратора: Windows спросит подтверждение.
-fn elevate(args: &Args) {
-    use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW};
-    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-    let Ok(me) = std::env::current_exe() else {
-        return;
+/// Запустить себя же с правами администратора: Windows спросит подтверждение. `wait` — дождаться
+/// конца и вернуть код выхода. None — не запустилось.
+fn elevate(args: &Args, wait: bool) -> Option<i32> {
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, WaitForSingleObject, INFINITE,
     };
+    use windows_sys::Win32::UI::Shell::{
+        ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    if args.elevated {
+        // UAC выключен, а учётная запись обычная: спрашивать по кругу бесполезно
+        win::message(
+            "Windows не дала программе права администратора.\n\nВойдите под администратором или включите контроль учётных записей.",
+            MB_ICONERROR,
+        );
+        return None;
+    }
+    let me = std::env::current_exe().ok()?;
     let args = Args {
         elevated: true,
         ..args.clone()
@@ -224,61 +306,63 @@ fn elevate(args: &Args) {
         wide(&args.line()),
     );
     loop {
-        // SAFETY: строки с NUL живут до конца вызова
-        let ok = unsafe {
+        // SAFETY: строки с NUL живут до конца вызова, хэндл процесса закрывает Owned
+        unsafe {
             let mut i: SHELLEXECUTEINFOW = std::mem::zeroed();
             i.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
-            i.fMask = SEE_MASK_NOASYNC;
+            i.fMask = SEE_MASK_NOASYNC | SEE_MASK_NOCLOSEPROCESS;
             (i.lpVerb, i.lpFile, i.lpParameters) = (verb.as_ptr(), file.as_ptr(), line.as_ptr());
             i.nShow = SW_SHOWNORMAL;
-            ShellExecuteExW(&mut i) != 0
-        };
-        if ok {
-            return;
+            if ShellExecuteExW(&mut i) != 0 {
+                let p = Owned(i.hProcess);
+                let mut code = 0;
+                if wait && !p.0.is_null() {
+                    WaitForSingleObject(p.0, INFINITE);
+                    GetExitCodeProcess(p.0, &mut code);
+                }
+                return Some(code as i32);
+            }
         }
-        let ask = "RustyThrottle меняет лимиты процессора, поэтому работает только с правами администратора.\n\n\
+        let ask = "Чтобы поставить или удалить RustyThrottle, нужны права администратора. Для обычной работы они не понадобятся.\n\n\
                    Нажмите «Повтор» и ответьте «Да» на вопрос Windows.";
         if win::message(ask, MB_RETRYCANCEL | MB_ICONWARNING) != IDRETRY {
-            return;
+            return None;
         }
     }
 }
 
-/// Процессором управляет только одна копия на компьютере. None — она уже есть.
+/// Версии до 0.5.0 управляют процессором сами и держат этот мьютекс, пока работают. Владеет им
+/// поток, поэтому держать его тому, кто пишет в процессор.
+pub fn own_cpu() -> Owned {
+    use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+    // SAFETY: мьютекс закрывает Owned; брошенный прежним владельцем тоже достаётся нам
+    unsafe {
+        let name = wide(r"Global\RustyThrottleApp");
+        let m = Owned(CreateMutexW(std::ptr::null(), 0, name.as_ptr()));
+        // имя мог занять кто угодно, поэтому ждём не вечно
+        if WaitForSingleObject(m.0, 30_000) == WAIT_TIMEOUT {
+            log("прежняя версия не освободила процессор, продолжаю без этого");
+        }
+        m
+    }
+}
+
+/// В каждом сеансе Windows одно окно. None — оно уже есть.
 pub fn claim(args: &Args) -> Option<Owned> {
     use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
     let patience = Duration::from_secs(if args.replace { 0 } else { 12 });
     let since = Instant::now();
     // SAFETY: мьютекс закрывает Owned; брошенный прежним владельцем тоже достаётся нам
     unsafe {
-        let m = Owned(CreateMutexW(
-            std::ptr::null(),
-            0,
-            wide(r"Global\RustyThrottleApp").as_ptr(),
-        ));
+        let name = wide(r"Local\RustyThrottleWindow");
+        let m = Owned(CreateMutexW(std::ptr::null(), 0, name.as_ptr()));
         while WaitForSingleObject(m.0, 200) == WAIT_TIMEOUT {
-            // при обновлении прежняя копия ещё выходит — будить её незачем
-            if !args.after_update
-                && !args.replace
-                && wake_running(!args.minimized) == Running::Woken
-            {
-                return None;
-            }
-            if setup::other_copies()
-                .into_iter()
-                .any(|p| !setup::same_session(p))
-            {
-                log("программа уже работает в другом сеансе");
-                if !args.minimized {
-                    win::message(
-                        "RustyThrottle уже работает у другого пользователя этого компьютера.",
-                        MB_ICONINFORMATION,
-                    );
-                }
+            if !args.replace && wake_running(!args.minimized) == Running::Woken {
                 return None;
             }
             if since.elapsed() >= patience {
-                setup::other_copies().into_iter().for_each(setup::finish);
+                let mine = setup::other_copies().into_iter().filter(|p| setup::same_session(*p));
+                mine.for_each(setup::finish);
                 if since.elapsed() > patience + Duration::from_secs(5) {
                     break;
                 }
@@ -308,5 +392,8 @@ mod tests {
         assert_eq!((b.after_update, b.old_pid, b.minimized), (true, None, true));
         assert_eq!(parse(&a.line()), a);
         assert_eq!(parse("--unknown"), Args::default());
+        let c = parse("--install 77 --elevated");
+        assert_eq!((c.install, c.old_pid, c.elevated), (true, Some(77), true));
+        assert_eq!(parse(&c.line()), c);
     }
 }

@@ -13,6 +13,10 @@ pub fn wide(s: &str) -> Vec<u16> {
 
 /// Хэндл, который закроется сам.
 pub struct Owned(pub HANDLE);
+// SAFETY: хэндл принадлежит процессу, а не потоку: пользоваться им и закрыть его может любой
+unsafe impl Send for Owned {}
+// SAFETY: то же
+unsafe impl Sync for Owned {}
 impl Drop for Owned {
     fn drop(&mut self) {
         if !self.0.is_null() {
@@ -60,6 +64,7 @@ folder!(program_data, FOLDERID_ProgramData);
 folder!(common_programs, FOLDERID_CommonPrograms);
 folder!(user_profiles, FOLDERID_UserProfiles);
 folder!(system32, FOLDERID_System);
+folder!(local_app_data, FOLDERID_LocalAppData);
 
 pub fn same_path(a: &Path, b: &Path) -> bool {
     a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
@@ -162,6 +167,17 @@ fn reg_set(key: &str, name: &str, kind: u32, bytes: &[u8]) -> Result<(), String>
         .ok_or_else(|| format!("реестр: {}", std::io::Error::from_raw_os_error(r as i32)))
 }
 
+/// Убрать одно значение; его могло и не быть.
+pub fn reg_delete_value(key: &str, name: &str) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+    use windows_sys::Win32::System::Registry::{RegDeleteKeyValueW, HKEY_LOCAL_MACHINE};
+    // SAFETY: строки с NUL
+    match unsafe { RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, wide(key).as_ptr(), wide(name).as_ptr()) } {
+        0 | ERROR_FILE_NOT_FOUND => Ok(()),
+        r => Err(format!("реестр: {}", std::io::Error::from_raw_os_error(r as i32))),
+    }
+}
+
 pub fn reg_delete(key: &str) {
     use windows_sys::Win32::System::Registry::{RegDeleteTreeW, HKEY_LOCAL_MACHINE};
     // SAFETY: строка с NUL
@@ -187,6 +203,23 @@ pub fn session_user() -> Option<String> {
         }
     };
     Some(format!("{}\\{}", ask(WTSDomainName)?, ask(WTSUserName)?))
+}
+
+/// За нашим сеансом сейчас кто-то сидит, а не переключился на другого пользователя.
+pub fn session_is_active() -> bool {
+    use windows_sys::Win32::System::RemoteDesktop::*;
+    let (mut p, mut n) = (null_mut(), 0);
+    // SAFETY: ответ — одно число, память освобождаем WTSFreeMemory
+    unsafe {
+        if WTSQuerySessionInformationW(null_mut(), WTS_CURRENT_SESSION, WTSConnectState, &mut p, &mut n)
+            == 0
+        {
+            return true;
+        }
+        let state = *p.cast::<i32>();
+        WTSFreeMemory(p.cast());
+        state == WTSActive
+    }
 }
 
 /// Ярлык через оболочку: скрытый PowerShell раздражает Защитник.
@@ -388,16 +421,23 @@ pub fn now_text() -> String {
     )
 }
 
-/// Журнал работы рядом с программой, до 256 КБ и ещё столько же прошлого.
+/// Журнал работы, до 256 КБ и ещё столько же прошлого. У службы он рядом с программой, у окна —
+/// в профиле пользователя.
 pub fn log(text: &str) {
     use std::io::Write;
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let path = crate::setup::data_dir().join("log.txt");
+    static ADMIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let dir = if *ADMIN.get_or_init(is_elevated) && !cfg!(test) {
+        crate::setup::data_dir()
+    } else {
+        crate::setup::user_dir()
+    };
+    let path = dir.join("log.txt");
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > 256 * 1024) {
         let _ = std::fs::rename(&path, path.with_extension("old.txt"));
     }
-    // папку создаёт установка: без неё (первый запуск из «Загрузок») журнала ещё нет
+    // папку создают установка и окно: до них (первый запуск из «Загрузок») журнала ещё нет
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .append(true)
         .create(true)

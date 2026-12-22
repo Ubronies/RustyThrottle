@@ -25,7 +25,7 @@ const WM_TRAY: u32 = WM_APP + 1;
 const WM_REFRESH: u32 = WM_APP + 2;
 /// Убрать значок и закончить поток.
 const WM_LEAVE: u32 = WM_APP + 3;
-// Просьбы от других копий программы, в том числе запущенных без прав администратора.
+// Просьбы от других копий программы, в том числе с другими правами.
 const WM_SHOW: u32 = WM_APP + 10;
 const WM_EXIT: u32 = WM_APP + 11;
 const WM_PING: u32 = WM_APP + 12;
@@ -86,8 +86,6 @@ type OnMsg = Box<dyn Fn(Msg)>;
 
 struct Local {
     on: OnMsg,
-    /// Windows выключается: успеть вернуть настройки прямо здесь.
-    on_shutdown: Box<dyn Fn()>,
     taskbar_created: u32,
     shown: bool,
     look: Option<Look>,
@@ -101,14 +99,13 @@ thread_local! {
 }
 
 /// Запустить поток. Возвращается, когда окно уже есть: дальше вторая копия нас найдёт.
-pub fn start(on: impl Fn(Msg) + Send + 'static, on_shutdown: impl Fn() + Send + 'static) {
+pub fn start(on: impl Fn(Msg) + Send + 'static) {
     beat();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         LOCAL.with(|l| {
             *l.borrow_mut() = Some(Local {
                 on: Box::new(on),
-                on_shutdown: Box::new(on_shutdown),
                 // SAFETY: строка с NUL
                 taskbar_created: unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) },
                 shown: false,
@@ -148,7 +145,8 @@ pub fn start(on: impl Fn(Msg) + Send + 'static, on_shutdown: impl Fn() + Send + 
                 let _ = tx.send(());
                 return;
             }
-            // Проводник и вторая копия работают с обычными правами: без разрешения Windows их не пропустит
+            // программу могли запустить от администратора, а Проводник и вторая копия — с обычными
+            // правами: без разрешения Windows их не пропустит
             let created = LOCAL.with(|l| l.borrow().as_ref().map_or(0, |l| l.taskbar_created));
             for m in [created, WM_TRAY, WM_SHOW, WM_PING] {
                 ChangeWindowMessageFilterEx(h, m, MSGFLT_ALLOW, null_mut());
@@ -319,17 +317,6 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_DESTROY => {
             // SAFETY: конец цикла сообщений этого потока
             unsafe { PostQuitMessage(0) };
-            0
-        }
-        WM_QUERYENDSESSION => 1,
-        WM_ENDSESSION => {
-            if wp != 0 {
-                LOCAL.with(|l| {
-                    if let Some(l) = &*l.borrow() {
-                        (l.on_shutdown)();
-                    }
-                });
-            }
             0
         }
         _ => {
