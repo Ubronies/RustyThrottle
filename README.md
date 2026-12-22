@@ -198,7 +198,7 @@ AMD открыла его не на всех процессорах. Когда 
 
 **Intel**: всё, где есть регистр PL1/PL2, примерно с 2011 года, и Atom с 2013-го. Чего процессор или BIOS не дают, того в окне нет, и программа пишет почему.
 
-Вживую на Ryzen 7 8745HS и Windows 10 проверена версия 0.4.0. 0.4.1 на нём обновилась и работает, а её исправления проверены тестами. Код для Intel сверен с документацией и покрыт тестами, но на живом Intel эту версию ещё не гоняли. [Проверить](docs/check-intel.md) можно за пять минут.
+Вживую на Ryzen 7 8745HS и Windows 10 проверена версия 0.5.0: установка, обновление, удаление, служба и окно без прав администратора. Код для Intel сверен с документацией и покрыт тестами, но на живом Intel эту версию ещё не гоняли. [Проверить](docs/check-intel.md) можно за пять минут.
 
 ## Вопросы
 
@@ -251,7 +251,7 @@ RustyThrottle does not collect personal data and has no telemetry. It connects o
 "C:\Program Files\RustyThrottle\RustyThrottle.exe" --selftest
 ```
 
-и приложите `Data\selftest.txt`. Настройки и журнал службы лежат там же, в `C:\Program Files\RustyThrottle\Data`, журнал окна в `%LocalAppData%\RustyThrottle`.
+и приложите `Data\selftest.txt`. Настройки и журнал службы лежат там же, в `C:\Program Files\RustyThrottle\Data` (папку откроет только администратор), журнал окна в `%LocalAppData%\RustyThrottle`.
 
 ## Сборка
 
