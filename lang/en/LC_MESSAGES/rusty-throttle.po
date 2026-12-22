@@ -1056,3 +1056,6 @@ msgstr "the session is unknown"
 
 msgid "служба не работает"
 msgstr "the service is not running"
+
+msgid "процессор не ответил за минуту"
+msgstr "the CPU did not answer within a minute"

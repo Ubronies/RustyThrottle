@@ -152,9 +152,15 @@ pub fn factory(now: Option<Factory>) -> Option<Factory> {
     let Some(boot) = crate::win::boot_id() else {
         return now;
     };
-    let saved = crate::win::retry(|| std::fs::read(snapshot_file()))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Snapshot>(&b).ok());
+    let saved = match crate::win::retry(|| std::fs::read(snapshot_file())) {
+        Ok(b) => serde_json::from_slice::<Snapshot>(&b).ok(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        // сейчас в регистрах может стоять наш профиль: принять его за заводские значения нельзя
+        Err(e) => {
+            crate::win::log(&format!("заводские значения не прочитались: {e}"));
+            return None;
+        }
+    };
     match saved {
         Some(s) if s.is_from(boot, crate::win::old_boot_id()) => s.factory,
         _ => {

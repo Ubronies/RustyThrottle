@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel};
 
-use crate::config::{self, AppRule, Config, Loaded, Preset};
+use crate::config::{AppRule, Config, Preset};
 use crate::engine::{self, Event, Sample, Watch};
 use crate::explain;
 use crate::history::{self, History, Point};
@@ -40,6 +40,8 @@ pub struct App {
     /// Ползунок двигают: применяем и сохраняем, когда он остановится.
     settle: Timer,
     visible: Cell<bool>,
+    /// Окно надо показать, но настроек ещё нет.
+    waiting: Cell<bool>,
     /// Какой профиль открыт на странице «Профиль».
     editing: Cell<usize>,
     /// О какой ошибке уже сказали у часов.
@@ -76,6 +78,8 @@ pub struct State {
     link: Link,
     /// Служба ещё не прислала настройки: не затираем их своими.
     strange: bool,
+    /// Программа только что переехала со старого места.
+    moved: bool,
     /// Служба не отвечает.
     pub lost: bool,
     /// Учётная запись администратора: ей можно менять напряжение.
@@ -126,6 +130,7 @@ impl State {
             cfg,
             link: Link::idle(),
             strange: false,
+            moved: false,
             lost: false,
             admin: true,
             temporary: false,
@@ -221,6 +226,12 @@ pub fn run(args: Args) {
 
 fn begin((window, classic): (MainWindow, ClassicWindow), args: Args) {
     if let (true, Some(old)) = (args.after_update, args.old_pid) {
+        // нас запустила версия 0.3–0.4, службы у неё не было. Она ждёт 30 секунд, а не выйдет —
+        // вернёт себя на место
+        if let Err(e) = setup::enable_service(Duration::from_secs(10)) {
+            win::log(&e);
+            std::process::exit(1);
+        }
         updater::tell_ready(old);
         start::part_with(&[old]);
     }
@@ -235,33 +246,13 @@ fn begin((window, classic): (MainWindow, ClassicWindow), args: Args) {
 
     let mut state = State::new(Config::default());
     state.info = engine::windows_only();
-    // настоящие настройки пришлёт служба, а пока показываем прочитанные сами
-    (state.strange, state.admin) = (true, false);
-    let first_run = match config::load(&config::path()) {
-        Loaded::Ok(c) => {
-            state.cfg = c;
-            false
-        }
-        _ => {
-            state.cfg.lang = lang::of_windows().into();
-            // простой интерфейс знает только русский
-            state.cfg.extended = state.cfg.lang != "ru";
-            true
-        }
-    };
-    if args.moved {
-        let text = match first_run {
-            false => "Программа переехала в Program Files, профили на месте, старые копии удалены.",
-            true if setup::kept_config().exists() => "Программа переехала в Program Files. Прежние профили не прочитались, поэтому созданы новые; старый файл лежит рядом с журналами.",
-            true => "Программа переехала в Program Files, старые копии удалены.",
-        };
-        state.notice = Some((text.into(), false));
-    }
+    // настройки пришлёт служба, а пока — как при первом запуске
+    (state.strange, state.admin, state.moved) = (true, false, args.moved);
+    state.cfg.lang = lang::of_windows().into();
+    // простой интерфейс знает только русский
+    state.cfg.extended = state.cfg.lang != "ru";
     lang::set(state.cfg.language());
     lang::select_ui();
-    if state.cfg.dust {
-        state.dust = Dust::load();
-    }
 
     if setup::is_dev() {
         service::run_here();
@@ -280,6 +271,7 @@ fn begin((window, classic): (MainWindow, ClassicWindow), args: Args) {
         state: RefCell::new(state),
         settle: Timer::default(),
         visible: Cell::new(false),
+        waiting: Cell::new(!args.minimized),
         editing: Cell::new(0),
         told: RefCell::default(),
         _timers: [beat, daily],
@@ -289,10 +281,10 @@ fn begin((window, classic): (MainWindow, ClassicWindow), args: Args) {
     shell::start(|m| post(move |a| a.on_shell(m)));
     app.set_hotkeys();
     app.refresh_tray();
-    if !args.minimized {
-        app.show();
-    }
-
+    // служба отвечает за миг; молчит — покажем окно и без неё
+    Timer::single_shot(Duration::from_secs(2), || {
+        with(App::show_at_last);
+    });
     app.check_update(false);
 }
 
@@ -368,7 +360,15 @@ impl App {
         }
     }
 
+    /// Показать окно, если его ещё ждут: какой нужен интерфейс, известно только из настроек.
+    fn show_at_last(&self) {
+        if self.waiting.get() {
+            self.show();
+        }
+    }
+
     pub fn show(&self) {
+        self.waiting.set(false);
         popup::close();
         if self.extended() {
             self.fit_screen();
@@ -921,6 +921,13 @@ impl App {
                     let mut s = self.state.borrow_mut();
                     (s.lost, s.strange) = (false, false);
                     (s.admin, s.autostart) = (admin, autostart);
+                    if std::mem::take(&mut s.moved) {
+                        let text = match cfg {
+                            Some(_) => "Программа переехала в Program Files, профили на месте, старые копии удалены.",
+                            None => "Программа переехала в Program Files, старые копии удалены.",
+                        };
+                        s.notice = Some((text.into(), false));
+                    }
                     if let Some(n) = notice {
                         s.notice = Some((n, true));
                     }
@@ -936,6 +943,7 @@ impl App {
                 }
                 self.apply();
                 self.watch();
+                self.show_at_last();
             }
             Tell::Engine(e) => self.on_event(e),
             Tell::Config(c) => self.adopt(c),
@@ -2152,6 +2160,7 @@ pub mod tests {
             state: RefCell::new(state),
             settle: Timer::default(),
             visible: Cell::new(true),
+            waiting: Cell::new(false),
             editing: Cell::new(0),
             told: RefCell::default(),
             _timers: Default::default(),
@@ -2353,7 +2362,12 @@ pub mod tests {
             fill(&g, &s);
             shot(name);
         }
-        s.no_curve = true;
+        s.admin = false;
+        g.set_part(1);
+        g.set_page(Page::Program);
+        fill(&g, &s);
+        shot("tools-user");
+        (s.admin, s.no_curve) = (true, true);
         g.set_page(Page::Voltage);
         fill(&g, &s);
         shot("curve-refused");

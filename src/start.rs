@@ -98,6 +98,9 @@ pub fn run() {
         };
         SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
     }
+    if win::is_elevated() {
+        win::ignore_foreign_links();
+    }
     std::panic::set_hook(Box::new(|p| log(&format!("паника: {p}"))));
     let mut args = Args::parse(std::env::args().skip(1));
     if args.dev {
@@ -107,7 +110,6 @@ pub fn run() {
         return;
     }
     if args.service {
-        win::ignore_foreign_links();
         return service::run();
     }
     crate::lang::set(&crate::config::language());
@@ -134,28 +136,20 @@ pub fn run() {
         return;
     }
     // `--dev` держит службу внутри себя, а ей без прав администратора драйвер не ответит
-    if chore || args.dev {
-        if !win::is_elevated() {
-            elevate(&args, false);
-            return;
-        }
-        win::ignore_foreign_links();
+    if (chore || args.dev) && !win::is_elevated() {
+        elevate(&args, false);
+        return;
     }
     if chore {
         std::process::exit(do_chore(&args));
     }
-    if let (true, true, Some(old)) = (installed, args.after_update, args.old_pid) {
+    if let (true, Some(old)) = (args.after_update, args.old_pid) {
         if service::pid() == Some(old) {
-            win::ignore_foreign_links();
             return service::take_over(old);
         }
-        // нас запустила версия 0.3–0.4, службы у неё не было. Не заведём — она вернёт себя на место
-        if let Err(e) = setup::enable_service() {
-            log(&e);
-            std::process::exit(1);
-        }
     }
-    if !args.dev && (!installed || !service::exists()) {
+    // после версии 0.3–0.4 службу заведёт само окно, когда убедится, что открывается
+    if !args.dev && !args.after_update && (!installed || !service::exists()) {
         if installed && args.minimized {
             // автозапуск не должен встречать человека вопросом о пароле
             return log("службы нет, окно не открываю");
@@ -185,7 +179,6 @@ fn set_up(args: &Args) {
         ..Args::default()
     };
     let code = if win::is_elevated() {
-        win::ignore_foreign_links();
         Some(do_chore(&install))
     } else {
         elevate(&install, true)
@@ -334,17 +327,14 @@ fn elevate(args: &Args, wait: bool) -> Option<i32> {
 /// Версии до 0.5.0 управляют процессором сами и держат этот мьютекс, пока работают. Владеет им
 /// поток, поэтому держать его тому, кто пишет в процессор.
 pub fn own_cpu() -> Owned {
-    use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
-    // SAFETY: мьютекс закрывает Owned; брошенный прежним владельцем тоже достаётся нам
-    unsafe {
-        let name = wide(r"Global\RustyThrottleApp");
-        let m = Owned(CreateMutexW(std::ptr::null(), 0, name.as_ptr()));
-        // имя мог занять кто угодно, поэтому ждём не вечно
-        if WaitForSingleObject(m.0, 30_000) == WAIT_TIMEOUT {
-            log("прежняя версия не освободила процессор, продолжаю без этого");
-        }
-        m
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+    let m = Owned(win::admin_mutex(r"Global\RustyThrottleApp"));
+    // SAFETY: хэндл открыт; брошенный прежним владельцем тоже достаётся нам.
+    // Имя мог занять кто угодно, поэтому ждём не вечно
+    if unsafe { WaitForSingleObject(m.0, 30_000) } == WAIT_TIMEOUT {
+        log("прежняя версия не освободила процессор, продолжаю без этого");
     }
+    m
 }
 
 /// В каждом сеансе Windows одно окно. None — оно уже есть.

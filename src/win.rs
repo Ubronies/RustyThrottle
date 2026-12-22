@@ -26,6 +26,41 @@ impl Drop for Owned {
     }
 }
 
+/// Создать что-то с заданными правами доступа (`acl` — строка SDDL).
+pub fn with_rights<T>(
+    acl: &str,
+    make: impl FnOnce(*const windows_sys::Win32::Security::SECURITY_ATTRIBUTES) -> T,
+) -> Result<T, String> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    let mut sd = null_mut();
+    // SAFETY: описание прав живёт, пока работает make, потом его освобождает LocalFree
+    unsafe {
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(wide(acl).as_ptr(), 1, &mut sd, null_mut())
+            == 0
+        {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        let made = make(&SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd,
+            bInheritHandle: 0,
+        });
+        LocalFree(sd);
+        Ok(made)
+    }
+}
+
+/// Мьютекс, общий с программами администратора: созданный службой без этого они бы не открыли.
+pub fn admin_mutex(name: &str) -> HANDLE {
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    let name = wide(name);
+    // SAFETY: имя с NUL, права живут до конца вызова
+    let make = |sa| unsafe { CreateMutexW(sa, 0, name.as_ptr()) };
+    with_rights("D:(A;;GA;;;SY)(A;;GA;;;BA)", make).unwrap_or(null_mut())
+}
+
 pub fn message(text: &str, flags: u32) -> i32 {
     let (t, c) = (wide(&crate::lang::t(text)), wide("RustyThrottle"));
     // SAFETY: строки с NUL, окна-владельца нет

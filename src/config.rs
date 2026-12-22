@@ -159,7 +159,7 @@ pub fn load(path: &Path) -> Loaded {
     }
 }
 
-/// Язык из настроек, не дожидаясь остального; настроек ещё нет — как в Windows.
+/// Язык для вопросов до окна. Обычному пользователю файл не прочитать, ему — как в Windows.
 pub fn language() -> String {
     let Ok(bytes) = std::fs::read(path()) else {
         return crate::lang::of_windows().into();
@@ -194,12 +194,38 @@ impl Preset {
         self.voltage_mv.is_some() || self.curve.is_some()
     }
 
+    pub fn tidy(&mut self) {
+        shorten(&mut self.name, 64);
+    }
+
     pub fn factory_voltage(&mut self) {
         (self.voltage_mv, self.curve) = (None, None);
     }
 }
 
+fn shorten(s: &mut String, chars: usize) {
+    if let Some((at, _)) = s.char_indices().nth(chars) {
+        s.truncate(at);
+    }
+}
+
 impl Config {
+    /// Подрезать лишнее: настройки мог прислать кто угодно, а на слишком длинных споткнулись бы
+    /// окна всех пользователей, и не до перезагрузки, а насовсем.
+    pub fn tidy(&mut self) {
+        self.presets.truncate(3);
+        let all = self.presets.iter_mut().chain(&mut self.manual);
+        all.for_each(Preset::tidy);
+        self.rules.apps.truncate(64);
+        for a in &mut self.rules.apps {
+            shorten(&mut a.exe, 255);
+            shorten(&mut a.title, 100);
+        }
+        shorten(&mut self.cpu, 100);
+        shorten(&mut self.told_version, 20);
+        shorten(&mut self.lang, 8);
+    }
+
     /// Простой интерфейс знает только русский, выбор языка есть в расширенном.
     pub fn language(&self) -> &str {
         if self.extended {

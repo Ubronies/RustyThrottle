@@ -59,8 +59,10 @@ fn keep_talking(rx: &Receiver<Letter>, on: &Arc<impl Fn(News) + Send + Sync + 's
             }
             // служба старее нас — её вот-вот сменит новая
             if version == env!("CARGO_PKG_VERSION") {
-                talk(&pipe, lines, rx, on);
-                quiet_since = Some(Instant::now());
+                // сразу оборвалось — считаем, что служба так и не ответила
+                if talk(&pipe, lines, rx, on) {
+                    quiet_since = Some(Instant::now());
+                }
             }
         }
         if quiet_since.is_some_and(|t| t.elapsed() > Duration::from_secs(6)) {
@@ -75,22 +77,26 @@ fn keep_talking(rx: &Receiver<Letter>, on: &Arc<impl Fn(News) + Send + Sync + 's
     }
 }
 
+/// Говорить, пока связь не кончится. true — служба что-то сказала.
 fn talk(
     pipe: &Pipe,
     mut lines: Lines,
     rx: &Receiver<Letter>,
     on: &Arc<impl Fn(News) + Send + Sync + 'static>,
-) {
+) -> bool {
     // устарело: после приветствия окно скажет всё заново
     while rx.try_recv().is_ok() {}
     let over = Arc::new(AtomicBool::new(false));
     let reader = {
         let (on, over) = (on.clone(), over.clone());
         std::thread::spawn(move || {
+            let mut heard = false;
             while let Ok(t) = lines.next() {
+                heard = true;
                 on(News::Tell(t));
             }
             over.store(true, Ordering::Release);
+            heard
         })
     };
     while !over.load(Ordering::Acquire) {
@@ -108,5 +114,5 @@ fn talk(
         }
     }
     pipe.hang_up();
-    let _ = reader.join();
+    reader.join().unwrap_or(false)
 }

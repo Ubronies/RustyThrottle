@@ -573,7 +573,8 @@ component ToolRow inherits Press {
                     Ask { text: root.help; }
                 }
             }
-            Hint { text: root.hint; }
+            // закрыто: почему
+            Hint { text: root.hint; color: root.enabled ? Theme.muted : Theme.warn; }
         }
         VerticalLayout {
             alignment: center;

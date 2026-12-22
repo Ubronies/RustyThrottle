@@ -148,11 +148,16 @@ pub fn finish(pid: u32) {
         return;
     }
     log(&format!("завершаю зависшую копию {pid}"));
-    if let Some(h) = open_process(pid, PROCESS_TERMINATE | PROCESS_SYNCHRONIZE) {
+    match open_process(pid, PROCESS_TERMINATE | PROCESS_SYNCHRONIZE) {
         // SAFETY: хэндл с нужными правами
-        unsafe {
+        Some(h) => unsafe {
             TerminateProcess(h.0, 1);
             WaitForSingleObject(h.0, 5000);
+        },
+        // службу Windows отдаёт только тому, кто умеет брать права отладчика, а taskkill умеет
+        None => {
+            let _ = system_tool("taskkill.exe").args(["/f", "/pid", &pid.to_string()]).output();
+            wait_exit(pid, Duration::from_secs(5));
         }
     }
 }
@@ -256,12 +261,13 @@ pub fn install(parent: Option<u32>) -> Result<bool, String> {
     if let Err(e) = crate::driver::ensure_installed() {
         log(&e);
     }
-    enable_service()?;
+    enable_service(Duration::from_secs(20))?;
     Ok(had_autostart.is_some())
 }
 
 /// Завести службу и передать ей то, что в версиях 0.3–0.4 делали задачи планировщика.
-pub fn enable_service() -> Result<(), String> {
+/// Не ответит за `wait` — всё останется как было.
+pub fn enable_service(wait: Duration) -> Result<(), String> {
     let on = |t| tasks::enabled(t) == Some(true);
     let (logon, boot) = (on(tasks::LOGON), on(tasks::BOOT));
     service::stop();
@@ -272,8 +278,12 @@ pub fn enable_service() -> Result<(), String> {
             crate::config::save(&path, &c)?;
         }
     }
-    service::install()?;
-    service::start()?;
+    close_data();
+    if let Err(e) = service::install().and_then(|_| service::start(wait)) {
+        // прежняя версия вернётся на место, и Windows запускала бы как службу уже её
+        service::remove();
+        return Err(e);
+    }
     // только теперь: сорвись запуск, прежняя версия осталась бы без автозапуска
     if logon {
         autostart::set(true)?;
@@ -282,6 +292,18 @@ pub fn enable_service() -> Result<(), String> {
         tasks::delete(t);
     }
     Ok(())
+}
+
+/// Настройки службы — только ей и администратору. Кто может файл читать, может и держать его
+/// открытым, а служба тогда не запишет настройки и не прочитает заводские значения.
+fn close_data() {
+    let out = system_tool("icacls.exe")
+        .arg(data_dir())
+        .args(["/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"])
+        .output();
+    if !out.is_ok_and(|o| o.status.success()) {
+        log("права на папку настроек не поменялись");
+    }
 }
 
 /// Новый exe на место: занятый файл Windows перезаписать не даст, а переименовать — даст.

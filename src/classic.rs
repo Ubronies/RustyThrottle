@@ -646,5 +646,8 @@ mod tests {
         SHOWN.set(None);
         fill(&w, &s);
         shot("intel", 600, 1250);
+        (s.info.voltage, s.admin) = (true, false);
+        fill(&w, &s);
+        shot("intel-user", 600, 1250);
     }
 }

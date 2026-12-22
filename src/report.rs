@@ -1,6 +1,8 @@
 //! Отчёт об ошибке одной кнопкой: сведения о процессоре и хвост журнала без личных данных.
 //! Никуда не отправляется: кладём в буфер обмена, а человек сам решает, кому его отдать.
 
+use std::time::{Duration, Instant};
+
 use crate::{setup, win};
 
 /// Столько последних строк журнала.
@@ -9,13 +11,21 @@ const LINES: usize = 80;
 /// Часть службы. Долго: процессор опрашивает отдельная копия программы.
 pub fn make() -> Result<String, String> {
     let data = setup::data_dir();
-    let made = win::retry(|| {
+    let mut asking = win::retry(|| {
         std::process::Command::new(std::env::current_exe()?)
             .arg("--selftest")
             .args(setup::is_dev().then_some("--dev"))
-            .status()
-    });
-    made.map_err(|e| e.to_string())?;
+            .spawn()
+    })
+    .map_err(|e| e.to_string())?;
+    let until = Instant::now() + Duration::from_secs(60);
+    while asking.try_wait().map_err(|e| e.to_string())?.is_none() {
+        if Instant::now() > until {
+            let _ = asking.kill();
+            return Err("процессор не ответил за минуту".into());
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
     let read = |name: &str| std::fs::read(data.join(name)).map_err(|e| format!("{name}: {e}"));
     let cpu = String::from_utf8_lossy(&read("selftest.txt")?).into_owned();
     Ok(format!(

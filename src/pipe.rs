@@ -12,7 +12,6 @@ use std::sync::Arc;
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
 use windows_sys::Win32::Security::*;
 use windows_sys::Win32::Storage::FileSystem::*;
 use windows_sys::Win32::System::Pipes::*;
@@ -21,10 +20,10 @@ use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED
 
 use crate::config::{Config, Preset};
 use crate::engine::{Event, Watch};
-use crate::win::{wide, Owned};
+use crate::win::{wide, with_rights, Owned};
 
 /// Самое длинное сообщение. Настройки занимают около 2 КБ, отчёт об ошибке — до 40.
-const LIMIT: u64 = 256 * 1024;
+pub const LIMIT: u64 = 256 * 1024;
 
 /// Читать, писать и ждать. Без права создавать экземпляры канала: иначе программа пользователя
 /// могла бы отвечать другим окнам вместо службы.
@@ -87,43 +86,32 @@ pub struct Pipe(Arc<Owned>);
 pub fn listen(name: &str, first: bool) -> Result<Pipe, String> {
     // система и владелец — всё; вошедшие за этим компьютером — читать и писать; сеть и программы
     // в песочнице (низкий уровень) не пройдут
-    let acl = wide(&format!(
-        "D:P(D;;GA;;;NU)(A;;GA;;;SY)(A;;GA;;;OW)(A;;{CLIENT_RIGHTS:#x};;;IU)S:(ML;;NW;;;ME)"
-    ));
+    let acl = format!(
+        "D:P(D;;GA;;;NU)(A;;GA;;;SY)(A;;GA;;;OW)(A;;{CLIENT_RIGHTS:#x};;;IU)S:(ML;;NWNR;;;ME)"
+    );
     let mut open = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
     if first {
         open |= FILE_FLAG_FIRST_PIPE_INSTANCE;
     }
-    // SAFETY: описание прав живёт до создания канала, потом его освобождает LocalFree
-    unsafe {
-        let mut sd = null_mut();
-        if ConvertStringSecurityDescriptorToSecurityDescriptorW(acl.as_ptr(), 1, &mut sd, null_mut())
-            == 0
-        {
-            return Err(io::Error::last_os_error().to_string());
-        }
-        let sa = SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: sd,
-            bInheritHandle: 0,
-        };
+    let name = wide(name);
+    // SAFETY: имя с NUL, права живут до конца вызова
+    let make = |sa| unsafe {
         let h = CreateNamedPipeW(
-            wide(name).as_ptr(),
+            name.as_ptr(),
             open,
             PIPE_REJECT_REMOTE_CLIENTS,
             PIPE_UNLIMITED_INSTANCES,
             64 * 1024,
             64 * 1024,
             0,
-            &sa,
+            sa,
         );
-        let e = io::Error::last_os_error();
-        LocalFree(sd);
         if h == INVALID_HANDLE_VALUE {
-            return Err(e.to_string());
+            return Err(io::Error::last_os_error().to_string());
         }
         Ok(Pipe(Arc::new(Owned(h))))
-    }
+    };
+    with_rights(&acl, make)?
 }
 
 /// Подключиться к каналу, который держит процесс `server`: имя могла занять и чужая программа.

@@ -4,7 +4,7 @@
 
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
+use windows_sys::Win32::System::Threading::{ReleaseMutex, WaitForSingleObject};
 
 use crate::driver::{self, Driver};
 use crate::hw::{Factory, Hardware, Info, Limits, Reading, Reason};
@@ -588,9 +588,8 @@ fn pci<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     // запоминаем только удачу: в следующий раз блокировка может и открыться
     static HANDLE: AtomicUsize = AtomicUsize::new(0);
     if HANDLE.load(Ordering::Relaxed) == 0 {
-        let name = crate::win::wide(r"Global\Access_PCI");
-        // SAFETY: имя с NUL; хэндл живёт до конца процесса, зовёт только рабочий поток
-        let h = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        // хэндл живёт до конца процесса, зовёт только рабочий поток
+        let h = crate::win::admin_mutex(r"Global\Access_PCI");
         HANDLE.store(h as usize, Ordering::Relaxed);
     }
     let h = HANDLE.load(Ordering::Relaxed) as *mut core::ffi::c_void;

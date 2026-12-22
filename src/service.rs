@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicPtr, Ordering};
-use std::sync::mpsc::{channel, sync_channel, Sender, SyncSender};
+use std::sync::mpsc::{channel, sync_channel, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -162,9 +162,9 @@ fn launch() -> Result<(), String> {
 }
 
 /// Запустить службу и убедиться, что отвечает именно эта версия.
-pub fn start() -> Result<(), String> {
+pub fn start(wait: Duration) -> Result<(), String> {
     launch()?;
-    let until = Instant::now() + Duration::from_secs(20);
+    let until = Instant::now() + wait;
     while Instant::now() < until {
         if greet().is_ok_and(|(_, _, v)| v == VERSION) {
             return Ok(());
@@ -176,31 +176,39 @@ pub fn start() -> Result<(), String> {
 
 /// Остановить: служба вернёт заводские лимиты. Зависшую — завершить.
 pub fn stop() {
-    let Some(pid) = pid() else { return };
-    with_service(NAME, SERVICE_STOP, |s| {
-        // SAFETY: хэндл с правом остановки, выходная структура
-        unsafe {
-            let mut st = std::mem::zeroed();
-            ControlService(s, SERVICE_CONTROL_STOP, &mut st)
+    // завершённую силой Windows через секунду поднимет снова, поэтому второй раз
+    for _ in 0..2 {
+        let Some(pid) = pid() else { return };
+        with_service(NAME, SERVICE_STOP, |s| {
+            // SAFETY: хэндл с правом остановки, выходная структура
+            unsafe {
+                let mut st = std::mem::zeroed();
+                ControlService(s, SERVICE_CONTROL_STOP, &mut st)
+            }
+        });
+        if setup::wait_exit(pid, Duration::from_secs(8)) {
+            return;
         }
-    });
-    if !setup::wait_exit(pid, Duration::from_secs(12)) {
         setup::finish(pid);
+        std::thread::sleep(Duration::from_secs(2));
     }
 }
 
 pub fn remove() {
-    stop();
     const DELETE: u32 = 0x1_0000;
+    // сначала пометить: помеченную Windows после остановки уже не поднимет
     // SAFETY: хэндл с правом удаления
     with_service(NAME, DELETE, |s| unsafe { DeleteService(s) });
+    stop();
 }
 
 /// Новую версию запустила служба прежней и ждёт знака. Сменить её, а не выйдет — вернуть на место.
 pub fn take_over(old: u32) {
     updater::tell_ready(old);
     start::part_with(&[old]);
-    let Err(e) = start() else { return };
+    let Err(e) = start(Duration::from_secs(20)) else {
+        return;
+    };
     log(&format!("служба {VERSION} не заработала, возвращаю прежнюю: {e}"));
     stop();
     if let Err(e) = setup::roll_back(old).and_then(|_| launch()) {
@@ -302,7 +310,9 @@ pub fn run() {
 
 // --- Связь ---
 
-const PIPE: &str = r"\\.\pipe\RustyThrottle";
+/// Каналы с таким началом имени Windows даёт создать только администраторам и системе: обычная
+/// программа не займёт имя, пока служба перезапускается.
+const PIPE: &str = r"\\.\pipe\ProtectedPrefix\Administrators\RustyThrottle";
 const DEV_PIPE: &str = r"\\.\pipe\RustyThrottleDev";
 
 /// Для `--dev`: то же самое внутри программы, без установки.
@@ -318,9 +328,18 @@ pub fn greet() -> Result<(Pipe, pipe::Lines, String), String> {
         (PIPE, pid())
     };
     let p = pipe::dial(name, server.ok_or("служба не работает")?)?;
+    // служба, которая приняла вызов и молчит, не должна подвесить ни окно, ни установку
+    let (answered, wait) = channel::<()>();
+    let late = p.clone();
+    std::thread::spawn(move || {
+        if wait.recv_timeout(Duration::from_secs(5)) == Err(RecvTimeoutError::Timeout) {
+            late.hang_up();
+        }
+    });
     p.send(&VERSION).map_err(|e| e.to_string())?;
     let mut lines = p.lines();
     let version = lines.next().map_err(|e| e.to_string())?;
+    drop(answered);
     Ok((p, lines, version))
 }
 
@@ -382,8 +401,14 @@ impl Hub {
             reporting: false,
         };
         match config::load(&s.path) {
+            Loaded::Fresh if setup::kept_config().exists() => {
+                s.notice = Some("Программа переехала в Program Files. Прежние профили не прочитались, поэтому созданы новые; старый файл лежит рядом с журналами.".into())
+            }
             Loaded::Fresh => {}
-            Loaded::Ok(c) => s.cfg = Some(c),
+            Loaded::Ok(mut c) => {
+                c.tidy();
+                s.cfg = Some(c);
+            }
             Loaded::Broken => {
                 s.notice = Some(
                     "Файл настроек был испорчен. Профили созданы заново, прежний файл лежит рядом."
@@ -420,7 +445,9 @@ impl Hub {
     fn finish(&self, why: End) {
         let engine = self.lock().engine.clone();
         let restore = why != End::Update;
-        if engine.is_some_and(|e| !e.stop(restore, Duration::from_secs(5))) {
+        // при выключении Windows даёт на всё пять секунд
+        let wait = Duration::from_secs(if why == End::Shutdown { 3 } else { 5 });
+        if engine.is_some_and(|e| !e.stop(restore, wait)) {
             log("драйвер не отпустил рабочий поток");
             if restore {
                 let _ = engine::restore_power_plan();
@@ -462,14 +489,15 @@ impl Hub {
                 s.sessions.push(session);
             }
             let hub = self.clone();
-            std::thread::spawn(move || {
+            let talk = move || {
                 hub.talk(&guest);
                 guest.hang_up();
-                let mut s = hub.lock();
-                if let Some(i) = s.sessions.iter().position(|x| *x == session) {
-                    s.sessions.swap_remove(i);
-                }
-            });
+                hub.lock().free(session);
+            };
+            // памяти не хватило — без этого окна, но не без службы
+            if std::thread::Builder::new().spawn(talk).is_err() {
+                self.lock().free(session);
+            }
         }
     }
 
@@ -479,7 +507,9 @@ impl Hub {
         let (Ok(_), Ok(who)) = (lines.next::<String>(), pipe.caller()) else {
             return;
         };
-        let id = self.lock().enter(pipe, who);
+        let Some(id) = self.lock().enter(pipe, who) else {
+            return;
+        };
         while let Ok(ask) = lines.next::<Ask>() {
             match ask {
                 Ask::Update => self.update(),
@@ -550,18 +580,26 @@ impl Hub {
 impl State {
     // --- Окна ---
 
-    fn enter(&mut self, pipe: &Pipe, who: Caller) -> u64 {
+    /// Подключение кончилось: место в сеансе свободно.
+    fn free(&mut self, session: u32) {
+        if let Some(i) = self.sessions.iter().position(|x| *x == session) {
+            self.sessions.swap_remove(i);
+        }
+    }
+
+    fn enter(&mut self, pipe: &Pipe, who: Caller) -> Option<u64> {
         // окно, которое не читает, отключим: 64 сообщения — это полторы минуты молчания
         let (out, queue) = sync_channel::<Arc<[u8]>>(64);
         let to = pipe.clone();
-        std::thread::spawn(move || {
+        let write = move || {
             use std::io::Write;
             for bytes in queue {
                 if (&to).write_all(&bytes).is_err() {
                     break;
                 }
             }
-        });
+        };
+        std::thread::Builder::new().spawn(write).ok()?;
         let id = self.next_id;
         self.next_id += 1;
         let _ = out.try_send(pipe::line(&VERSION).into());
@@ -586,7 +624,7 @@ impl State {
         for e in past.into_iter().flatten() {
             self.tell(id, &Tell::Engine(e));
         }
-        id
+        Some(id)
     }
 
     fn gone(&mut self, id: u64) {
@@ -706,6 +744,7 @@ impl State {
             all.any(|k| what(k) == what(&p))
         };
         let (voltage, curve) = (known(|p| p.voltage_mv), known(|p| p.curve));
+        p.tidy();
         if !admin {
             p.voltage_mv = p.voltage_mv.filter(|_| voltage);
             p.curve = p.curve.filter(|_| curve);
@@ -719,6 +758,7 @@ impl State {
             return self.tell(id, &Tell::Failed(why.into()));
         }
         let mut c = asked.clone();
+        c.tidy();
         for p in c.presets.iter_mut().chain(&mut c.manual) {
             *p = self.permitted(std::mem::take(p), admin);
         }
@@ -914,6 +954,29 @@ mod tests {
         assert_eq!(b.stored().presets[0].voltage_mv, Some(-120));
         b.ask(user, Ask::TryCurve);
         assert!(!b.orders.try_iter().any(|c| matches!(c, Cmd::TryCurve)));
+    }
+
+    /// Без этого одна программа обычного пользователя оставила бы без окна всех, и навсегда.
+    #[test]
+    fn oversized_settings_do_not_lock_everyone_out() {
+        let b = Bench::new("huge", Some(config()));
+        let (user, _) = b.window(false);
+        let long = "\u{1}".repeat(40_000);
+        let mut c = config();
+        c.presets.resize(2000, Preset::default());
+        (c.presets[0].name, c.cpu, c.lang) = (long.clone(), long.clone(), long.clone());
+        let app = crate::config::AppRule {
+            exe: long.clone(),
+            title: long.clone(),
+            ..Default::default()
+        };
+        c.rules.apps = vec![app; 500];
+        b.ask(user, Ask::Save(c));
+        let sent = pipe::line(&Tell::Config(b.stored()));
+        assert!((sent.len() as u64) < pipe::LIMIT, "{}", sent.len());
+        assert_eq!(b.stored().presets.len(), 3);
+        b.ask(user, Ask::Apply(Some(preset(&long, 30, None))));
+        assert!(b.applied().unwrap().unwrap().name.len() < 100);
     }
 
     #[test]
