@@ -22,6 +22,8 @@ use crate::win::{self, log, retry, same_path, system_tool, Owned};
 const EXE: &str = "RustyThrottle.exe";
 const NAME: &str = "RustyThrottle";
 const MENU: &str = "Rusty Inc";
+/// Ярлыки в `MENU`: программа и её удаление.
+const SHORTCUTS: [&str; 2] = ["RustyThrottle.lnk", "Удалить RustyThrottle.lnk"];
 pub const UNINSTALL_KEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Uninstall\RustyThrottle";
 /// Служба версии 0.2.15.
@@ -363,15 +365,17 @@ pub fn sweep() {
     }
 }
 
-/// Ярлык в «Пуске» и запись в «Приложениях». Повторный вызов ничего не портит.
+/// Ярлыки в «Пуске» и запись в «Приложениях». Повторный вызов ничего не портит.
 pub fn register() -> Result<(), String> {
     let menu = win::common_programs().join(MENU);
     std::fs::create_dir_all(&menu).map_err(|e| format!("{}: {e}", menu.display()))?;
     win::shortcut(
-        &menu.join("RustyThrottle.lnk"),
+        &menu.join(SHORTCUTS[0]),
         &exe(),
+        "",
         "Лимиты мощности, температуры и частоты процессора",
     )?;
+    win::shortcut(&menu.join(SHORTCUTS[1]), &exe(), "--uninstall", "Удалить RustyThrottle")?;
     let size = std::fs::metadata(exe()).map_or(0, |m| m.len() / 1024) as u32;
     let text = |name, v: String| win::reg_set_string(UNINSTALL_KEY, name, &v);
     text("DisplayName", NAME.into())?;
@@ -571,16 +575,11 @@ pub fn remove_old() {
             let _ = std::fs::remove_dir(old);
         }
     }
-    let _ = std::fs::remove_file(
-        win::common_programs()
-            .join(MENU)
-            .join("Удалить RustyThrottle.lnk"),
-    );
 }
 
 /// Оба наших ярлыка; папку «Rusty Inc» — только если в ней больше ничего нет.
 fn remove_shortcut(menu: &Path) {
-    for name in ["RustyThrottle.lnk", "Удалить RustyThrottle.lnk"] {
+    for name in SHORTCUTS {
         let _ = std::fs::remove_file(menu.join(name));
     }
     let _ = std::fs::remove_dir(menu);
@@ -727,6 +726,19 @@ mod tests {
         assert!(is_ours(
             &win::program_data().join(r"RustyThrottle\RustyThrottle.exe")
         ));
+    }
+
+    #[test]
+    fn both_shortcuts_go_with_the_program() {
+        let menu = std::env::temp_dir().join(format!("rt-menu-{}", std::process::id()));
+        std::fs::create_dir_all(&menu).unwrap();
+        for name in SHORTCUTS.into_iter().chain(["Чужая.lnk"]) {
+            std::fs::write(menu.join(name), "").unwrap();
+        }
+        remove_shortcut(&menu);
+        let left: Vec<_> = std::fs::read_dir(&menu).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(left, ["Чужая.lnk"]);
+        std::fs::remove_dir_all(menu).unwrap();
     }
 
     #[test]

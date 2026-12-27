@@ -258,7 +258,7 @@ pub fn session_is_active() -> bool {
 }
 
 /// Ярлык через оболочку: скрытый PowerShell раздражает Защитник.
-pub fn shortcut(lnk: &Path, exe: &Path, about: &str) -> Result<(), String> {
+pub fn shortcut(lnk: &Path, exe: &Path, args: &str, about: &str) -> Result<(), String> {
     use windows::core::{Interface, HSTRING};
     use windows::Win32::System::Com::*;
     use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
@@ -269,6 +269,7 @@ pub fn shortcut(lnk: &Path, exe: &Path, about: &str) -> Result<(), String> {
         unsafe {
             let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
             link.SetPath(&path)?;
+            link.SetArguments(&HSTRING::from(args))?;
             link.SetWorkingDirectory(&dir)?;
             link.SetIconLocation(&path, 0)?;
             link.SetDescription(&HSTRING::from(about))?;
@@ -500,8 +501,9 @@ mod tests {
     #[test]
     fn shortcut_is_saved() {
         let lnk = std::env::temp_dir().join(format!("rt-{}.lnk", std::process::id()));
-        shortcut(&lnk, &std::env::current_exe().unwrap(), "проверка").unwrap();
-        assert!(std::fs::metadata(&lnk).unwrap().len() > 100);
+        shortcut(&lnk, &std::env::current_exe().unwrap(), "--uninstall", "проверка").unwrap();
+        let arg: Vec<u8> = "--uninstall".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert!(std::fs::read(&lnk).unwrap().windows(arg.len()).any(|w| w == arg));
         std::fs::remove_file(lnk).unwrap();
     }
 

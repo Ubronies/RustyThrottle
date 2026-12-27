@@ -799,6 +799,9 @@ msgstr "Quiet"
 msgid "Турбо"
 msgstr "Turbo"
 
+msgid "Удалить RustyThrottle"
+msgstr "Uninstall RustyThrottle"
+
 msgid "Удалить RustyThrottle вместе с профилями и настройками?\n\nПроцессор вернётся к заводским лимитам."
 msgstr "Remove RustyThrottle together with its profiles and settings?\n\nThe CPU will return to factory limits."
 
