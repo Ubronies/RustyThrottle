@@ -4,6 +4,12 @@
 /// Репозиторий программы на GitHub (исходники и релизы — один открытый репозиторий).
 pub const REPO: &str = "Ubronies/RustyThrottle";
 pub const PAGE: &str = "https://github.com/Ubronies/RustyThrottle";
+/// Открытая половина общего ключа «Rusty Inc», которым подписаны выпуски.
+const RELEASE_KEY: [u8; 32] = [
+    0xed, 0x48, 0xd4, 0xaf, 0x78, 0x04, 0x9c, 0x3a, 0x37, 0xc2, 0x68, 0x2f,
+    0x52, 0x5f, 0xd8, 0x6d, 0x18, 0x51, 0x42, 0x30, 0xe7, 0xfb, 0x8e, 0x6d,
+    0xfa, 0x13, 0x64, 0x25, 0x91, 0x32, 0x31, 0xb2,
+];
 const NOT_FOUND: &str = "GitHub ответил 404";
 
 #[derive(Debug, Clone, PartialEq)]
@@ -13,6 +19,8 @@ pub struct Release {
     /// ссылка на exe среди файлов релиза (только нашего репозитория)
     pub exe_url: Option<String>,
     pub digest: Option<String>,
+    /// ссылка на подпись рядом с exe
+    pub sig_url: Option<String>,
 }
 
 /// «v1.2.3» / «1.2» → (1, 2, 3); хвост вроде «-beta» отбрасывается.
@@ -46,11 +54,10 @@ pub fn parse_release(json: &str) -> Option<Release> {
     }
     let expected =
         format!("https://github.com/{REPO}/releases/download/{tag}/RustyThrottle.User.exe");
-    let asset = v
-        .get("assets")?
-        .as_array()?
-        .iter()
-        .find(|a| a["browser_download_url"] == expected);
+    let sig_url = format!("{expected}.sig");
+    let assets = v.get("assets")?.as_array()?;
+    let find = |url: &str| assets.iter().find(|a| a["browser_download_url"] == url);
+    let asset = find(&expected);
     let digest = asset
         .and_then(|a| a["digest"].as_str())
         .and_then(|d| d.strip_prefix("sha256:"))
@@ -58,8 +65,9 @@ pub fn parse_release(json: &str) -> Option<Release> {
         .map(str::to_ascii_lowercase);
     Some(Release {
         version: tag[1..].to_string(),
-        exe_url: asset.map(|_| expected),
         digest,
+        sig_url: find(&sig_url).map(|_| sig_url.clone()),
+        exe_url: asset.map(|_| expected.clone()),
     })
 }
 
@@ -69,6 +77,21 @@ pub fn verify(bytes: &[u8], digest: &str) -> Result<(), String> {
         return Err("SHA-256 не совпадает с опубликованным на GitHub".into());
     }
     Ok(())
+}
+
+/// Файл подписан ключом выпусков — именно как RustyThrottle этой версии: старую сборку за новую не выдать.
+fn verify_signature(
+    key: &[u8; 32],
+    version: &str,
+    bytes: &[u8],
+    sig: &[u8],
+) -> Result<(), String> {
+    use sha2::Digest;
+    let signed = [format!("RustyThrottle\n{version}\n").as_bytes(), &sha2::Sha256::digest(bytes)[..]].concat();
+    let key = ed25519_dalek::VerifyingKey::from_bytes(key).map_err(|e| e.to_string())?;
+    let sig = ed25519_dalek::Signature::from_slice(sig).map_err(|_| "Подпись выпуска испорчена")?;
+    key.verify_strict(&signed, &sig)
+        .map_err(|_| "Подпись выпуска не сошлась".into())
 }
 
 /// Больше этого не скачиваем: программа весит два десятка мегабайт.
@@ -230,11 +253,18 @@ pub fn install(r: &Release, progress: impl Fn(f32), check: impl Fn()) -> Result<
         .digest
         .as_deref()
         .ok_or("GitHub не сообщил контрольную сумму файла")?;
+    let sig_url = r.sig_url.as_deref().ok_or("В выпуске на GitHub нет подписи")?;
     let bytes = https_get(url, |n, all| {
         progress(if all > 0 { n as f32 / all as f32 } else { 0.0 })
     })?;
     check();
     verify(&bytes, digest)?;
+    verify_signature(
+        &RELEASE_KEY,
+        &r.version,
+        &bytes,
+        &https_get(sig_url, |_, _| {})?,
+    )?;
     // страница с ошибкой или сборка под ARM не должны встать на место программы
     if bytes.len() < 64 * 1024 || !is_x64_pe(&bytes) {
         return Err("Скачался не тот файл".into());
@@ -289,6 +319,7 @@ pub fn tell_ready(old: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::Digest;
 
     /// Версия 0.2.15 ждёт рядом с exe файл со СВОИМ номером процесса; не дождалась — откатится.
     #[test]
@@ -318,6 +349,54 @@ mod tests {
             .unwrap()
             .exe_url
             .is_none());
+    }
+
+    #[test]
+    fn signature_binds_version_and_file() {
+        use ed25519_dalek::Signer;
+        let k = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+        let key = k.verifying_key().to_bytes();
+        let sig = k
+            .sign(&[&b"RustyThrottle\n1.0.0\n"[..], &sha2::Sha256::digest(b"exe")[..]].concat())
+            .to_bytes();
+        assert!(verify_signature(&key, "1.0.0", b"exe", &sig).is_ok());
+        assert!(
+            verify_signature(&key, "1.0.1", b"exe", &sig).is_err(),
+            "старая сборка под новым номером"
+        );
+        assert!(verify_signature(&key, "1.0.0", b"other", &sig).is_err());
+        assert!(
+            verify_signature(&RELEASE_KEY, "1.0.0", b"exe", &sig).is_err(),
+            "чужой ключ"
+        );
+        assert!(verify_signature(&key, "1.0.0", b"exe", b"").is_err());
+    }
+
+    /// После выкладки: `cargo test --lib live_release -- --ignored`. Тот же путь, что у службы, но без замены файла.
+    #[test]
+    #[ignore = "качает последний выпуск с GitHub"]
+    fn live_release_is_accepted() {
+        let r = latest().unwrap().unwrap();
+        let get = |url: Option<String>| https_get(&url.unwrap(), |_, _| {}).unwrap();
+        let bytes = get(r.exe_url);
+        verify(&bytes, &r.digest.unwrap()).unwrap();
+        verify_signature(&RELEASE_KEY, &r.version, &bytes, &get(r.sig_url)).unwrap();
+        println!("{}: {} байт", r.version, bytes.len());
+    }
+
+    /// Та же проверка, что у установленных копий; запускает release.ps1 после подписи.
+    #[test]
+    #[ignore = "нужна собранная и подписанная программа"]
+    fn built_exe_is_signed() {
+        let exe = concat!(env!("CARGO_MANIFEST_DIR"), "/publish/RustyThrottle.User.exe");
+        let sig = std::fs::read(format!("{exe}.sig")).unwrap();
+        verify_signature(
+            &RELEASE_KEY,
+            env!("CARGO_PKG_VERSION"),
+            &std::fs::read(exe).unwrap(),
+            &sig,
+        )
+        .unwrap();
     }
 
     #[test]
@@ -357,6 +436,9 @@ mod tests {
             None
         );
         assert_eq!(parse_release("not json"), None);
+        assert_eq!(r.sig_url, None, "подписи в выпуске нет");
+        let signed = j.replace("notes.txt", "RustyThrottle.User.exe.sig");
+        assert!(parse_release(&signed).unwrap().sig_url.is_some());
     }
 
     /// Минимальный валидный PE x64 (MZ + DOS-стаб + PE\0\0 + machine 0x8664).

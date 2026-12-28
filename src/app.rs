@@ -259,9 +259,9 @@ fn begin((window, classic): (MainWindow, ClassicWindow), args: Args) {
     }
     let link = Link::start(|n| post(move |a| a.on_news(n)));
     state.link = link.clone();
-    let (beat, daily) = (Timer::default(), Timer::default());
+    let (beat, hourly) = (Timer::default(), Timer::default());
     beat.start(TimerMode::Repeated, Duration::from_secs(3), shell::beat);
-    daily.start(TimerMode::Repeated, Duration::from_secs(24 * 3600), || {
+    hourly.start(TimerMode::Repeated, Duration::from_secs(3600), || {
         with(|a| a.check_update(false));
     });
     let app = std::rc::Rc::new(App {
@@ -274,7 +274,7 @@ fn begin((window, classic): (MainWindow, ClassicWindow), args: Args) {
         waiting: Cell::new(!args.minimized),
         editing: Cell::new(0),
         told: RefCell::default(),
-        _timers: [beat, daily],
+        _timers: [beat, hourly],
     });
     APP.with(|a| *a.borrow_mut() = Some(app.clone()));
     app.connect();
@@ -1241,14 +1241,6 @@ impl App {
             }
             s.update = match r {
                 Ok(Some(r)) if updater::is_newer(&r.version, env!("CARGO_PKG_VERSION")) => {
-                    if s.cfg.told_version != r.version {
-                        shell::notify(
-                            &format!("Вышла версия {}", r.version),
-                            "Откройте RustyThrottle, чтобы обновить.",
-                        );
-                        s.cfg.told_version = r.version.clone();
-                        s.save();
-                    }
                     s.release = Some(r);
                     Update::Available
                 }
@@ -2412,6 +2404,7 @@ pub mod tests {
             version: "0.4.0".into(),
             exe_url: None,
             digest: None,
+            sig_url: None,
         });
         s.update = Update::Installing {
             share: 0.6,

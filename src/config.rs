@@ -93,8 +93,6 @@ pub struct Config {
     pub close_to_tray: bool,
     pub tray_digits: bool,
     pub rules: Rules,
-    /// О какой новой версии уже сказали уведомлением.
-    pub told_version: String,
     /// «ru» или «en».
     pub lang: String,
     /// Напоминать о пыли.
@@ -116,7 +114,6 @@ impl Default for Config {
             close_to_tray: true,
             tray_digits: false,
             rules: Rules::default(),
-            told_version: String::new(),
             // до 0.4.0 языка в настройках не было: кто привык к русскому, у того он и остаётся
             lang: "ru".into(),
             dust: false,
@@ -222,7 +219,6 @@ impl Config {
             shorten(&mut a.title, 100);
         }
         shorten(&mut self.cpu, 100);
-        shorten(&mut self.told_version, 20);
         shorten(&mut self.lang, 8);
     }
 

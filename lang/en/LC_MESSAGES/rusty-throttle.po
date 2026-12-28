@@ -127,6 +127,9 @@ msgstr "Quick profile choice"
 msgid "В выпуске на GitHub нет файла программы"
 msgstr "The release on GitHub has no program file"
 
+msgid "В выпуске на GitHub нет подписи"
+msgstr "The GitHub release has no signature"
+
 msgid "В пределах лимитов"
 msgstr "Within limits"
 
@@ -469,9 +472,6 @@ msgstr "Responsive"
 msgid "Отключить буст процессора"
 msgstr "Turn off CPU boost"
 
-msgid "Откройте RustyThrottle, чтобы обновить."
-msgstr "Open RustyThrottle to update."
-
 msgid "Открыть панель управления"
 msgstr "Open the control panel"
 
@@ -516,6 +516,12 @@ msgstr "Plug in the charger: on battery the CPU runs slower and the result would
 
 msgid "Подобрать профили"
 msgstr "Tune the profiles"
+
+msgid "Подпись выпуска испорчена"
+msgstr "The release signature is damaged"
+
+msgid "Подпись выпуска не сошлась"
+msgstr "The release signature does not match"
 
 msgid "Подробнее"
 msgstr "More about this"
